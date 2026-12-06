@@ -654,13 +654,14 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
     let id = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
     let big = posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1));
     post(&mut db.client, &broken, &big).await;
-    at(&db.client, "2027-01-02T00:10").await;
-    assert!(
-        ledger::catch_up::catch_up(&mut db.client, &broken, SIM, id)
-            .await
-            .unwrap()
-            .announced
-    );
+    // what the sweep does after midnight (Task 9): publish day_end_failed and mark it
+    db.client
+        .execute(
+            "UPDATE account SET failure_announced = true WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
 
     // the partial fix closes 1 January (late) and fails on 2 January
     at(&db.client, "2027-01-04T09:00").await;
