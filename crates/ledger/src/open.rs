@@ -1,0 +1,111 @@
+//! Transits and account opening.
+use crate::clock::{self, Clock};
+use crate::events::AccountEvents;
+use crate::store::{self, AccountUpdate};
+use crate::{LedgerError, dayend};
+use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
+use tokio_postgres::{Client, GenericClient};
+use transaction_rules::{AccountTypeRuntime, OpenParams};
+use uuid::Uuid;
+
+/// Create a transit with its time zone.
+pub async fn create_transit(
+    c: &impl GenericClient,
+    id: i32,
+    time_zone: &str,
+) -> Result<(), LedgerError> {
+    jiff::tz::TimeZone::get(time_zone)
+        .map_err(|e| LedgerError::Clock(format!("{time_zone}: {e}")))?;
+    c.execute(
+        "INSERT INTO transit (id, time_zone) VALUES ($1, $2)",
+        &[&id, &time_zone],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenAccount {
+    pub txn_id: Uuid,
+    pub transit_id: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Opened {
+    pub account_id: i64,
+    pub opened_on: Date,
+}
+
+/// Open an account in a transit, idempotently by `txn_id`. Its first day is the clock's date in
+/// the transit's time zone.
+pub async fn open_account(
+    c: &mut Client,
+    rt: &AccountTypeRuntime,
+    clock: Clock,
+    cmd: &OpenAccount,
+) -> Result<Opened, LedgerError> {
+    let tx = c.transaction().await?;
+    store::lock_command(&tx, cmd.txn_id).await?;
+    let command = serde_json::to_value(cmd)?;
+    if let Some((stored, outcome)) = store::outcome(&tx, cmd.txn_id).await? {
+        if stored != command {
+            return Err(LedgerError::Conflict(format!(
+                "{} was a different command",
+                cmd.txn_id
+            )));
+        }
+        return Ok(serde_json::from_value(outcome)?);
+    }
+    let time_zone = store::transit_time_zone(&tx, cmd.transit_id)
+        .await?
+        .ok_or_else(|| LedgerError::NotFound(format!("transit {}", cmd.transit_id)))?;
+    let now = clock::now(&tx, clock).await?;
+    let opened_on = clock::date_in(now, &time_zone)?;
+    let (postings, state, pending, failed) = {
+        let mut acc = rt.open_live(OpenParams {
+            start_date: Some(opened_on),
+            ..Default::default()
+        })?;
+        let postings = rt.take_postings(&mut acc);
+        let state = serde_json::to_value(rt.save_state(&acc)?)?;
+        let (pending, failed) = dayend::pending_or_flag(rt, &acc, opened_on)?;
+        (postings, state, pending, failed)
+    };
+    let account_id: i64 = tx
+        .query_one("SELECT nextval('account_id_seq')", &[])
+        .await?
+        .get(0);
+    let product = rt.product();
+    let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, now);
+    ev.account_opened(&product.name, product.version, opened_on);
+    ev.postings(product, opened_on, None, &postings)?;
+    tx.execute(
+        "INSERT INTO account (id, transit_id, product, product_version, opened_on, open_day, engine_state, version)
+         VALUES ($1, $2, $3, $4, $5::text::date, $5::text::date, $6, 0)",
+        &[&account_id, &cmd.transit_id, &product.name, &(product.version as i32), &opened_on.to_string(), &state],
+    )
+    .await?;
+    store::update_account(
+        &tx,
+        account_id,
+        &AccountUpdate {
+            open_day: opened_on,
+            engine_state: state,
+            pending,
+            version: ev.version(),
+            day_end_failed: failed,
+            failure_announced: false,
+        },
+    )
+    .await?;
+    store::insert_ledger(&tx, account_id, opened_on, None, &postings).await?;
+    store::insert_outbox(&tx, &ev.rows).await?;
+    let opened = Opened {
+        account_id,
+        opened_on,
+    };
+    store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&opened)?).await?;
+    tx.commit().await?;
+    Ok(opened)
+}
