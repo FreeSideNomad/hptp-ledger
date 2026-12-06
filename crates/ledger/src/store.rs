@@ -1,0 +1,226 @@
+//! SQL on the ledger's tables. Dates cross the wire as ISO text.
+use crate::LedgerError;
+use crate::events::OutboxRow;
+use jiff::civil::Date;
+use rust_decimal::Decimal;
+use serde_json::Value;
+use tokio_postgres::GenericClient;
+use transaction_rules::Transaction;
+use uuid::Uuid;
+
+/// An account row, with its transit's time zone.
+#[derive(Debug, Clone)]
+pub struct AccountRow {
+    pub id: i64,
+    pub transit_id: i32,
+    pub time_zone: String,
+    pub product: String,
+    pub opened_on: Date,
+    pub open_day: Date,
+    pub engine_state: Value,
+    pub pending: Option<Value>,
+    pub version: i64,
+    pub day_end_failed: Option<Date>,
+    pub failure_announced: bool,
+}
+
+/// What a write changes on the account row.
+#[derive(Debug, Clone)]
+pub struct AccountUpdate {
+    pub open_day: Date,
+    pub engine_state: Value,
+    pub pending: Option<Value>,
+    pub version: i64,
+    pub day_end_failed: Option<Date>,
+    pub failure_announced: bool,
+}
+
+fn date(s: String) -> Date {
+    s.parse().expect("an ISO date from PostgreSQL")
+}
+
+/// Lock the account row (`FOR UPDATE`) and read it, or `None` if there is no such account.
+pub async fn lock_account(
+    c: &impl GenericClient,
+    id: i64,
+) -> Result<Option<AccountRow>, LedgerError> {
+    let row = c
+        .query_opt(
+            "SELECT a.transit_id, t.time_zone, a.product, a.opened_on::text, a.open_day::text,
+                    a.engine_state, a.pending, a.version, a.day_end_failed::text, a.failure_announced
+             FROM account a JOIN transit t ON t.id = a.transit_id
+             WHERE a.id = $1
+             FOR UPDATE OF a",
+            &[&id],
+        )
+        .await?;
+    Ok(row.map(|r| AccountRow {
+        id,
+        transit_id: r.get(0),
+        time_zone: r.get(1),
+        product: r.get(2),
+        opened_on: date(r.get(3)),
+        open_day: date(r.get(4)),
+        engine_state: r.get(5),
+        pending: r.get(6),
+        version: r.get(7),
+        day_end_failed: r.get::<_, Option<String>>(8).map(date),
+        failure_announced: r.get(9),
+    }))
+}
+
+pub async fn update_account(
+    c: &impl GenericClient,
+    id: i64,
+    u: &AccountUpdate,
+) -> Result<(), LedgerError> {
+    c.execute(
+        "UPDATE account SET open_day = $2::text::date, engine_state = $3, pending = $4, version = $5,
+                day_end_failed = $6::text::date, failure_announced = $7
+         WHERE id = $1",
+        &[
+            &id,
+            &u.open_day.to_string(),
+            &u.engine_state,
+            &u.pending,
+            &u.version,
+            &u.day_end_failed.map(|d| d.to_string()),
+            &u.failure_announced,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The transit's time zone, if the transit exists.
+pub async fn transit_time_zone(
+    c: &impl GenericClient,
+    transit_id: i32,
+) -> Result<Option<String>, LedgerError> {
+    let row = c
+        .query_opt(
+            "SELECT time_zone FROM transit WHERE id = $1",
+            &[&transit_id],
+        )
+        .await?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+/// Ledger entries for `postings`, all booked on `booking_date`.
+pub async fn insert_ledger(
+    c: &impl GenericClient,
+    account_id: i64,
+    booking_date: Date,
+    txn_id: Option<Uuid>,
+    postings: &[Transaction],
+) -> Result<(), LedgerError> {
+    if postings.is_empty() {
+        return Ok(());
+    }
+    let seq: Vec<i64> = postings.iter().map(|t| t.sequence as i64).collect();
+    let vd: Vec<String> = postings.iter().map(|t| t.value_date.to_string()).collect();
+    let ty: Vec<i16> = postings.iter().map(|t| t.transaction_type as i16).collect();
+    let amt: Vec<Decimal> = postings.iter().map(|t| t.amount).collect();
+    let sys: Vec<bool> = postings.iter().map(|t| t.system_generated).collect();
+    let par: Vec<Option<i64>> = postings
+        .iter()
+        .map(|t| t.parent.map(|p| p as i64))
+        .collect();
+    let adj: Vec<bool> = postings.iter().map(|t| t.adjustment).collect();
+    c.execute(
+        "INSERT INTO ledger_entry (account_id, sequence, booking_date, value_date, txn_type, amount,
+                                   system_generated, parent_sequence, adjustment, txn_id)
+         SELECT $1, s, $2::text::date, v::date, t, am, sg, p, adj, $3
+         FROM unnest($4::bigint[], $5::text[], $6::smallint[], $7::numeric[], $8::bool[],
+                     $9::bigint[], $10::bool[]) AS u(s, v, t, am, sg, p, adj)",
+        &[&account_id, &booking_date.to_string(), &txn_id, &seq, &vd, &ty, &amt, &sys, &par, &adj],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Every stored posting of the account with a value date on or after `from`, in sequence
+/// order: the history `post_back_valued` needs.
+pub async fn history(
+    c: &impl GenericClient,
+    account_id: i64,
+    from: Date,
+) -> Result<Vec<Transaction>, LedgerError> {
+    let rows = c
+        .query(
+            "SELECT sequence, value_date::text, txn_type, amount, system_generated, parent_sequence, adjustment
+             FROM ledger_entry WHERE account_id = $1 AND value_date >= $2::text::date
+             ORDER BY sequence",
+            &[&account_id, &from.to_string()],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| Transaction {
+            sequence: r.get::<_, i64>(0) as u64,
+            value_date: date(r.get(1)),
+            transaction_type: r.get::<_, i16>(2) as u16,
+            amount: r.get(3),
+            system_generated: r.get(4),
+            parent: r.get::<_, Option<i64>>(5).map(|p| p as u64),
+            adjustment: r.get(6),
+            positions_after: Vec::new(),
+        })
+        .collect())
+}
+
+pub async fn insert_outbox(c: &impl GenericClient, rows: &[OutboxRow]) -> Result<(), LedgerError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = rows.iter().map(|r| r.event_id.as_str()).collect();
+    let acc: Vec<i64> = rows.iter().map(|r| r.account_id).collect();
+    let tr: Vec<i32> = rows.iter().map(|r| r.transit_id).collect();
+    let pay: Vec<&Value> = rows.iter().map(|r| &r.payload).collect();
+    c.execute(
+        "INSERT INTO outbox (event_id, account_id, transit_id, payload)
+         SELECT e, a, t, p FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::jsonb[]) AS u(e, a, t, p)",
+        &[&ids, &acc, &tr, &pay],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Serialise commands with the same `txn_id` until the transaction ends, so a concurrent retry
+/// waits and then finds the first one's outcome.
+pub async fn lock_command(c: &impl GenericClient, txn_id: Uuid) -> Result<(), LedgerError> {
+    c.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        &[&txn_id.to_string()],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The command and outcome stored for `txn_id`, if it was decided.
+pub async fn outcome(
+    c: &impl GenericClient,
+    txn_id: Uuid,
+) -> Result<Option<(Value, Value)>, LedgerError> {
+    let row = c
+        .query_opt(
+            "SELECT command, outcome FROM command_outcome WHERE txn_id = $1",
+            &[&txn_id],
+        )
+        .await?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
+}
+
+pub async fn record_outcome(
+    c: &impl GenericClient,
+    txn_id: Uuid,
+    command: &Value,
+    outcome: &Value,
+) -> Result<(), LedgerError> {
+    c.execute(
+        "INSERT INTO command_outcome (txn_id, command, outcome) VALUES ($1, $2, $3)",
+        &[&txn_id, command, outcome],
+    )
+    .await?;
+    Ok(())
+}
