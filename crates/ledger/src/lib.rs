@@ -2,5 +2,6 @@
 //! Plan: docs/superpowers/plans/2026-12-06-02-ledger-core.md in the research repository.
 pub mod db;
 pub mod error;
+pub mod product;
 
 pub use error::LedgerError;

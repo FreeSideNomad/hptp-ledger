@@ -13,6 +13,8 @@ publish = false
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }
+rust_decimal = { version = "1.43", features = ["db-tokio-postgres", "serde-with-str"] }
+rust_decimal_macros = "1.36"
 serde_json = "1"
 tracing = "0.1"
 testcontainers = "0.24"

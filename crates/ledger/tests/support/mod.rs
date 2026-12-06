@@ -65,3 +65,47 @@ pub async fn event_types(c: &Client, account_id: i64) -> Vec<String> {
         .map(|e| e["event_type"].as_str().unwrap().to_string())
         .collect()
 }
+
+// ---- products (Task 2) ----
+
+use transaction_rules::{AccountType, AccountTypeRuntime};
+
+pub fn product_path(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../products")
+        .join(file)
+}
+
+/// Everyday Savings version 2.
+pub fn v2() -> AccountTypeRuntime {
+    ledger::product::load(&product_path("everyday_savings.v2.json")).unwrap()
+}
+
+/// Version 2 with a broken accrual: its day-end fails while the balance is over 900,000.00.
+/// Same version and shape, so `v2()` loads its accounts: that is the operator's fix.
+pub fn broken_v2() -> AccountTypeRuntime {
+    let json = std::fs::read_to_string(product_path("everyday_savings.v2.json")).unwrap();
+    let mut p: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for s in p["scheduled_transactions"].as_array_mut().unwrap() {
+        if s["transaction_type"] == "accrual" {
+            let e = s["amount_expression"].as_str().unwrap().to_string();
+            s["amount_expression"] = format!("{e} / (account.balance > 900000 ? 0 : 1)").into();
+        }
+    }
+    let p: AccountType = serde_json::from_value(p).unwrap();
+    AccountTypeRuntime::new(p).unwrap()
+}
+
+/// Version 2 with the accrual doubled: same version and shape, other formulas.
+pub fn doubled_v2() -> AccountTypeRuntime {
+    let json = std::fs::read_to_string(product_path("everyday_savings.v2.json")).unwrap();
+    let mut p: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for s in p["scheduled_transactions"].as_array_mut().unwrap() {
+        if s["transaction_type"] == "accrual" {
+            let e = s["amount_expression"].as_str().unwrap().to_string();
+            s["amount_expression"] = format!("({e}) * 2").into();
+        }
+    }
+    let p: AccountType = serde_json::from_value(p).unwrap();
+    AccountTypeRuntime::new(p).unwrap()
+}

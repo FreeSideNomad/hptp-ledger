@@ -1,0 +1,273 @@
+{
+  "name": "everyday_savings",
+  "positions": [
+    "balance",
+    "accrued",
+    "interest_paid",
+    "tax_withheld",
+    "fees_charged",
+    "fees_waived",
+    "month_breach"
+  ],
+  "properties": [],
+  "dates": [],
+  "rates": [
+    {
+      "name": "interest",
+      "tiers": {
+        "2026-01-01": [
+          {
+            "from": "0",
+            "to": "10000",
+            "rate": "0.015"
+          },
+          {
+            "from": "10000",
+            "to": "50000",
+            "rate": "0.020"
+          },
+          {
+            "from": "50000",
+            "to": "1000000000000",
+            "rate": "0.025"
+          }
+        ]
+      }
+    }
+  ],
+  "transaction_types": [
+    {
+      "name": "deposit",
+      "rules": [
+        [
+          "Credit",
+          "balance"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": false,
+      "internal": false,
+      "validations": [
+        {
+          "name": "transaction.amount > 0 && round(transaction.amount, 2) == transaction.amount",
+          "expression": "transaction.amount > 0 && round(transaction.amount, 2) == transaction.amount",
+          "reason": "invalid_amount"
+        }
+      ]
+    },
+    {
+      "name": "withdrawal",
+      "rules": [
+        [
+          "Debit",
+          "balance"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": false,
+      "internal": false,
+      "validations": [
+        {
+          "name": "transaction.amount > 0 && round(transaction.amount, 2) == transaction.amount",
+          "expression": "transaction.amount > 0 && round(transaction.amount, 2) == transaction.amount",
+          "reason": "invalid_amount"
+        }
+      ]
+    },
+    {
+      "name": "accrual",
+      "rules": [
+        [
+          "Credit",
+          "accrued"
+        ]
+      ],
+      "maximum_precision": true,
+      "frozen": false,
+      "internal": false,
+      "validations": []
+    },
+    {
+      "name": "capitalise",
+      "rules": [
+        [
+          "Credit",
+          "balance"
+        ],
+        [
+          "Debit",
+          "accrued"
+        ],
+        [
+          "Credit",
+          "interest_paid"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": true,
+      "internal": false,
+      "validations": []
+    },
+    {
+      "name": "withholding_tax",
+      "rules": [
+        [
+          "Debit",
+          "balance"
+        ],
+        [
+          "Credit",
+          "tax_withheld"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": true,
+      "internal": false,
+      "validations": []
+    },
+    {
+      "name": "fee_waived",
+      "rules": [
+        [
+          "Credit",
+          "fees_waived"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": true,
+      "internal": false,
+      "validations": []
+    },
+    {
+      "name": "fee",
+      "rules": [
+        [
+          "Debit",
+          "balance"
+        ],
+        [
+          "Credit",
+          "fees_charged"
+        ]
+      ],
+      "maximum_precision": false,
+      "frozen": true,
+      "internal": false,
+      "validations": []
+    },
+    {
+      "name": "track_breach",
+      "rules": [
+        [
+          "Set",
+          "month_breach"
+        ]
+      ],
+      "maximum_precision": true,
+      "frozen": false,
+      "internal": true,
+      "validations": []
+    },
+    {
+      "name": "reset_breach",
+      "rules": [
+        [
+          "Debit",
+          "month_breach"
+        ]
+      ],
+      "maximum_precision": true,
+      "frozen": false,
+      "internal": true,
+      "validations": []
+    }
+  ],
+  "schedule_types": [
+    {
+      "name": "daily",
+      "frequency": "Daily",
+      "end_type": "NoEnd",
+      "business_day_adjustment": "NoAdjustment",
+      "interval_expression": "1",
+      "start_date_expression": "account.start_date",
+      "end_date_expression": null,
+      "number_of_repeats_expression": null
+    },
+    {
+      "name": "month_end",
+      "frequency": "MonthEnd",
+      "end_type": "NoEnd",
+      "business_day_adjustment": "NoAdjustment",
+      "interval_expression": "1",
+      "start_date_expression": "account.start_date",
+      "end_date_expression": null,
+      "number_of_repeats_expression": null
+    },
+    {
+      "name": "fee_month_end",
+      "frequency": "MonthEnd",
+      "end_type": "NoEnd",
+      "business_day_adjustment": "NoAdjustment",
+      "interval_expression": "1",
+      "start_date_expression": "end_of_month(account.start_date) + days(1)",
+      "end_date_expression": null,
+      "number_of_repeats_expression": null
+    }
+  ],
+  "scheduled_transactions": [
+    {
+      "schedule": "daily",
+      "timing": "EndOfDay",
+      "transaction_type": "accrual",
+      "amount_expression": "round(accountType.interest.get_fee(value_date, 0, max(0, account.balance)) / 365, 10)"
+    },
+    {
+      "schedule": "month_end",
+      "timing": "EndOfDay",
+      "transaction_type": "capitalise",
+      "amount_expression": "account.accrued"
+    },
+    {
+      "schedule": "daily",
+      "timing": "EndOfDay",
+      "transaction_type": "track_breach",
+      "amount_expression": "max(account.month_breach, account.balance < 1000 ? 1 : 0)"
+    },
+    {
+      "schedule": "fee_month_end",
+      "timing": "EndOfDay",
+      "transaction_type": "fee_waived",
+      "amount_expression": "account.month_breach == 1 ? max(0, 5 - account.balance) : 5"
+    },
+    {
+      "schedule": "fee_month_end",
+      "timing": "EndOfDay",
+      "transaction_type": "fee",
+      "amount_expression": "account.month_breach == 1 ? min(5, account.balance) : 0"
+    },
+    {
+      "schedule": "month_end",
+      "timing": "EndOfDay",
+      "transaction_type": "reset_breach",
+      "amount_expression": "account.month_breach"
+    }
+  ],
+  "triggered_transactions": [
+    {
+      "trigger": "capitalise",
+      "generated": "withholding_tax",
+      "amount_expression": "transaction.amount * 0.20"
+    }
+  ],
+  "instalment": null,
+  "version": 1,
+  "compatible_versions": [],
+  "max_back_value_days": 10,
+  "constraints": [
+    {
+      "name": "non_negative_balance",
+      "expression": "account.balance >= 0",
+      "reason": "insufficient_funds"
+    }
+  ]
+}
