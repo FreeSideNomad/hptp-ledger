@@ -1,0 +1,78 @@
+//! Rolling an account up to the clock's date without a command: the roll-in sweep and an
+//! operator's roll after a fix.
+use crate::clock::{self, Clock};
+use crate::events::AccountEvents;
+use crate::store::{self, AccountUpdate};
+use crate::{LedgerError, dayend};
+use jiff::civil::Date;
+use tokio_postgres::Client;
+use transaction_rules::AccountTypeRuntime;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchUp {
+    /// The days closed.
+    pub rolled: Vec<Date>,
+    /// The day the account is flagged for afterwards, if any.
+    pub failed: Option<Date>,
+    /// `day_end_failed` was published by this call.
+    pub announced: bool,
+}
+
+/// Roll the account until its open day is the clock's date in its transit. If it is left
+/// flagged for a day before that date, publish `day_end_failed` for it, once.
+pub async fn catch_up(
+    c: &mut Client,
+    rt: &AccountTypeRuntime,
+    clock: Clock,
+    account_id: i64,
+) -> Result<CatchUp, LedgerError> {
+    let tx = c.transaction().await?;
+    let row = store::lock_account(&tx, account_id)
+        .await?
+        .ok_or_else(|| LedgerError::NotFound(format!("account {account_id}")))?;
+    let now = clock::now(&tx, clock).await?;
+    let today = clock::date_in(now, &row.time_zone)?;
+    let (rolled, state) = {
+        let (mut acc, pending) = dayend::load(rt, &row)?;
+        let rolled = dayend::roll_to(
+            rt,
+            &mut acc,
+            row.open_day,
+            pending,
+            row.day_end_failed,
+            today,
+            row.failure_announced,
+            today,
+        )?;
+        (rolled, serde_json::to_value(rt.save_state(&acc)?)?)
+    };
+    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
+    let mut announced = row.failure_announced && rolled.failed == row.day_end_failed;
+    let mut published = false;
+    if let Some(day) = rolled.failed.filter(|d| *d < today && !announced) {
+        let reason = rolled.reason.as_deref().unwrap_or("unknown");
+        ev.day_end_failed(today, day, reason);
+        announced = true;
+        published = true;
+    }
+    let update = AccountUpdate {
+        open_day: rolled.open_day,
+        engine_state: state,
+        pending: rolled
+            .pending
+            .map(|p| dayend::store_pending(rt, p))
+            .transpose()?,
+        version: ev.version(),
+        day_end_failed: rolled.failed,
+        failure_announced: announced,
+    };
+    store::update_account(&tx, row.id, &update).await?;
+    store::insert_outbox(&tx, &ev.rows).await?;
+    tx.commit().await?;
+    Ok(CatchUp {
+        rolled: rolled.days.iter().map(|d| d.day).collect(),
+        failed: rolled.failed,
+        announced: published,
+    })
+}
