@@ -109,3 +109,18 @@ pub fn doubled_v2() -> AccountTypeRuntime {
     let p: AccountType = serde_json::from_value(p).unwrap();
     AccountTypeRuntime::new(p).unwrap()
 }
+
+// ---- the simulated clock (Task 3) ----
+
+use ledger::clock::{self, Clock};
+
+pub const SIM: Clock = Clock::Simulated;
+
+/// Set the simulated clock to `local` (`YYYY-MM-DDTHH:MM`) in Toronto.
+pub async fn at(c: &Client, local: &str) {
+    let instant = format!("{local}:00[{TIME_ZONE}]")
+        .parse::<jiff::ZonedDateTime>()
+        .unwrap()
+        .timestamp();
+    clock::set(c, instant).await.unwrap();
+}
