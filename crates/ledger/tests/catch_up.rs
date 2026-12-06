@@ -251,3 +251,83 @@ fn catch_up_is_send(c: &mut Client, rt: &AccountTypeRuntime) {
     fn send<T: Send>(_: T) {}
     send(catch_up(c, rt, SIM, 1));
 }
+
+#[tokio::test]
+async fn a_product_change_the_same_day_flags_an_account_whose_day_end_now_fails() {
+    let mut db = support::start().await;
+    let id = funded(&mut db.client, &v2(), "2027-01-01T09:00", dec!(950000.00)).await;
+    at(&db.client, "2027-01-01T12:00").await;
+    let cu = catch_up(&mut db.client, &broken_v2(), SIM, id)
+        .await
+        .unwrap();
+    assert_eq!(cu.failed, Some(d(2027, 1, 1)));
+    assert_eq!(
+        flag(&db.client, id).await,
+        (Some("2027-01-01".into()), false)
+    );
+}
+
+#[tokio::test]
+async fn a_command_on_an_announced_account_still_broken_keeps_it_announced() {
+    let mut db = support::start().await;
+    let broken = broken_v2();
+    let id = funded(&mut db.client, &broken, "2027-01-01T09:00", dec!(950000.00)).await;
+    at(&db.client, "2027-01-02T00:10").await;
+    assert!(
+        catch_up(&mut db.client, &broken, SIM, id)
+            .await
+            .unwrap()
+            .announced
+    );
+    at(&db.client, "2027-01-02T09:00").await;
+    let cmd = Posting {
+        txn_id: Uuid::now_v7(),
+        account_id: id,
+        kind: Kind::Deposit,
+        amount: dec!(10.00),
+        value_date: d(2027, 1, 2),
+        accepted_on: None,
+    };
+    assert_eq!(
+        commands::post(&mut db.client, &broken, SIM, &cmd)
+            .await
+            .unwrap(),
+        Outcome::UnderRepair { day: d(2027, 1, 1) }
+    );
+    at(&db.client, "2027-01-03T00:10").await;
+    assert!(
+        !catch_up(&mut db.client, &broken, SIM, id)
+            .await
+            .unwrap()
+            .announced
+    );
+    let failures = event_types(&db.client, id)
+        .await
+        .iter()
+        .filter(|t| *t == "day_end_failed")
+        .count();
+    assert_eq!(failures, 1);
+}
+
+#[tokio::test]
+async fn the_roll_books_the_stored_pending_figures() {
+    let mut db = support::start().await;
+    let id = funded(&mut db.client, &v2(), "2027-01-01T09:00", dec!(1000.00)).await;
+    // mark the stored accrual so a roll that recomputed it instead would book another amount
+    db.client
+        .execute(
+            "UPDATE account SET pending = jsonb_set(pending, '{pending,postings,0,amount}', '\"1.23\"')
+             WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    at(&db.client, "2027-01-02T00:10").await;
+    catch_up(&mut db.client, &v2(), SIM, id).await.unwrap();
+    let ev = events(&db.client, id).await;
+    let accrual = ev
+        .iter()
+        .find(|e| e["event_type"] == "interest_accrued")
+        .unwrap();
+    assert_eq!(accrual["amount"], "1.23");
+}

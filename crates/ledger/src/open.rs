@@ -62,6 +62,10 @@ pub async fn open_account(
         .ok_or_else(|| LedgerError::NotFound(format!("transit {}", cmd.transit_id)))?;
     let now = clock::now(&tx, clock).await?;
     let opened_on = clock::date_in(now, &time_zone)?;
+    let account_id: i64 = tx
+        .query_one("SELECT nextval('account_id_seq')", &[])
+        .await?
+        .get(0);
     let (postings, state, pending, failed) = {
         let mut acc = rt.open_live(OpenParams {
             start_date: Some(opened_on),
@@ -69,13 +73,9 @@ pub async fn open_account(
         })?;
         let postings = rt.take_postings(&mut acc);
         let state = serde_json::to_value(rt.save_state(&acc)?)?;
-        let (pending, failed) = dayend::pending_or_flag(rt, &acc, opened_on)?;
+        let (pending, failed) = dayend::pending_or_flag(rt, account_id, &acc, opened_on)?;
         (postings, state, pending, failed)
     };
-    let account_id: i64 = tx
-        .query_one("SELECT nextval('account_id_seq')", &[])
-        .await?
-        .get(0);
     let product = rt.product();
     let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, now);
     ev.account_opened(&product.name, product.version, opened_on);

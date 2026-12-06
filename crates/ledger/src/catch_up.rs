@@ -37,6 +37,7 @@ pub async fn catch_up(
         let (mut acc, pending) = dayend::load(rt, &row)?;
         let rolled = dayend::roll_to(
             rt,
+            row.id,
             &mut acc,
             row.open_day,
             pending,

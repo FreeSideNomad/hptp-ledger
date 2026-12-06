@@ -16,6 +16,9 @@ use uuid::Uuid;
 /// a constant here because the product file has no field for it.
 pub const REQUEST_WINDOW_DAYS: i64 = 5;
 
+/// Amounts from here up don't fit `ledger_entry.amount` (`numeric(38, 10)`): 10^28.
+const MAX_AMOUNT: Decimal = Decimal::from_parts(268435456, 1042612833, 542101086, false, 0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -175,6 +178,7 @@ fn decide(
     let (mut acc, pending) = dayend::load(rt, row)?;
     let rolled = dayend::roll_to(
         rt,
+        row.id,
         &mut acc,
         row.open_day,
         pending,
@@ -219,7 +223,7 @@ fn decide(
         match outcome {
             PostOutcome::Posted => {
                 let postings = rt.take_postings(&mut acc);
-                (pending, failed) = dayend::pending_or_flag(rt, &acc, business)?;
+                (pending, failed) = dayend::pending_or_flag(rt, row.id, &acc, business)?;
                 Step::Posted(postings)
             }
             PostOutcome::Rejected { reason, rule } => Step::Rejected { reason, rule },
@@ -257,7 +261,8 @@ fn invalid(
     business: Date,
     value_date: Date,
 ) -> Option<&'static str> {
-    if cmd.amount <= Decimal::ZERO || cmd.amount.normalize().scale() > 2 {
+    if cmd.amount <= Decimal::ZERO || cmd.amount.normalize().scale() > 2 || cmd.amount >= MAX_AMOUNT
+    {
         return Some("invalid_amount");
     }
     let accepted = cmd.accepted_on.unwrap_or(business).min(business);

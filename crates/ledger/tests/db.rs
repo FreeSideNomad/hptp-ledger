@@ -56,3 +56,33 @@ async fn an_account_cannot_be_flagged_and_hold_a_pending_day_end() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
+    let db = support::start().await;
+    for round in 0..3 {
+        db.client
+            .batch_execute(&format!("CREATE DATABASE fresh{round}"))
+            .await
+            .unwrap();
+        let url = format!("{}fresh{round}", db.url.trim_end_matches("postgres"));
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(ledger::db::connect(&url).await.unwrap());
+        }
+        let runs: Vec<_> = clients
+            .into_iter()
+            .map(|mut c| tokio::spawn(async move { ledger::db::migrate(&mut c).await }))
+            .collect();
+        for run in runs {
+            run.await.unwrap().unwrap();
+        }
+        let c = ledger::db::connect(&url).await.unwrap();
+        let applied: i64 = c
+            .query_one("SELECT count(*) FROM schema_migration", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(applied, 1);
+    }
+}

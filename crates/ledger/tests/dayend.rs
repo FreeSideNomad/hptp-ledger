@@ -45,7 +45,18 @@ fn roll(
     to: jiff::civil::Date,
     announced: bool,
 ) -> Rolled {
-    dayend::roll_to(rt, acc, d(2027, 1, 1), pending, flagged, to, announced, to).unwrap()
+    dayend::roll_to(
+        rt,
+        7,
+        acc,
+        d(2027, 1, 1),
+        pending,
+        flagged,
+        to,
+        announced,
+        to,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -128,7 +139,7 @@ fn an_idle_account_rolls_each_day_booked_on_that_day() {
 }
 
 #[test]
-fn nothing_due_returns_the_stored_pending_and_flag_unchanged() {
+fn nothing_due_keeps_the_stored_pending_and_retries_a_flag() {
     let rt = v2();
     let mut acc = opened(&rt, dec!(1000));
     let pending = rt.pending(&acc).unwrap();
@@ -141,7 +152,8 @@ fn nothing_due_returns_the_stored_pending_and_flag_unchanged() {
         false,
     );
     assert_eq!((rolled.days.len(), rolled.open_day), (0, d(2027, 1, 1)));
-    assert_eq!(rolled.pending, Some(pending));
+    assert_eq!(rolled.pending, Some(pending.clone()));
+    // flagged today with nothing due: the touch retries the day-end, and it now computes
     let rolled = roll(
         &rt,
         &mut acc,
@@ -152,7 +164,7 @@ fn nothing_due_returns_the_stored_pending_and_flag_unchanged() {
     );
     assert_eq!(
         (rolled.pending, rolled.failed, rolled.reason),
-        (None, Some(d(2027, 1, 1)), None)
+        (Some(pending), None, None)
     );
 }
 
@@ -198,6 +210,7 @@ fn every_day_a_repair_rolls_after_the_announcement_is_late() {
     let (rt, mut acc) = fixed();
     let rolled = dayend::roll_to(
         &rt,
+        7,
         &mut acc,
         d(2027, 1, 1),
         None,
@@ -269,6 +282,7 @@ fn a_roll_whose_next_day_cannot_be_computed_books_the_day_and_flags_the_next() {
     rt.take_postings(&mut acc);
     let rolled = dayend::roll_to(
         &rt,
+        7,
         &mut acc,
         d(2027, 1, 31),
         None,
@@ -283,4 +297,50 @@ fn a_roll_whose_next_day_cannot_be_computed_books_the_day_and_flags_the_next() {
         (rolled.open_day, rolled.failed, rolled.pending),
         (d(2027, 2, 1), Some(d(2027, 2, 1)), None)
     );
+}
+
+/// The log lines written while `f` runs.
+fn logged(f: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+    let out = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || out.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn a_failed_day_end_is_logged_with_its_account() {
+    let broken = broken_v2();
+    let mut acc = opened(&broken, dec!(950000));
+    let log = logged(|| {
+        dayend::roll_to(
+            &broken,
+            42,
+            &mut acc,
+            d(2027, 1, 1),
+            None,
+            None,
+            d(2027, 1, 2),
+            false,
+            d(2027, 1, 2),
+        )
+        .unwrap();
+        dayend::pending_or_flag(&broken, 42, &acc, d(2027, 1, 1)).unwrap();
+    });
+    assert_eq!(log.matches("account_id=42").count(), 2, "{log}");
 }

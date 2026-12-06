@@ -18,18 +18,22 @@ pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
     Ok(client)
 }
 
-/// Apply the migrations not applied yet, each in its own transaction. Safe to run concurrently.
+/// The advisory lock key that serialises migrations.
+const MIGRATION_LOCK: i64 = 0x6c65_6467_6572; // "ledger"
+
+/// Apply the migrations not applied yet, each in its own transaction. Safe to run concurrently:
+/// each transaction first takes an advisory lock, so the bookkeeping table is created once.
 pub async fn migrate(c: &mut Client) -> Result<(), tokio_postgres::Error> {
-    c.batch_execute(
-        "CREATE TABLE IF NOT EXISTS schema_migration (
-             name text PRIMARY KEY,
-             applied_at timestamptz NOT NULL DEFAULT clock_timestamp())",
-    )
-    .await?;
     for (name, sql) in MIGRATIONS {
         let tx = c.transaction().await?;
-        tx.batch_execute("LOCK TABLE schema_migration IN EXCLUSIVE MODE")
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
             .await?;
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migration (
+                 name text PRIMARY KEY,
+                 applied_at timestamptz NOT NULL DEFAULT clock_timestamp())",
+        )
+        .await?;
         let applied = tx
             .query_opt("SELECT 1 FROM schema_migration WHERE name = $1", &[name])
             .await?

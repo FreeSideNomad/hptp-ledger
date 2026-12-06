@@ -122,6 +122,7 @@ pub fn load(
 #[allow(clippy::too_many_arguments)]
 pub fn roll_to(
     rt: &AccountTypeRuntime,
+    account_id: i64,
     acc: &mut Account,
     open_day: Date,
     pending: Option<Pending>,
@@ -138,7 +139,7 @@ pub fn roll_to(
             Some(p) => p,
             None => match rt.pending(acc) {
                 Ok(p) => p,
-                Err(e) => return Ok(failed(days, day, e)),
+                Err(e) => return Ok(failed(account_id, days, day, e)),
             },
         };
         let used = if rt.roll(acc, &stored).is_ok() {
@@ -146,7 +147,7 @@ pub fn roll_to(
         } else {
             let fresh = match rt.pending(acc) {
                 Ok(p) => p,
-                Err(e) => return Ok(failed(days, day, e)),
+                Err(e) => return Ok(failed(account_id, days, day, e)),
             };
             rt.roll(acc, &fresh)?;
             fresh
@@ -163,7 +164,9 @@ pub fn roll_to(
             .tomorrow()
             .map_err(|e| LedgerError::Engine(e.to_string()))?;
     }
-    if days.is_empty() {
+    // Nothing rolled and a pending day-end in hand: keep it. Without one (dropped as another
+    // product's, or the account flagged today), compute it, so a failure is flagged now.
+    if days.is_empty() && pending.is_some() {
         return Ok(Rolled {
             days,
             open_day: day,
@@ -180,12 +183,12 @@ pub fn roll_to(
             failed: None,
             reason: None,
         },
-        Err(e) => failed(days, day, e),
+        Err(e) => failed(account_id, days, day, e),
     })
 }
 
-fn failed(days: Vec<RolledDay>, day: Date, e: transaction_rules::Error) -> Rolled {
-    tracing::error!(day = %day, "day-end failed: {}", e.message());
+fn failed(account_id: i64, days: Vec<RolledDay>, day: Date, e: transaction_rules::Error) -> Rolled {
+    tracing::error!(account_id, day = %day, "day-end failed: {}", e.message());
     Rolled {
         days,
         open_day: day,
@@ -198,13 +201,14 @@ fn failed(days: Vec<RolledDay>, day: Date, e: transaction_rules::Error) -> Rolle
 /// The open day's pending day-end as stored JSON, or, if it can't be computed, `day` flagged.
 pub fn pending_or_flag(
     rt: &AccountTypeRuntime,
+    account_id: i64,
     acc: &Account,
     day: Date,
 ) -> Result<(Option<serde_json::Value>, Option<Date>), LedgerError> {
     match rt.pending(acc) {
         Ok(p) => Ok((Some(store_pending(rt, p)?), None)),
         Err(e) => {
-            tracing::error!(day = %day, "day-end failed: {}", e.message());
+            tracing::error!(account_id, day = %day, "day-end failed: {}", e.message());
             Ok((None, Some(day)))
         }
     }

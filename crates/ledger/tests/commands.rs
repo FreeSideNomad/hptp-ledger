@@ -720,6 +720,74 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
     );
 }
 
+#[tokio::test]
+async fn an_amount_too_large_to_store_is_rejected() {
+    let mut db = support::start().await;
+    let rt = v2();
+    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let huge: Decimal = "10000000000000000000000000000".parse().unwrap(); // 10^28
+    let out = post(
+        &mut db.client,
+        &rt,
+        &posting(id, Kind::Deposit, huge, d(2027, 1, 1)),
+    )
+    .await;
+    assert!(
+        matches!(&out, Outcome::Rejected { reason, .. } if reason == "invalid_amount"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_value_date_after_the_business_date_is_rejected() {
+    let mut db = support::start().await;
+    let rt = v2();
+    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let cmd = Posting {
+        accepted_on: Some(d(2027, 1, 2)),
+        ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 2))
+    };
+    let out = post(&mut db.client, &rt, &cmd).await;
+    assert!(
+        matches!(&out, Outcome::Rejected { reason, .. } if reason == "invalid_value_date"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn commands_on_one_account_from_eight_connections_all_apply_in_turn() {
+    let mut db = support::start().await;
+    let rt = std::sync::Arc::new(v2());
+    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    at(&db.client, "2027-01-03T09:00").await; // the first of them also rolls two days
+    let mut runs = Vec::new();
+    for _ in 0..8 {
+        let mut c = ledger::db::connect(&db.url).await.unwrap();
+        let rt = rt.clone();
+        let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 3));
+        runs.push(tokio::spawn(async move {
+            commands::post(&mut c, &rt, SIM, &cmd).await
+        }));
+    }
+    for run in runs {
+        assert!(matches!(
+            run.await.unwrap().unwrap(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let ev = events(&db.client, id).await;
+    let versions: Vec<i64> = ev.iter().map(|e| e["version"].as_i64().unwrap()).collect();
+    assert_eq!(versions, (1..=ev.len() as i64).collect::<Vec<_>>());
+    assert_eq!(
+        ev.iter().filter(|e| e["event_type"] == "deposited").count(),
+        8
+    );
+    let (state, _, _, _) = state(&db.client, id).await;
+    let acc = rt.load_state(state).unwrap();
+    let balance = rt.position(&acc, "balance").unwrap();
+    assert_eq!(balance, dec!(80.00));
+}
+
 /// Commands run on a multi-threaded server: the future must be `Send`.
 #[allow(dead_code)]
 fn post_is_send(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) {
