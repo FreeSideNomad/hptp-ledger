@@ -15,6 +15,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }
 rust_decimal = { version = "1.43", features = ["db-tokio-postgres", "serde-with-str"] }
 rust_decimal_macros = "1.36"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 jiff = { version = "1.1", features = ["serde"] }
