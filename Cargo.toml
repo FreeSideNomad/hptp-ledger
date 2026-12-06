@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/ledger"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+# ../transaction-rules-0.2 from the workspace root is the same directory as
+# ../../../transaction-rules-0.2 from crates/ledger.
+[workspace.dependencies]
+transaction-rules = { path = "../transaction-rules-0.2" }
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }
+serde_json = "1"
+tracing = "0.1"
+testcontainers = "0.24"
+testcontainers-modules = { version = "0.12", features = ["postgres"] }
