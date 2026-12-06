@@ -1,6 +1,7 @@
 //! Rolling an account up to the clock's date without a command: the roll-in sweep and an
 //! operator's roll after a fix.
 use crate::clock::{self, Clock};
+use crate::dayend::Announcer;
 use crate::events::AccountEvents;
 use crate::store::{self, AccountUpdate};
 use crate::{LedgerError, dayend};
@@ -48,13 +49,16 @@ pub async fn catch_up(
     };
     let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
     dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
-    let mut announced = row.failure_announced && rolled.failed == row.day_end_failed;
-    let mut published = false;
-    if let Some(day) = rolled.failed.filter(|d| *d < today && !announced) {
+    let (announced, publish) = dayend::announcement(
+        Announcer::Sweep,
+        row.day_end_failed,
+        row.failure_announced,
+        rolled.failed,
+        today,
+    );
+    if let Some(day) = publish {
         let reason = rolled.reason.as_deref().unwrap_or("unknown");
         ev.day_end_failed(today, day, reason);
-        announced = true;
-        published = true;
     }
     let update = AccountUpdate {
         open_day: rolled.open_day,
@@ -73,6 +77,6 @@ pub async fn catch_up(
     Ok(CatchUp {
         rolled: rolled.days.iter().map(|d| d.day).collect(),
         failed: rolled.failed,
-        announced: published,
+        announced: publish.is_some(),
     })
 }

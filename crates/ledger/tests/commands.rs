@@ -7,7 +7,7 @@ use ledger::dayend::StoredPending;
 use ledger::open::{self, OpenAccount};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use support::{SIM, at, broken_v2, d, event_types, events, v2};
+use support::{SIM, at, broken_v2, d, event_types, events, partly_fixed_v2, v2};
 use tokio_postgres::Client;
 use transaction_rules::{
     AccountState, AccountTypeRuntime, ExternalTransaction, OpenParams, Pending,
@@ -645,6 +645,79 @@ async fn a_command_after_a_fix_books_late_only_once_the_failure_was_announced() 
             .unwrap();
         assert_eq!((r.get::<_, bool>(0), r.get::<_, bool>(1)), (true, false));
     }
+}
+
+#[tokio::test]
+async fn a_partial_fix_by_command_announces_the_next_failed_day() {
+    let mut db = support::start().await;
+    let broken = broken_v2();
+    let id = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
+    let big = posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1));
+    post(&mut db.client, &broken, &big).await;
+    at(&db.client, "2027-01-02T00:10").await;
+    assert!(
+        ledger::catch_up::catch_up(&mut db.client, &broken, SIM, id)
+            .await
+            .unwrap()
+            .announced
+    );
+
+    // the partial fix closes 1 January (late) and fails on 2 January
+    at(&db.client, "2027-01-04T09:00").await;
+    let cmd = posting(id, Kind::Deposit, dec!(1.00), d(2027, 1, 4));
+    assert_eq!(
+        post(&mut db.client, &partly_fixed_v2(), &cmd).await,
+        Outcome::UnderRepair { day: d(2027, 1, 2) }
+    );
+    let ev = events(&db.client, id).await;
+    let last = ev.last().unwrap();
+    assert_eq!(
+        (
+            last["event_type"].as_str(),
+            last["day"].as_str(),
+            last["booking_date"].as_str()
+        ),
+        (
+            Some("day_end_failed"),
+            Some("2027-01-02"),
+            Some("2027-01-04")
+        )
+    );
+    let r = db
+        .client
+        .query_one(
+            "SELECT day_end_failed::text, failure_announced FROM account WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.get::<_, Option<String>>(0), r.get::<_, bool>(1)),
+        (Some("2027-01-02".into()), true)
+    );
+
+    // the full fix books 2 and 3 January on the repair day too
+    assert!(matches!(
+        post(&mut db.client, &v2(), &cmd).await,
+        Outcome::Accepted { .. }
+    ));
+    let closed: Vec<_> = events(&db.client, id)
+        .await
+        .into_iter()
+        .filter(|e| e["event_type"] == "day_closed")
+        .map(|e| {
+            (
+                e["day"].as_str().unwrap().to_string(),
+                e["booking_date"].as_str().unwrap().to_string(),
+                e["late"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    let late = |day: &str| (day.to_string(), "2027-01-04".to_string(), true);
+    assert_eq!(
+        closed,
+        [late("2027-01-01"), late("2027-01-02"), late("2027-01-03")]
+    );
 }
 
 /// Commands run on a multi-threaded server: the future must be `Send`.

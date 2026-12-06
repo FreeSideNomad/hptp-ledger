@@ -1,7 +1,7 @@
 //! Deposits and withdrawals: roll first if due, post, compute the next pending day-end.
 use crate::LedgerError;
 use crate::clock::{self, Clock};
-use crate::dayend::{self, Rolled};
+use crate::dayend::{self, Announcer, Rolled};
 use crate::events::AccountEvents;
 use crate::store::{self, AccountRow, AccountUpdate};
 use jiff::civil::Date;
@@ -73,6 +73,8 @@ enum Step {
 
 struct Decision {
     rolled: Rolled,
+    /// The failed day to publish `day_end_failed` for, after the rolled days.
+    announce: Option<Date>,
     step: Step,
     update: AccountUpdate,
 }
@@ -115,6 +117,10 @@ pub async fn post(
 
     let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
     dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
+    if let Some(day) = d.announce {
+        let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
+        ev.day_end_failed(business, day, reason);
+    }
     let outcome = match d.step {
         Step::Posted(postings) => {
             store::insert_ledger(&tx, row.id, business, Some(cmd.txn_id), &postings).await?;
@@ -220,16 +226,24 @@ fn decide(
             other => return Err(LedgerError::Engine(format!("unexpected outcome {other:?}"))),
         }
     };
+    let (announced, announce) = dayend::announcement(
+        Announcer::Command,
+        row.day_end_failed,
+        row.failure_announced,
+        failed,
+        business,
+    );
     let update = AccountUpdate {
         open_day: rolled.open_day,
         engine_state: serde_json::to_value(rt.save_state(&acc)?)?,
         pending,
         version: row.version,
         day_end_failed: failed,
-        failure_announced: row.failure_announced && failed == row.day_end_failed,
+        failure_announced: announced,
     };
     Ok(Decision {
         rolled,
+        announce,
         step,
         update,
     })

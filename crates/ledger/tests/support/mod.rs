@@ -81,33 +81,34 @@ pub fn v2() -> AccountTypeRuntime {
     ledger::product::load(&product_path("everyday_savings.v2.json")).unwrap()
 }
 
-/// Version 2 with a broken accrual: its day-end fails while the balance is over 900,000.00.
-/// Same version and shape, so `v2()` loads its accounts: that is the operator's fix.
-pub fn broken_v2() -> AccountTypeRuntime {
+/// Version 2 with its accrual expression rewritten by `change`: same version and shape.
+fn accrual_changed(change: impl Fn(&str) -> String) -> AccountTypeRuntime {
     let json = std::fs::read_to_string(product_path("everyday_savings.v2.json")).unwrap();
     let mut p: serde_json::Value = serde_json::from_str(&json).unwrap();
     for s in p["scheduled_transactions"].as_array_mut().unwrap() {
         if s["transaction_type"] == "accrual" {
             let e = s["amount_expression"].as_str().unwrap().to_string();
-            s["amount_expression"] = format!("{e} / (account.balance > 900000 ? 0 : 1)").into();
+            s["amount_expression"] = change(&e).into();
         }
     }
     let p: AccountType = serde_json::from_value(p).unwrap();
     AccountTypeRuntime::new(p).unwrap()
 }
 
+/// Version 2 with a broken accrual: its day-end fails while the balance is over 900,000.00.
+/// Same version and shape, so `v2()` loads its accounts: that is the operator's fix.
+pub fn broken_v2() -> AccountTypeRuntime {
+    accrual_changed(|e| format!("{e} / (account.balance > 900000 ? 0 : 1)"))
+}
+
+/// A partial fix of `broken_v2`: the day-end works until interest has been accrued, then fails.
+pub fn partly_fixed_v2() -> AccountTypeRuntime {
+    accrual_changed(|e| format!("{e} / (account.accrued > 0 ? 0 : 1)"))
+}
+
 /// Version 2 with the accrual doubled: same version and shape, other formulas.
 pub fn doubled_v2() -> AccountTypeRuntime {
-    let json = std::fs::read_to_string(product_path("everyday_savings.v2.json")).unwrap();
-    let mut p: serde_json::Value = serde_json::from_str(&json).unwrap();
-    for s in p["scheduled_transactions"].as_array_mut().unwrap() {
-        if s["transaction_type"] == "accrual" {
-            let e = s["amount_expression"].as_str().unwrap().to_string();
-            s["amount_expression"] = format!("({e}) * 2").into();
-        }
-    }
-    let p: AccountType = serde_json::from_value(p).unwrap();
-    AccountTypeRuntime::new(p).unwrap()
+    accrual_changed(|e| format!("({e}) * 2"))
 }
 
 // ---- the simulated clock (Task 3) ----

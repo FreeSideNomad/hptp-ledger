@@ -37,6 +37,37 @@ pub struct Rolled {
     pub reason: Option<String>,
 }
 
+/// Who announces a failed day: the sweep (`catch_up`) announces any flag left on a day before
+/// the date it runs; a command only carries an earlier announcement forward, to the day a
+/// partial repair stopped on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Announcer {
+    Sweep,
+    Command,
+}
+
+/// After a roll: whether the account's flag is announced, and the day to publish
+/// `day_end_failed` for now, if any. A flag that is announced stays announced until it clears
+/// or moves; a moved flag of an announced account is announced again at once, so its later
+/// days are still booked late.
+pub fn announcement(
+    who: Announcer,
+    was_flagged: Option<Date>,
+    was_announced: bool,
+    failed: Option<Date>,
+    run_date: Date,
+) -> (bool, Option<Date>) {
+    if was_announced && failed == was_flagged {
+        return (true, None);
+    }
+    match failed {
+        Some(day) if day < run_date && (was_announced || who == Announcer::Sweep) => {
+            (true, Some(day))
+        }
+        _ => (false, None),
+    }
+}
+
 /// `account.pending`: the engine's pending day-end and the fingerprint of the product that
 /// computed it. The engine checks the product's version and shape, not its formulas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
