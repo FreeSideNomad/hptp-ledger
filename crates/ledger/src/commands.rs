@@ -1,0 +1,257 @@
+//! Deposits and withdrawals: roll first if due, post, compute the next pending day-end.
+use crate::LedgerError;
+use crate::clock::{self, Clock};
+use crate::dayend::{self, Rolled};
+use crate::events::AccountEvents;
+use crate::store::{self, AccountRow, AccountUpdate};
+use jiff::civil::Date;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use tokio_postgres::Client;
+use transaction_rules::{AccountTypeRuntime, ExternalTransaction, PostOutcome, Transaction};
+use uuid::Uuid;
+
+/// How many days before the accepted day a command may be value-dated
+/// (docs/business/deposit-account.md, "Deposit"). A product parameter in the business rules;
+/// a constant here because the product file has no field for it.
+pub const REQUEST_WINDOW_DAYS: i64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Deposit,
+    Withdrawal,
+}
+
+impl Kind {
+    /// The product's transaction type.
+    pub fn posting_type(self) -> &'static str {
+        match self {
+            Kind::Deposit => "deposit",
+            Kind::Withdrawal => "withdrawal",
+        }
+    }
+}
+
+/// A deposit or withdrawal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Posting {
+    pub txn_id: Uuid,
+    pub account_id: i64,
+    pub kind: Kind,
+    pub amount: Decimal,
+    /// Required. The business date, or earlier within the windows of [`post`]'s rules: then the
+    /// posting is back-valued.
+    pub value_date: Date,
+    /// The day the bank accepted the command; the business date by default.
+    pub accepted_on: Option<Date>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Outcome {
+    Accepted {
+        booking_date: Date,
+        value_date: Date,
+        version: i64,
+    },
+    Rejected {
+        reason: String,
+        rule: String,
+        version: i64,
+    },
+    /// The account's day-end failed for `day` and it hasn't been fixed: nothing was posted and
+    /// nothing is recorded for the command, so it can be sent again after the repair.
+    UnderRepair { day: Date },
+}
+
+enum Step {
+    Posted(Vec<Transaction>),
+    Rejected { reason: String, rule: String },
+    UnderRepair(Date),
+}
+
+struct Decision {
+    rolled: Rolled,
+    step: Step,
+    update: AccountUpdate,
+}
+
+/// Post a deposit or withdrawal, idempotently by `txn_id`.
+pub async fn post(
+    c: &mut Client,
+    rt: &AccountTypeRuntime,
+    clock: Clock,
+    cmd: &Posting,
+) -> Result<Outcome, LedgerError> {
+    let tx = c.transaction().await?;
+    store::lock_command(&tx, cmd.txn_id).await?;
+    // the amount normalised, so a retry of 10.0 as 10.00 is the same command
+    let command = serde_json::to_value(Posting {
+        amount: cmd.amount.normalize(),
+        ..cmd.clone()
+    })?;
+    if let Some((stored, outcome)) = store::outcome(&tx, cmd.txn_id).await? {
+        if stored != command {
+            return Err(LedgerError::Conflict(format!(
+                "{} was a different command",
+                cmd.txn_id
+            )));
+        }
+        return Ok(serde_json::from_value(outcome)?);
+    }
+    let row = store::lock_account(&tx, cmd.account_id)
+        .await?
+        .ok_or_else(|| LedgerError::NotFound(format!("account {}", cmd.account_id)))?;
+    let now = clock::now(&tx, clock).await?;
+    let business = clock::business_date(clock::date_in(now, &row.time_zone)?, row.open_day);
+    let value_date = cmd.value_date;
+    let history = if value_date < business && value_date >= row.opened_on {
+        store::history(&tx, row.id, value_date).await?
+    } else {
+        Vec::new()
+    };
+    let d = decide(rt, &row, cmd, business, value_date, history)?;
+
+    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
+    let outcome = match d.step {
+        Step::Posted(postings) => {
+            store::insert_ledger(&tx, row.id, business, Some(cmd.txn_id), &postings).await?;
+            ev.postings(rt.product(), business, Some(cmd.txn_id), &postings)?;
+            Outcome::Accepted {
+                booking_date: business,
+                value_date,
+                version: ev.version(),
+            }
+        }
+        Step::Rejected { reason, rule } => {
+            let posting_type = cmd.kind.posting_type();
+            ev.rejected(
+                business,
+                cmd.txn_id,
+                posting_type,
+                cmd.amount,
+                value_date,
+                &reason,
+                &rule,
+            );
+            Outcome::Rejected {
+                reason,
+                rule,
+                version: ev.version(),
+            }
+        }
+        Step::UnderRepair(day) => Outcome::UnderRepair { day },
+    };
+    let update = AccountUpdate {
+        version: ev.version(),
+        ..d.update
+    };
+    store::update_account(&tx, row.id, &update).await?;
+    store::insert_outbox(&tx, &ev.rows).await?;
+    if !matches!(outcome, Outcome::UnderRepair { .. }) {
+        store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
+    }
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// The engine work of a command, between the reads and the writes.
+fn decide(
+    rt: &AccountTypeRuntime,
+    row: &AccountRow,
+    cmd: &Posting,
+    business: Date,
+    value_date: Date,
+    mut history: Vec<Transaction>,
+) -> Result<Decision, LedgerError> {
+    let (mut acc, pending) = dayend::load(rt, row)?;
+    let rolled = dayend::roll_to(
+        rt,
+        &mut acc,
+        row.open_day,
+        pending,
+        row.day_end_failed,
+        business,
+        row.failure_announced,
+        business,
+    )?;
+    let mut pending = rolled
+        .pending
+        .clone()
+        .map(|p| dayend::store_pending(rt, p))
+        .transpose()?;
+    let mut failed = rolled.failed;
+    let step = if let Some(day) = failed.filter(|d| *d < business) {
+        Step::UnderRepair(day)
+    } else if let Some(reason) = invalid(rt, row, cmd, business, value_date) {
+        Step::Rejected {
+            reason: reason.into(),
+            rule: "command".into(),
+        }
+    } else {
+        let ext = ExternalTransaction {
+            transaction_type: cmd.kind.posting_type().into(),
+            amount: cmd.amount,
+            value_date,
+        };
+        let outcome = if value_date == business {
+            rt.post(&mut acc, &ext)?
+        } else {
+            history.extend(
+                rolled
+                    .days
+                    .iter()
+                    .flat_map(|d| d.postings.iter())
+                    .filter(|t| t.value_date >= value_date)
+                    .cloned(),
+            );
+            history.sort_by_key(|t| t.sequence);
+            rt.post_back_valued(&mut acc, &ext, &history)?
+        };
+        match outcome {
+            PostOutcome::Posted => {
+                let postings = rt.take_postings(&mut acc);
+                (pending, failed) = dayend::pending_or_flag(rt, &acc, business)?;
+                Step::Posted(postings)
+            }
+            PostOutcome::Rejected { reason, rule } => Step::Rejected { reason, rule },
+            other => return Err(LedgerError::Engine(format!("unexpected outcome {other:?}"))),
+        }
+    };
+    let update = AccountUpdate {
+        open_day: rolled.open_day,
+        engine_state: serde_json::to_value(rt.save_state(&acc)?)?,
+        pending,
+        version: row.version,
+        day_end_failed: failed,
+        failure_announced: row.failure_announced && failed == row.day_end_failed,
+    };
+    Ok(Decision {
+        rolled,
+        step,
+        update,
+    })
+}
+
+/// The command's rejection reason, if it breaks a rule of docs/business/deposit-account.md.
+fn invalid(
+    rt: &AccountTypeRuntime,
+    row: &AccountRow,
+    cmd: &Posting,
+    business: Date,
+    value_date: Date,
+) -> Option<&'static str> {
+    if cmd.amount <= Decimal::ZERO || cmd.amount.normalize().scale() > 2 {
+        return Some("invalid_amount");
+    }
+    let accepted = cmd.accepted_on.unwrap_or(business).min(business);
+    let days_before = |a: Date, b: Date| (a - b).get_days() as i64;
+    let max_back = i64::from(rt.product().max_back_value_days);
+    let bad = value_date > accepted
+        || days_before(accepted, value_date) > REQUEST_WINDOW_DAYS
+        || value_date < row.opened_on
+        || days_before(business, value_date) > max_back;
+    bad.then_some("invalid_value_date")
+}
