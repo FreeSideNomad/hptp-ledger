@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod db;
 pub mod error;
+pub mod events;
 pub mod product;
 
 pub use error::LedgerError;

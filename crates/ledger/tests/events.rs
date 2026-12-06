@@ -1,0 +1,159 @@
+mod support;
+
+use ledger::events::{AccountEvents, posting_event_type};
+use rust_decimal_macros::dec;
+use serde_json::json;
+use support::d;
+use transaction_rules::Transaction;
+use uuid::Uuid;
+
+fn recorded() -> jiff::Timestamp {
+    "2027-01-01T17:00:00Z".parse().unwrap()
+}
+
+#[test]
+fn posting_types_map_to_event_types() {
+    let cases = [
+        ("deposit", false, ("deposited", None)),
+        ("withdrawal", false, ("withdrawn", None)),
+        ("accrual", false, ("interest_accrued", None)),
+        ("accrual", true, ("interest_adjusted", None)),
+        ("capitalise", false, ("interest_capitalised", None)),
+        (
+            "capitalise",
+            true,
+            ("month_end_adjusted", Some("interest_capitalised")),
+        ),
+        (
+            "withholding_tax",
+            true,
+            ("month_end_adjusted", Some("tax_withheld")),
+        ),
+        ("fee", false, ("fee_charged", None)),
+        ("fee", true, ("month_end_adjusted", Some("fee_charged"))),
+        (
+            "fee_waived",
+            true,
+            ("month_end_adjusted", Some("fee_waived")),
+        ),
+    ];
+    for (name, adjustment, expected) in cases {
+        assert_eq!(
+            posting_event_type(name, adjustment).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+    assert!(posting_event_type("deposit", true).is_err());
+    assert!(posting_event_type("lower_min", false).is_err());
+}
+
+#[test]
+fn account_events_share_the_envelope_and_number_versions_from_the_last() {
+    let mut ev = AccountEvents::new(7, 1, 4, recorded());
+    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "division by zero");
+    ev.account_opened("everyday_savings", 2, d(2027, 1, 2));
+    assert_eq!(ev.version(), 6);
+    assert_eq!(ev.rows[0].event_id, "7:5");
+    assert_eq!((ev.rows[0].account_id, ev.rows[0].transit_id), (7, 1));
+    assert_eq!(
+        ev.rows[0].payload,
+        json!({
+            "event_id": "7:5", "event_type": "day_end_failed", "account_id": 7, "transit_id": 1,
+            "version": 5, "booking_date": "2027-01-02", "recorded_at": "2027-01-01T17:00:00Z",
+            "day": "2027-01-01", "reason": "division by zero",
+        })
+    );
+    assert_eq!(ev.rows[1].payload["product_version"], 2);
+    assert_eq!(ev.rows[1].payload["opened_on"], "2027-01-02");
+}
+
+#[test]
+fn posting_events_carry_the_posting_fields() {
+    let rt = support::v2();
+    let types = &rt.product().transaction_types;
+    let ty = |n: &str| types.iter().position(|t| t.name == n).unwrap() as u16;
+    let txn = Uuid::nil();
+    let mut ev = AccountEvents::new(7, 1, 0, recorded());
+    let postings = [
+        Transaction {
+            value_date: d(2027, 1, 30),
+            transaction_type: ty("deposit"),
+            amount: dec!(1000.00),
+            sequence: 40,
+            ..Default::default()
+        },
+        Transaction {
+            value_date: d(2027, 1, 31),
+            transaction_type: ty("fee"),
+            amount: dec!(-5.00),
+            system_generated: true,
+            sequence: 41,
+            parent: Some(40),
+            adjustment: true,
+            ..Default::default()
+        },
+    ];
+    ev.postings(rt.product(), d(2027, 2, 2), Some(txn), &postings)
+        .unwrap();
+    let p = &ev.rows[0].payload;
+    assert_eq!(p["event_type"], "deposited");
+    assert_eq!(p["amount"], "1000.00");
+    assert_eq!(p["sequence"], 40);
+    assert_eq!(p["parent_sequence"], serde_json::Value::Null);
+    assert_eq!(p["txn_id"], json!(txn));
+    assert!(p.get("item").is_none());
+    let p = &ev.rows[1].payload;
+    assert_eq!(p["event_type"], "month_end_adjusted");
+    assert_eq!(
+        (p["item"].as_str(), p["month"].as_str()),
+        (Some("fee_charged"), Some("2027-01"))
+    );
+    assert_eq!(
+        (p["amount"].as_str(), p["adjustment"].as_bool()),
+        (Some("-5.00"), Some(true))
+    );
+    assert_eq!(p["parent_sequence"], 40);
+    assert_eq!(p["booking_date"], "2027-02-02");
+}
+
+#[test]
+fn day_closed_names_every_position_and_rejections_carry_the_rule() {
+    let rt = support::v2();
+    let n = rt.product().positions.len();
+    let mut ev = AccountEvents::new(7, 1, 0, recorded());
+    let positions: Vec<_> = (0..n)
+        .map(|i| rust_decimal::Decimal::from(i as i64))
+        .collect();
+    ev.day_closed(
+        rt.product(),
+        d(2027, 1, 1),
+        d(2027, 1, 1),
+        &positions,
+        false,
+    );
+    ev.rejected(
+        d(2027, 1, 1),
+        Uuid::nil(),
+        "withdrawal",
+        dec!(10.00),
+        d(2027, 1, 1),
+        "insufficient_funds",
+        "no_overdraft",
+    );
+    let p = &ev.rows[0].payload;
+    assert_eq!(p["positions"].as_object().unwrap().len(), n);
+    assert_eq!(p["positions"]["balance"], "0");
+    assert_eq!(p["positions"]["min_monthly_balance"], "6");
+    assert_eq!(
+        (p["day"].as_str(), p["late"].as_bool()),
+        (Some("2027-01-01"), Some(false))
+    );
+    let p = &ev.rows[1].payload;
+    assert_eq!(p["event_type"], "transaction_rejected");
+    assert_eq!(
+        (p["reason"].as_str(), p["rule"].as_str()),
+        (Some("insufficient_funds"), Some("no_overdraft"))
+    );
+    assert_eq!(p["amount"], "10.00");
+}
