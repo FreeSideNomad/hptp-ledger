@@ -6,5 +6,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+ledger.workspace = true
+jiff.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
