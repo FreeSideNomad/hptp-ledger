@@ -98,11 +98,20 @@ impl AccountEvents {
         });
     }
 
-    pub fn account_opened(&mut self, product: &str, product_version: u32, opened_on: Date) {
+    /// `txn_id` is the opening command's: with asynchronous intake it is how the client learns
+    /// its new account's id.
+    pub fn account_opened(
+        &mut self,
+        product: &str,
+        product_version: u32,
+        opened_on: Date,
+        txn_id: Uuid,
+    ) {
         let fields = obj(json!({
             "product": product,
             "product_version": product_version,
             "opened_on": opened_on.to_string(),
+            "txn_id": txn_id,
         }));
         self.push("account_opened", opened_on, fields);
     }

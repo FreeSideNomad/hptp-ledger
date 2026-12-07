@@ -52,7 +52,7 @@ fn posting_types_map_to_event_types() {
 fn account_events_share_the_envelope_and_number_versions_from_the_last() {
     let mut ev = AccountEvents::new(7, 1, 4, recorded());
     ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "division by zero");
-    ev.account_opened("everyday_savings", 2, d(2027, 1, 2));
+    ev.account_opened("everyday_savings", 2, d(2027, 1, 2), Uuid::nil());
     assert_eq!(ev.version(), 6);
     assert_eq!(ev.rows[0].event_id, "7:5");
     assert_eq!((ev.rows[0].account_id, ev.rows[0].transit_id), (7, 1));
@@ -66,6 +66,7 @@ fn account_events_share_the_envelope_and_number_versions_from_the_last() {
     );
     assert_eq!(ev.rows[1].payload["product_version"], 2);
     assert_eq!(ev.rows[1].payload["opened_on"], "2027-01-02");
+    assert_eq!(ev.rows[1].payload["txn_id"], Uuid::nil().to_string());
 }
 
 #[test]

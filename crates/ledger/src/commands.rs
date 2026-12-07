@@ -253,6 +253,12 @@ fn decide(
     })
 }
 
+/// An amount a command may carry: more than zero, at most 2 decimal places (`10.000` is 2),
+/// and less than 10^28. The intake checks it before queueing; the ledger checks it again.
+pub fn amount_is_valid(amount: Decimal) -> bool {
+    amount > Decimal::ZERO && amount.normalize().scale() <= 2 && amount < MAX_AMOUNT
+}
+
 /// The command's rejection reason, if it breaks a rule of docs/business/deposit-account.md.
 fn invalid(
     rt: &AccountTypeRuntime,
@@ -261,8 +267,7 @@ fn invalid(
     business: Date,
     value_date: Date,
 ) -> Option<&'static str> {
-    if cmd.amount <= Decimal::ZERO || cmd.amount.normalize().scale() > 2 || cmd.amount >= MAX_AMOUNT
-    {
+    if !amount_is_valid(cmd.amount) {
         return Some("invalid_amount");
     }
     let accepted = cmd.accepted_on.unwrap_or(business).min(business);

@@ -40,6 +40,7 @@ async fn an_account_opens_on_the_transits_date_with_its_pending_day_end() {
         (Some("everyday_savings"), Some("2027-01-01"))
     );
     assert_eq!(ev[0]["recorded_at"], "2027-01-02T04:30:00Z");
+    assert_eq!(ev[0]["txn_id"], cmd.txn_id.to_string());
 }
 
 #[tokio::test]

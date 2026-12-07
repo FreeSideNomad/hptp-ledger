@@ -789,6 +789,22 @@ async fn commands_on_one_account_from_eight_connections_all_apply_in_turn() {
     assert_eq!(balance, dec!(80.00));
 }
 
+#[test]
+fn the_amount_rule_is_shared_with_the_intake() {
+    let huge: Decimal = "10000000000000000000000000000".parse().unwrap(); // 10^28
+    for (amount, valid) in [
+        (dec!(0.01), true),
+        (dec!(10.000), true),
+        (huge - dec!(1), true),
+        (dec!(0), false),
+        (dec!(-1), false),
+        (dec!(0.001), false),
+        (huge, false),
+    ] {
+        assert_eq!(commands::amount_is_valid(amount), valid, "{amount}");
+    }
+}
+
 /// Commands run on a multi-threaded server: the future must be `Send`.
 #[allow(dead_code)]
 fn post_is_send(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) {

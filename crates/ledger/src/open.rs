@@ -78,7 +78,7 @@ pub async fn open_account(
     };
     let product = rt.product();
     let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, now);
-    ev.account_opened(&product.name, product.version, opened_on);
+    ev.account_opened(&product.name, product.version, opened_on, cmd.txn_id);
     ev.postings(product, opened_on, None, &postings)?;
     tx.execute(
         "INSERT INTO account (id, transit_id, product, product_version, opened_on, open_day, engine_state, version)
