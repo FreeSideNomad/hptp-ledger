@@ -3,3 +3,4 @@
 //! queue (TSQ) are [`reliable_command`]'s: one FIFO group per account.
 pub mod command;
 pub mod db;
+pub mod submit;

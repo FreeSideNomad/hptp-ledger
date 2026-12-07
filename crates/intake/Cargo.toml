@@ -10,13 +10,13 @@ ledger.workspace = true
 reliable-command.workspace = true
 tokio-postgres.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 transaction-rules.workspace = true
 tokio.workspace = true
 rust_decimal.workspace = true
-serde_json.workspace = true
 jiff.workspace = true
 rust_decimal_macros.workspace = true
 testcontainers.workspace = true
