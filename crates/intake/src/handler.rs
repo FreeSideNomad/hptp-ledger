@@ -4,7 +4,7 @@ use crate::command::Command;
 use ledger::LedgerError;
 use ledger::clock::Clock;
 use ledger::commands::{self, Outcome};
-use ledger::open;
+use ledger::{open, store};
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
 use tokio_postgres::{Client, Transaction};
@@ -61,8 +61,9 @@ impl Handler for LedgerHandler {
     }
 
     /// A cancelled posting gets a `transaction_rejected` event (reason
-    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing, unless it
-    /// ran after all (its worker lost the message afterwards): then the cancel is refused.
+    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing, unless
+    /// this opening ran after all (its worker lost the message afterwards): then the cancel is
+    /// refused. An opening whose `txn_id` belongs to another command never ran: cancelled.
     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {
         match serde_json::from_value::<Command>(body.clone()) {
             Ok(Command::Post(p)) => commands::cancel(tx, self.clock, &p)
@@ -70,19 +71,18 @@ impl Handler for LedgerHandler {
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             Ok(Command::Open(o)) => {
-                let opened = tx
-                    .query_opt(
-                        "SELECT outcome FROM command_outcome WHERE txn_id = $1",
-                        &[&o.txn_id],
-                    )
+                store::lock_command(tx, o.txn_id)
                     .await
                     .map_err(|e| e.to_string())?;
-                match opened {
-                    Some(r) => Err(format!(
-                        "already opened account {}",
-                        r.get::<_, serde_json::Value>(0)["account_id"]
-                    )),
-                    None => Ok(()),
+                let stored = store::outcome(tx, o.txn_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let this = serde_json::to_value(&o).map_err(|e| e.to_string())?;
+                match stored {
+                    Some((command, outcome)) if command == this => {
+                        Err(format!("already opened account {}", outcome["account_id"]))
+                    }
+                    _ => Ok(()),
                 }
             }
             Err(_) => Ok(()),

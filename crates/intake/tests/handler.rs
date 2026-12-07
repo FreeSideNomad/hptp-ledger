@@ -269,6 +269,8 @@ async fn a_cancelled_command_ends_in_a_rejection_and_the_account_goes_on() {
     let last = events(&db.client, id).await.pop().unwrap();
     assert_eq!(last["event_type"], "transaction_rejected");
     assert_eq!(last["reason"], CANCELLED_BY_OPERATOR);
+    // flagged but not announced: the open day, not yet closed, takes it
+    assert_eq!(last["booking_date"], "2027-01-01");
     assert_eq!(last["txn_id"], withdraw.txn_id().to_string());
     assert_eq!(queued(&db.client).await, 0);
 }
@@ -525,4 +527,51 @@ async fn a_message_run_twice_publishes_one_event() {
         types(&events(&db.client, id).await),
         ["account_opened", "deposited"]
     );
+}
+
+/// An opening parked because its `txn_id` belongs to another command never ran: it can be
+/// cancelled, whatever that other command was.
+#[tokio::test]
+async fn an_opening_parked_for_a_txn_id_of_another_command_can_be_cancelled() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let id = account(&mut db.client, &h.rt).await;
+    let deposit = post(id, Kind::Deposit, dec!(10.00));
+    h.execute(&mut db.client, &deposit).await.unwrap();
+    let first = Command::Open(OpenAccount {
+        txn_id: Uuid::now_v7(),
+        transit_id: 1,
+    });
+    h.execute(&mut db.client, &first).await.unwrap();
+    db.client
+        .execute(
+            "INSERT INTO transit (id, time_zone) VALUES (2, 'Europe/Paris')",
+            &[],
+        )
+        .await
+        .unwrap();
+    for clash in [
+        // the deposit's txn_id
+        OpenAccount {
+            txn_id: deposit.txn_id(),
+            transit_id: 1,
+        },
+        // the first opening's txn_id, for another transit
+        OpenAccount {
+            txn_id: first.txn_id(),
+            transit_id: 2,
+        },
+    ] {
+        let cmd = Command::Open(clash);
+        assert!(matches!(
+            h.execute(&mut db.client, &cmd).await,
+            Err(LedgerError::Conflict(_))
+        ));
+        let tx = db.client.transaction().await.unwrap();
+        h.cancelled(&tx, &serde_json::to_value(&cmd).unwrap())
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    }
 }

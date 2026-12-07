@@ -177,3 +177,24 @@ async fn commands_sent_again_on_a_later_day_after_they_ran_are_queued() {
     }
     assert_eq!(queued(&db.client).await, 4);
 }
+
+/// 21:00 in Toronto is already the next day in UTC: the accepted day is Toronto's.
+#[tokio::test]
+async fn the_accepted_day_is_the_transits_date() {
+    let mut db = support::start().await;
+    let id = account(&mut db).await;
+    at(&db.client, "2027-01-01T21:00").await;
+    submit::submit(&db.client, SIM, &Command::Post(deposit(id)))
+        .await
+        .unwrap();
+    let accepted: String = db
+        .client
+        .query_one(
+            "SELECT message->>'accepted_on' FROM pgmq.q_ledger_commands",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(accepted, "2027-01-01");
+}

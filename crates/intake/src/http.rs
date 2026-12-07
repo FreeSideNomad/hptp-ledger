@@ -91,7 +91,7 @@ fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
     let significant = int.trim_start_matches('0').len() + frac.map_or(0, str::len);
     if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > 2) || significant > 28 {
         return Err(D::Error::custom(format!(
-            "amount {s:?}: digits, with at most 2 decimals after a point"
+            "amount {s:?}: digits, with at most 2 decimals after a point and at most 28 significant digits"
         )));
     }
     s.parse().map_err(D::Error::custom)
@@ -136,7 +136,13 @@ async fn submit(api: &Api, cmd: Command) -> Response {
             vec![format!("txn_id {txn_id} was used for a different command")],
         ),
         Err(SubmitError::Db(e)) => internal(e),
-        Err(SubmitError::Clock(e)) => internal(e),
+        Err(SubmitError::Clock(e)) => {
+            tracing::error!("clock: {e}");
+            problems(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                vec!["clock error".into()],
+            )
+        }
     }
 }
 
