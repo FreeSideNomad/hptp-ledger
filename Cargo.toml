@@ -7,12 +7,10 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
-# ../transaction-rules-0.2 and ../reliable-command, from the workspace root, are siblings of
-# this repository.
+# ../transaction-rules-0.2, from the workspace root, is a sibling of this repository.
 [workspace.dependencies]
 ledger = { path = "crates/ledger" }
-# a sibling checkout until 0.1.0 is on crates.io, then: reliable-command = "0.1"
-reliable-command = { path = "../reliable-command" }
+reliable-command = "0.1"
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1", "with-serde_json-1"] }
