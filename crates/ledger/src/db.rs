@@ -1,12 +1,17 @@
 //! Connecting and migrating.
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, Config, NoTls};
 
 const MIGRATIONS: &[(&str, &str)] =
     &[("0001_ledger", include_str!("../migrations/0001_ledger.sql"))];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.
 pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    connect_with(&url.parse()?).await
+}
+
+/// [`connect`] with settings beyond the URL's (timeouts, keepalives).
+pub async fn connect_with(config: &Config) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::warn!("connection closed: {e}");

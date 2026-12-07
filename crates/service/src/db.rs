@@ -1,0 +1,94 @@
+//! The service's connections. Each is named (`application_name`), so operators can tell them
+//! apart in `pg_stat_activity`, and each bounds how long it waits: connecting, a silent network,
+//! and its statements.
+use std::time::Duration;
+use tokio_postgres::Client;
+
+/// What connecting can fail with: a bad URL or the database.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Each connection attempt (one address of one host in the URL) gives up after this, and the
+/// next address or host is tried. Unless `DATABASE_URL` sets `connect_timeout`.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// TCP keepalive: the first probe after this much silence. Unless `DATABASE_URL` sets
+/// `keepalives_idle` or turns keepalives off.
+pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// Then a probe this often. Unless `DATABASE_URL` sets `keepalives_interval`.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Where the system has `TCP_USER_TIMEOUT` (Linux), data or a probe unacknowledged this long
+/// closes the connection: a silent database is noticed in about 40 s (30 s idle, then the
+/// first probe check after this). Elsewhere keepalive alone closes it, after its system
+/// default count of probes. Unless `DATABASE_URL` sets `tcp_user_timeout`.
+pub const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The operator connection's `statement_timeout`: a cancel or roll waiting on an account a
+/// worker holds gives up after this, so it never stalls the other operator endpoints for long.
+pub const OPERATOR_STATEMENT_TIMEOUT: &str = "10s";
+/// The sweep's `lock_timeout`: an account a command holds is skipped until the next pass.
+pub const SWEEP_LOCK_TIMEOUT: &str = "2s";
+/// The sweep's `statement_timeout`.
+pub const SWEEP_STATEMENT_TIMEOUT: &str = "20s";
+
+/// tokio-postgres's keepalive idle when the URL sets none.
+const DRIVER_KEEPALIVE_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// `url` with this service's defaults for what it leaves unset: the connect timeout, TCP
+/// keepalives and the TCP user timeout. What the URL sets is kept, with two exceptions the
+/// driver cannot tell from unset: a zero value (tokio-postgres ignores it) and
+/// `keepalives_idle=7200` (its default).
+pub fn settings(url: &str, name: &str) -> Result<tokio_postgres::Config, Error> {
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config.application_name(name);
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(CONNECT_TIMEOUT);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(TCP_USER_TIMEOUT);
+    }
+    if config.get_keepalives() {
+        if config.get_keepalives_idle() == DRIVER_KEEPALIVE_IDLE {
+            config.keepalives_idle(KEEPALIVE_IDLE);
+        }
+        if config.get_keepalives_interval().is_none() {
+            config.keepalives_interval(KEEPALIVE_INTERVAL);
+        }
+    }
+    Ok(config)
+}
+
+/// A ledger connection named `name`, with [`settings`]. Every host and address in the URL is
+/// tried in turn, each for its connect timeout. A server that accepts the connection and then
+/// never answers is not bounded here (see the plan's Known costs).
+pub async fn connect_as(url: &str, name: &str) -> Result<Client, Error> {
+    Ok(ledger::db::connect_with(&settings(url, name)?).await?)
+}
+
+/// The connection submissions share.
+pub async fn api(url: &str) -> Result<Client, Error> {
+    connect_as(url, "hptp-ledger api").await
+}
+
+/// The operator endpoints' connection.
+pub async fn operator(url: &str) -> Result<Client, Error> {
+    let c = connect_as(url, "hptp-ledger operator").await?;
+    c.batch_execute(&format!(
+        "SET statement_timeout = '{OPERATOR_STATEMENT_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
+}
+
+/// The sweep's connection.
+pub async fn sweep(url: &str) -> Result<Client, Error> {
+    let c = connect_as(url, "hptp-ledger sweep").await?;
+    c.batch_execute(&format!(
+        "SET lock_timeout = '{SWEEP_LOCK_TIMEOUT}'; SET statement_timeout = '{SWEEP_STATEMENT_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
+}
+
+/// An intake worker's connection; `reliable_command::worker::run` sets its
+/// `statement_timeout`.
+pub async fn worker(url: &str) -> Result<Client, Error> {
+    connect_as(url, "hptp-ledger worker").await
+}

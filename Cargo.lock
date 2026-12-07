@@ -1830,7 +1830,19 @@ dependencies = [
 name = "service"
 version = "0.1.0"
 dependencies = [
+ "intake",
+ "jiff",
  "ledger",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde_json",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "transaction-rules",
+ "uuid",
 ]
 
 [[package]]
