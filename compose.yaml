@@ -1,0 +1,25 @@
+# Local run: PostgreSQL 17 with pgmq, and the service on the wall clock.
+#   docker build --build-context engine=../transaction-rules-0.2 -t hptp-ledger .
+#   OPERATOR_TOKEN=$(openssl rand -hex 16) docker compose up -d
+services:
+  db:
+    image: ghcr.io/pgmq/pg17-pgmq:v1.13.2
+    environment:
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+  ledger:
+    image: hptp-ledger
+    # the process exits when it cannot go on (a lost API connection, a failed start): restart it
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/postgres
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN:?set OPERATOR_TOKEN}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
