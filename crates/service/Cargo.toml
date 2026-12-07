@@ -11,9 +11,11 @@ intake.workspace = true
 transaction-rules.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
 tracing.workspace = true
+axum.workspace = true
 
 [dev-dependencies]
 rust_decimal.workspace = true
@@ -21,3 +23,5 @@ rust_decimal_macros.workspace = true
 uuid.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
+tower.workspace = true
+http-body-util.workspace = true

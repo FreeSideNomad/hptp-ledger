@@ -202,8 +202,10 @@ async fn withdrawal(
     posting(&api, id, Kind::Withdrawal, body).await
 }
 
+/// On the operator connection, so a long list never delays submissions.
 async fn tsq_list(State(api): State<Api>) -> Response {
-    match tsq::list(&*api.db, &db::queue()).await {
+    let c = api.operator.lock().await;
+    match tsq::list(&*c, &db::queue()).await {
         Ok(items) => Json(items).into_response(),
         Err(e) => internal(e),
     }

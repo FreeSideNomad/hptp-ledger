@@ -2,5 +2,6 @@
 //! workers and the roll-in sweep.
 pub mod config;
 pub mod db;
+pub mod operator;
 pub mod shutdown;
 pub mod sweep;

@@ -1830,16 +1830,20 @@ dependencies = [
 name = "service"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "http-body-util",
  "intake",
  "jiff",
  "ledger",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
  "serde_json",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
  "tokio-postgres",
+ "tower",
  "tracing",
  "transaction-rules",
  "uuid",
