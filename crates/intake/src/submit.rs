@@ -16,7 +16,7 @@ pub enum SubmitError {
     /// The `txn_id` already ran as a different command.
     Conflict(uuid::Uuid),
     Db(tokio_postgres::Error),
-    /// The platform clock could not be read (unset simulated clock, unknown time zone).
+    /// The platform clock could not be read, or the transit's time zone is unknown.
     Clock(String),
 }
 

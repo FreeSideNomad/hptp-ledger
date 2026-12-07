@@ -294,3 +294,46 @@ async fn operators_list_retry_and_cancel_tsq_entries() {
     // the retried message is waiting to run again; the cancelled one is gone
     assert_eq!(queued(&db.client).await, 1);
 }
+
+#[tokio::test]
+async fn a_clock_that_cannot_be_read_is_a_clock_error_not_a_database_error() {
+    let mut db = support::start().await;
+    let id = opened(&mut db).await;
+    let app = app(&db.url).await;
+    db.client
+        .execute("UPDATE platform_clock SET instant = NULL", &[])
+        .await
+        .unwrap();
+    let body = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
+    let (status, json) = call(
+        &app,
+        "POST",
+        &format!("/accounts/{id}/deposits"),
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(
+        (status, json),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "problems": ["clock or time zone error"] })
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_amount_of_29_significant_digits_is_refused_naming_the_cap() {
+    let db = support::start().await;
+    let app = app(&db.url).await;
+    let body = json!({
+        "txn_id": Uuid::now_v7(),
+        "amount": "999999999999999999999999999.99",
+        "value_date": "2027-01-01"
+    });
+    let (status, json) = call(&app, "POST", "/accounts/1/deposits", &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        json.to_string().contains("at most 28 significant digits"),
+        "{json}"
+    );
+}

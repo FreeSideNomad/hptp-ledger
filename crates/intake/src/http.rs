@@ -137,10 +137,10 @@ async fn submit(api: &Api, cmd: Command) -> Response {
         ),
         Err(SubmitError::Db(e)) => internal(e),
         Err(SubmitError::Clock(e)) => {
-            tracing::error!("clock: {e}");
+            tracing::error!("clock or time zone: {e}");
             problems(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                vec!["clock error".into()],
+                vec!["clock or time zone error".into()],
             )
         }
     }

@@ -4,7 +4,7 @@ use crate::command::Command;
 use ledger::LedgerError;
 use ledger::clock::Clock;
 use ledger::commands::{self, Outcome};
-use ledger::{open, store};
+use ledger::open;
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
 use tokio_postgres::{Client, Transaction};
@@ -61,31 +61,18 @@ impl Handler for LedgerHandler {
     }
 
     /// A cancelled posting gets a `transaction_rejected` event (reason
-    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing, unless
-    /// this opening ran after all (its worker lost the message afterwards): then the cancel is
-    /// refused. An opening whose `txn_id` belongs to another command never ran: cancelled.
+    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing; its
+    /// message is deleted. That does not stop a copy of it still queued, or a worker that read
+    /// it and stalled, from opening the account later, and it may have run already: before
+    /// telling the client, the operator looks the account up by the `txn_id` that
+    /// `account_opened` carries (an accepted gap, code review of plan 3b, round 3).
     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {
         match serde_json::from_value::<Command>(body.clone()) {
             Ok(Command::Post(p)) => commands::cancel(tx, self.clock, &p)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            Ok(Command::Open(o)) => {
-                store::lock_command(tx, o.txn_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let stored = store::outcome(tx, o.txn_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let this = serde_json::to_value(&o).map_err(|e| e.to_string())?;
-                match stored {
-                    Some((command, outcome)) if command == this => {
-                        Err(format!("already opened account {}", outcome["account_id"]))
-                    }
-                    _ => Ok(()),
-                }
-            }
-            Err(_) => Ok(()),
+            Ok(Command::Open(_)) | Err(_) => Ok(()),
         }
     }
 }

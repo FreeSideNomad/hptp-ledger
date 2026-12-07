@@ -492,26 +492,6 @@ async fn a_cancel_after_the_failure_was_announced_books_on_the_repair_day() {
     assert_eq!(last["booking_date"], "2027-01-05");
 }
 
-/// An opening that ran (and was parked only because its worker lost the message afterwards)
-/// cannot be cancelled: the account exists, so the operator must not tell the client otherwise.
-#[tokio::test]
-async fn cancelling_an_opening_that_ran_is_refused() {
-    let mut db = support::start().await;
-    let h = handler(v2());
-    at(&db.client, "2027-01-01T09:00").await;
-    let cmd = Command::Open(OpenAccount {
-        txn_id: Uuid::now_v7(),
-        transit_id: 1,
-    });
-    h.execute(&mut db.client, &cmd).await.unwrap();
-    let tx = db.client.transaction().await.unwrap();
-    let refused = h
-        .cancelled(&tx, &serde_json::to_value(&cmd).unwrap())
-        .await
-        .unwrap_err();
-    assert!(refused.contains("already opened account"), "{refused}");
-}
-
 /// A message read again after its command committed (the worker died before deleting it)
 /// publishes nothing more.
 #[tokio::test]
@@ -529,8 +509,7 @@ async fn a_message_run_twice_publishes_one_event() {
     );
 }
 
-/// An opening parked because its `txn_id` belongs to another command never ran: it can be
-/// cancelled, whatever that other command was.
+/// A parked opening is cancelled by deleting it, whatever holds its `txn_id`.
 #[tokio::test]
 async fn an_opening_parked_for_a_txn_id_of_another_command_can_be_cancelled() {
     let mut db = support::start().await;
