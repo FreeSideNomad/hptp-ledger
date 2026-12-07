@@ -79,3 +79,67 @@ where
     }
     panic!("not within 20 s: {what}");
 }
+
+// ---- Kafka ----
+
+use rdkafka::ClientConfig;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::message::Message;
+use testcontainers_modules::kafka::apache;
+use uuid::Uuid;
+
+pub struct Kafka {
+    pub brokers: String,
+    pub container: ContainerAsync<apache::Kafka>,
+}
+
+/// A single Kafka broker (KRaft), `apache/kafka-native:3.8.0`.
+pub async fn start_kafka() -> Kafka {
+    let container = apache::Kafka::default().start().await.unwrap();
+    let port = container
+        .get_host_port_ipv4(apache::KAFKA_PORT)
+        .await
+        .unwrap();
+    Kafka {
+        brokers: format!("127.0.0.1:{port}"),
+        container,
+    }
+}
+
+/// A message as a consumer reads it: key, payload, partition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Received {
+    pub key: String,
+    pub payload: String,
+    pub partition: i32,
+}
+
+/// Read `topic` from its start until `done` holds for what was read; panics after 30 s.
+pub async fn consume_until(
+    brokers: &str,
+    topic: &str,
+    done: impl Fn(&[Received]) -> bool,
+) -> Vec<Received> {
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set("group.id", Uuid::now_v7().to_string())
+        .set("auto.offset.reset", "earliest")
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap();
+    consumer.subscribe(&[topic]).unwrap();
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !done(&got) {
+        let m = tokio::time::timeout_at(deadline, consumer.recv())
+            .await
+            .unwrap_or_else(|_| panic!("after 30 s, read only {got:?}"))
+            .unwrap();
+        got.push(Received {
+            key: String::from_utf8(m.key().unwrap().to_vec()).unwrap(),
+            payload: String::from_utf8(m.payload().unwrap().to_vec()).unwrap(),
+            partition: m.partition(),
+        });
+    }
+    got
+}

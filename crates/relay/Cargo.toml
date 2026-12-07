@@ -9,6 +9,7 @@ publish.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 tracing.workspace = true
+rdkafka.workspace = true
 
 [dev-dependencies]
 ledger.workspace = true
@@ -18,4 +19,4 @@ rust_decimal_macros.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 testcontainers.workspace = true
-testcontainers-modules.workspace = true
+testcontainers-modules = { workspace = true, features = ["kafka"] }
