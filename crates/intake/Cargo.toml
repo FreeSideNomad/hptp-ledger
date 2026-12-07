@@ -9,15 +9,19 @@ publish.workspace = true
 ledger.workspace = true
 reliable-command.workspace = true
 transaction-rules.workspace = true
+tokio.workspace = true
 tokio-postgres.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+jiff.workspace = true
+tracing.workspace = true
+axum.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
-rust_decimal.workspace = true
-jiff.workspace = true
 rust_decimal_macros.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
+tower.workspace = true
+http-body-util.workspace = true

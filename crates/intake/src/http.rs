@@ -1,0 +1,245 @@
+//! The HTTP API: validate a command, queue it, answer `202 Accepted`. The account's event is
+//! the result; nothing waits for it. The TSQ's operator endpoints are a separate router, so
+//! they are never served to the clients that send commands.
+use crate::command::Command;
+use crate::db;
+use crate::handler::LedgerHandler;
+use crate::submit::{self, SubmitError};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jiff::civil::Date;
+use ledger::commands::{Kind, Posting};
+use ledger::open::OpenAccount;
+use reliable_command::tsq::{self, CancelError};
+use rust_decimal::Decimal;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio_postgres::Client;
+use uuid::Uuid;
+
+/// What the routes share.
+#[derive(Clone)]
+pub struct Api {
+    /// For submissions: one connection, which tokio-postgres pipelines concurrent queries on.
+    pub db: Arc<Client>,
+    /// For the operator endpoints, which need transactions: one connection, one at a time.
+    pub operator: Arc<Mutex<Client>>,
+    /// Records what a cancel means.
+    pub handler: Arc<LedgerHandler>,
+}
+
+/// The command API, for clients: open an account, deposit, withdraw.
+pub fn command_router(api: Api) -> Router {
+    Router::new()
+        .route("/accounts", post(open))
+        .route("/accounts/{id}/deposits", post(deposit))
+        .route("/accounts/{id}/withdrawals", post(withdrawal))
+        .with_state(api)
+}
+
+/// The operator API: list, retry and cancel TSQ entries. A cancel publishes a rejection for
+/// a customer's command, so this is served only to operators: on its own listener or behind
+/// authentication (plan 4), never next to [`command_router`].
+pub fn operator_router(api: Api) -> Router {
+    Router::new()
+        .route("/tsq", get(tsq_list))
+        .route("/tsq/{id}/retry", post(tsq_retry))
+        .route("/tsq/{id}/cancel", post(tsq_cancel))
+        .with_state(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenBody {
+    txn_id: Uuid,
+    transit_id: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostBody {
+    txn_id: Uuid,
+    /// A decimal string only: a JSON number would pass through a binary float.
+    #[serde(deserialize_with = "strict_amount")]
+    amount: Decimal,
+    value_date: Date,
+    accepted_on: Option<Date>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelBody {
+    note: String,
+}
+
+/// An amount as digits, with at most 2 decimals after a point: `"10"`, `"10.5"`, `"10.50"`.
+/// Not what `Decimal` would also take and round (`"1e2"`, `"1_000"`, `".5"`, 30 decimals).
+fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+    let s = String::deserialize(d)?;
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s.as_str(), None),
+    };
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > 2) {
+        return Err(D::Error::custom(format!(
+            "amount {s:?}: digits, with at most 2 decimals after a point"
+        )));
+    }
+    s.parse().map_err(D::Error::custom)
+}
+
+fn problems(status: StatusCode, problems: Vec<String>) -> Response {
+    (status, Json(json!({ "problems": problems }))).into_response()
+}
+
+fn bad_json(e: JsonRejection) -> Response {
+    problems(StatusCode::BAD_REQUEST, vec![e.body_text()])
+}
+
+fn bad_path(e: PathRejection) -> Response {
+    problems(StatusCode::BAD_REQUEST, vec![e.body_text()])
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    tracing::error!("database: {e}");
+    problems(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        vec!["database error".into()],
+    )
+}
+
+async fn submit(db: &Client, cmd: Command) -> Response {
+    match submit::submit(db, &cmd).await {
+        Ok(_) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "txn_id": cmd.txn_id() })),
+        )
+            .into_response(),
+        Err(SubmitError::Invalid(p)) => problems(StatusCode::BAD_REQUEST, p),
+        Err(SubmitError::UnknownAccount(id)) => {
+            problems(StatusCode::NOT_FOUND, vec![format!("no account {id}")])
+        }
+        Err(SubmitError::UnknownTransit(id)) => {
+            problems(StatusCode::NOT_FOUND, vec![format!("no transit {id}")])
+        }
+        Err(SubmitError::Conflict(txn_id)) => problems(
+            StatusCode::CONFLICT,
+            vec![format!("txn_id {txn_id} was used for a different command")],
+        ),
+        Err(SubmitError::Db(e)) => internal(e),
+    }
+}
+
+async fn open(State(api): State<Api>, body: Result<Json<OpenBody>, JsonRejection>) -> Response {
+    match body {
+        Ok(Json(b)) => {
+            let cmd = Command::Open(OpenAccount {
+                txn_id: b.txn_id,
+                transit_id: b.transit_id,
+            });
+            submit(&api.db, cmd).await
+        }
+        Err(e) => bad_json(e),
+    }
+}
+
+async fn posting(
+    api: &Api,
+    id: Result<Path<i64>, PathRejection>,
+    kind: Kind,
+    body: Result<Json<PostBody>, JsonRejection>,
+) -> Response {
+    let account_id = match id {
+        Ok(Path(id)) => id,
+        Err(e) => return bad_path(e),
+    };
+    match body {
+        Ok(Json(b)) => {
+            let cmd = Command::Post(Posting {
+                txn_id: b.txn_id,
+                account_id,
+                kind,
+                amount: b.amount,
+                value_date: b.value_date,
+                accepted_on: b.accepted_on,
+            });
+            submit(&api.db, cmd).await
+        }
+        Err(e) => bad_json(e),
+    }
+}
+
+async fn deposit(
+    State(api): State<Api>,
+    id: Result<Path<i64>, PathRejection>,
+    body: Result<Json<PostBody>, JsonRejection>,
+) -> Response {
+    posting(&api, id, Kind::Deposit, body).await
+}
+
+async fn withdrawal(
+    State(api): State<Api>,
+    id: Result<Path<i64>, PathRejection>,
+    body: Result<Json<PostBody>, JsonRejection>,
+) -> Response {
+    posting(&api, id, Kind::Withdrawal, body).await
+}
+
+async fn tsq_list(State(api): State<Api>) -> Response {
+    match tsq::list(&*api.db, &db::queue()).await {
+        Ok(items) => Json(items).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+fn no_entry(id: i64) -> Response {
+    problems(
+        StatusCode::NOT_FOUND,
+        vec![format!("no open TSQ entry {id}")],
+    )
+}
+
+async fn tsq_retry(State(api): State<Api>, id: Result<Path<i64>, PathRejection>) -> Response {
+    let id = match id {
+        Ok(Path(id)) => id,
+        Err(e) => return bad_path(e),
+    };
+    let mut c = api.operator.lock().await;
+    match tsq::retry(&mut c, &db::queue(), id).await {
+        Ok(true) => StatusCode::ACCEPTED.into_response(),
+        Ok(false) => no_entry(id),
+        Err(e) => internal(e),
+    }
+}
+
+async fn tsq_cancel(
+    State(api): State<Api>,
+    id: Result<Path<i64>, PathRejection>,
+    body: Result<Json<CancelBody>, JsonRejection>,
+) -> Response {
+    let id = match id {
+        Ok(Path(id)) => id,
+        Err(e) => return bad_path(e),
+    };
+    let note = match body {
+        Ok(Json(b)) => b.note,
+        Err(e) => return bad_json(e),
+    };
+    let mut c = api.operator.lock().await;
+    match tsq::cancel(&mut c, &db::queue(), id, &note, &*api.handler).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => no_entry(id),
+        Err(CancelError::Handler(m)) => {
+            problems(StatusCode::CONFLICT, vec![format!("could not cancel: {m}")])
+        }
+        Err(CancelError::Db(e)) => internal(e),
+    }
+}
