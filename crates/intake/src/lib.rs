@@ -1,0 +1,5 @@
+//! Command intake: an HTTP API that validates commands and queues them, and the handler that
+//! runs them through the ledger. Queueing, order per account, retries and the troubleshooting
+//! queue (TSQ) are [`reliable_command`]'s: one FIFO group per account.
+pub mod command;
+pub mod db;
