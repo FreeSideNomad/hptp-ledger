@@ -99,8 +99,7 @@ async fn well_formed_deposits_and_withdrawals_are_accepted_and_queued() {
     let body = json!({
         "txn_id": Uuid::now_v7(),
         "amount": "4.00",
-        "value_date": "2027-01-01",
-        "accepted_on": "2027-01-01"
+        "value_date": "2027-01-01"
     });
     let (status, _) = call(
         &app,
@@ -174,6 +173,11 @@ async fn a_malformed_or_out_of_range_command_is_a_bad_request() {
             .to_string(),
         json!({ "txn_id": txn, "amount": "10.001", "value_date": "2027-01-01" }).to_string(),
         json!({ "txn_id": txn, "amount": "-5", "value_date": "2027-01-01" }).to_string(),
+        json!({ "txn_id": txn, "amount": "10.000", "value_date": "2027-01-01" }).to_string(),
+        // the accepted day is the intake's
+        json!({ "txn_id": txn, "amount": "10.00", "value_date": "2027-01-01", "accepted_on": "2027-01-01" }).to_string(),
+        // 29 significant digits: Decimal would round it to 10^27
+        json!({ "txn_id": txn, "amount": "999999999999999999999999999.99", "value_date": "2027-01-01" }).to_string(),
         // forms Decimal would take and round
         json!({ "txn_id": txn, "amount": "1.0000000000000000000000000000001", "value_date": "2027-01-01" }).to_string(),
         json!({ "txn_id": txn, "amount": "1e2", "value_date": "2027-01-01" }).to_string(),

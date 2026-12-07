@@ -8,7 +8,7 @@ use ledger::LedgerError;
 use ledger::commands::{CANCELLED_BY_OPERATOR, Kind, Outcome, Posting};
 use ledger::open::{self, OpenAccount};
 use reliable_command::tsq;
-use reliable_command::worker::{self, Config, Failure};
+use reliable_command::worker::{self, Config, Failure, Handler};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use std::sync::Arc;
@@ -137,7 +137,7 @@ async fn a_queued_deposit_and_a_rejected_withdrawal_end_in_their_events() {
         post(id, Kind::Deposit, dec!(100.00)),
         post(id, Kind::Withdrawal, dec!(500.00)),
     ] {
-        submit::submit(&db.client, &cmd).await.unwrap();
+        submit::submit(&db.client, SIM, &cmd).await.unwrap();
     }
     drain(&mut db.client, &h).await;
     let ev = events(&db.client, id).await;
@@ -158,7 +158,7 @@ async fn a_queued_opening_announces_its_command_id() {
         txn_id: txn,
         transit_id: 1,
     });
-    submit::submit(&db.client, &cmd).await.unwrap();
+    submit::submit(&db.client, SIM, &cmd).await.unwrap();
     drain(&mut db.client, &h).await;
     let ev: serde_json::Value = db
         .client
@@ -195,7 +195,7 @@ async fn a_malformed_message_is_parked() {
 async fn under_repair(db: &mut support::Db, h: &LedgerHandler) -> i64 {
     at(&db.client, "2027-01-01T09:00").await;
     let id = account(&mut db.client, &h.rt).await;
-    submit::submit(&db.client, &post(id, Kind::Deposit, dec!(950000.00)))
+    submit::submit(&db.client, SIM, &post(id, Kind::Deposit, dec!(950000.00)))
         .await
         .unwrap();
     drain(&mut db.client, h).await;
@@ -210,8 +210,8 @@ async fn an_account_under_repair_keeps_its_commands_in_order_until_an_operator_r
     let id = under_repair(&mut db, &broken).await;
     let withdraw = post(id, Kind::Withdrawal, dec!(950000.00));
     let deposit = post(id, Kind::Deposit, dec!(5.00));
-    submit::submit(&db.client, &withdraw).await.unwrap();
-    submit::submit(&db.client, &deposit).await.unwrap();
+    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
+    submit::submit(&db.client, SIM, &deposit).await.unwrap();
     drain(&mut db.client, &broken).await;
     let items = tsq::list(&db.client, &db::queue()).await.unwrap();
     assert_eq!(items.len(), 1);
@@ -252,7 +252,7 @@ async fn a_cancelled_command_ends_in_a_rejection_and_the_account_goes_on() {
     let broken = handler(broken_v2());
     let id = under_repair(&mut db, &broken).await;
     let withdraw = post(id, Kind::Withdrawal, dec!(10.00));
-    submit::submit(&db.client, &withdraw).await.unwrap();
+    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
     drain(&mut db.client, &broken).await;
     let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
     assert!(
@@ -312,8 +312,8 @@ async fn a_technical_failure_is_retried_then_parked_and_the_order_still_holds() 
     let id = account(&mut db.client, &h.rt).await;
     let first = post(id, Kind::Deposit, dec!(1.00));
     let second = post(id, Kind::Deposit, dec!(2.00));
-    submit::submit(&db.client, &first).await.unwrap();
-    submit::submit(&db.client, &second).await.unwrap();
+    submit::submit(&db.client, SIM, &first).await.unwrap();
+    submit::submit(&db.client, SIM, &second).await.unwrap();
 
     // another session holds the account row: the worker's command times out on the lock
     let mut worker_db = ledger::db::connect(&db.url).await.unwrap();
@@ -332,7 +332,10 @@ async fn a_technical_failure_is_retried_then_parked_and_the_order_still_holds() 
     }
     let items = tsq::list(&db.client, &db::queue()).await.unwrap();
     assert_eq!((items.len(), items[0].attempts), (1, 3));
-    assert_eq!(items[0].message, serde_json::to_value(&first).unwrap());
+    // the first deposit, queued with the day it was accepted
+    let mut parked = serde_json::to_value(&first).unwrap();
+    parked["accepted_on"] = "2027-01-01".into();
+    assert_eq!(items[0].message, parked);
 
     hold.rollback().await.unwrap();
     // parked: the second deposit does not overtake the first
@@ -374,7 +377,7 @@ async fn workers_running_at_once_keep_each_accounts_order() {
             sent.entry(id)
                 .or_insert_with(Vec::new)
                 .push(cmd.txn_id().to_string());
-            submit::submit(&db.client, &cmd).await.unwrap();
+            submit::submit(&db.client, SIM, &cmd).await.unwrap();
         }
     }
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
@@ -408,4 +411,118 @@ async fn workers_running_at_once_keep_each_accounts_order() {
         );
         assert_eq!(txn_ids(&ev[1..]), sent[&id], "account {id}");
     }
+}
+
+fn deposit_on(account_id: i64, amount: Decimal, value_date: jiff::civil::Date) -> Command {
+    Command::Post(Posting {
+        txn_id: Uuid::now_v7(),
+        account_id,
+        kind: Kind::Deposit,
+        amount,
+        value_date,
+        accepted_on: None,
+    })
+}
+
+/// Deposits accepted on Jan 2 wait behind a parked command until Jan 9: they keep the day they
+/// were accepted, so their value date stays valid (7 days back, within the 10-day limit).
+#[tokio::test]
+async fn deposits_queued_behind_a_repair_keep_the_day_they_were_accepted() {
+    let mut db = support::start().await;
+    let broken = handler(broken_v2());
+    let id = under_repair(&mut db, &broken).await;
+    let blocker = deposit_on(id, dec!(1.00), d(2027, 1, 2));
+    let waiting = deposit_on(id, dec!(5.00), d(2027, 1, 2));
+    submit::submit(&db.client, SIM, &blocker).await.unwrap();
+    submit::submit(&db.client, SIM, &waiting).await.unwrap();
+    drain(&mut db.client, &broken).await;
+    let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
+    at(&db.client, "2027-01-09T09:00").await;
+    let fixed = handler(v2());
+    assert!(
+        tsq::retry(&mut db.client, &db::queue(), item.id)
+            .await
+            .unwrap()
+    );
+    drain(&mut db.client, &fixed).await;
+    let ev = events(&db.client, id).await;
+    for cmd in [&blocker, &waiting] {
+        let e = ev
+            .iter()
+            .find(|e| e["txn_id"] == cmd.txn_id().to_string())
+            .unwrap();
+        assert_eq!(
+            (&e["event_type"], &e["booking_date"], &e["value_date"]),
+            (
+                &"deposited".into(),
+                &"2027-01-09".into(),
+                &"2027-01-02".into()
+            ),
+            "{e}"
+        );
+    }
+}
+
+/// Once `day_end_failed` for Jan 1 is published, a cancel on Jan 5 books its rejection on the
+/// repair day (Jan 5), never into the day announced as failed.
+#[tokio::test]
+async fn a_cancel_after_the_failure_was_announced_books_on_the_repair_day() {
+    let mut db = support::start().await;
+    let broken = handler(broken_v2());
+    let id = under_repair(&mut db, &broken).await;
+    ledger::catch_up::catch_up(&mut db.client, &broken.rt, SIM, id)
+        .await
+        .unwrap();
+    let withdraw = post(id, Kind::Withdrawal, dec!(10.00));
+    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
+    drain(&mut db.client, &broken).await;
+    at(&db.client, "2027-01-05T09:00").await;
+    let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
+    assert!(
+        tsq::cancel(&mut db.client, &db::queue(), item.id, "x", &broken)
+            .await
+            .unwrap()
+    );
+    let ev = events(&db.client, id).await;
+    assert!(ev.iter().any(|e| e["event_type"] == "day_end_failed"));
+    let last = ev.last().unwrap();
+    assert_eq!(last["event_type"], "transaction_rejected");
+    assert_eq!(last["booking_date"], "2027-01-05");
+}
+
+/// An opening that ran (and was parked only because its worker lost the message afterwards)
+/// cannot be cancelled: the account exists, so the operator must not tell the client otherwise.
+#[tokio::test]
+async fn cancelling_an_opening_that_ran_is_refused() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let cmd = Command::Open(OpenAccount {
+        txn_id: Uuid::now_v7(),
+        transit_id: 1,
+    });
+    h.execute(&mut db.client, &cmd).await.unwrap();
+    let tx = db.client.transaction().await.unwrap();
+    let refused = h
+        .cancelled(&tx, &serde_json::to_value(&cmd).unwrap())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("already opened account"), "{refused}");
+}
+
+/// A message read again after its command committed (the worker died before deleting it)
+/// publishes nothing more.
+#[tokio::test]
+async fn a_message_run_twice_publishes_one_event() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let id = account(&mut db.client, &h.rt).await;
+    let body = serde_json::to_value(post(id, Kind::Deposit, dec!(10.00))).unwrap();
+    h.handle(&mut db.client, &body).await.unwrap();
+    h.handle(&mut db.client, &body).await.unwrap();
+    assert_eq!(
+        types(&events(&db.client, id).await),
+        ["account_opened", "deposited"]
+    );
 }

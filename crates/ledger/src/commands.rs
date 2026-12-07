@@ -86,10 +86,12 @@ struct Decision {
 }
 
 /// The command as stored with its outcome: the amount normalised, so a retry of 10.0 as 10.00
-/// is the same command.
+/// is the same command; without `accepted_on`, so the same command sent again on a later day
+/// is the same command too.
 pub fn canonical(cmd: &Posting) -> serde_json::Value {
     serde_json::to_value(Posting {
         amount: cmd.amount.normalize(),
+        accepted_on: None,
         ..cmd.clone()
     })
     .expect("a posting serialises")
@@ -105,13 +107,16 @@ pub enum Cancelled {
     AlreadyDecided(Outcome),
     /// The `txn_id` belongs to a different command (the reason this one could not run):
     /// published the rejection on this account, recorded nothing.
+    /// Each such command a client sent and an operator cancelled gets its own rejection, so
+    /// one `txn_id` can carry several: accepted (code review of plan 3b, m3), since it takes a
+    /// client reusing a `txn_id` and an operator cancelling each copy.
     Conflicting { version: i64 },
 }
 
 /// Cancel a command an operator gave up on, in the caller's transaction: its account gets a
 /// `transaction_rejected` event, so the event is the result of every command. Books nothing
 /// and rolls no days; the account's open day and state are unchanged, and the rejection is
-/// booked on that open day.
+/// booked on that open day, or on the repair day if the open day was announced as failed.
 pub async fn cancel(
     tx: &impl GenericClient,
     clock: Clock,
@@ -134,9 +139,15 @@ pub async fn cancel(
     let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
     let (reason, rule) = (CANCELLED_BY_OPERATOR, "operator");
     // booked on the account's open day: a cancel rolls no day, so a later day may not be
-    // closed yet, and booking dates must not go backwards
+    // closed yet, and booking dates must not go backwards. Once the open day was announced as
+    // failed it is never booked into again: then the repair day, like a late roll.
+    let booking = if row.failure_announced {
+        clock::business_date(clock::date_in(now, &row.time_zone)?, row.open_day)
+    } else {
+        row.open_day
+    };
     ev.rejected(
-        row.open_day,
+        booking,
         cmd.txn_id,
         cmd.kind.posting_type(),
         cmd.amount,

@@ -61,14 +61,31 @@ impl Handler for LedgerHandler {
     }
 
     /// A cancelled posting gets a `transaction_rejected` event (reason
-    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing.
+    /// `cancelled_by_operator`). A cancelled opening has no account to tell: nothing, unless it
+    /// ran after all (its worker lost the message afterwards): then the cancel is refused.
     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {
         match serde_json::from_value::<Command>(body.clone()) {
             Ok(Command::Post(p)) => commands::cancel(tx, self.clock, &p)
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            Ok(Command::Open(_)) | Err(_) => Ok(()),
+            Ok(Command::Open(o)) => {
+                let opened = tx
+                    .query_opt(
+                        "SELECT outcome FROM command_outcome WHERE txn_id = $1",
+                        &[&o.txn_id],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match opened {
+                    Some(r) => Err(format!(
+                        "already opened account {}",
+                        r.get::<_, serde_json::Value>(0)["account_id"]
+                    )),
+                    None => Ok(()),
+                }
+            }
+            Err(_) => Ok(()),
         }
     }
 }

@@ -1,7 +1,9 @@
 //! Check a command and queue it: the checks the HTTP API makes before answering 202.
 use crate::command::Command;
 use crate::db;
-use ledger::commands;
+use ledger::LedgerError;
+use ledger::clock::{self, Clock};
+use ledger::commands::{self, Posting};
 use tokio_postgres::GenericClient;
 
 /// Why a command was not queued.
@@ -14,6 +16,17 @@ pub enum SubmitError {
     /// The `txn_id` already ran as a different command.
     Conflict(uuid::Uuid),
     Db(tokio_postgres::Error),
+    /// The platform clock could not be read (unset simulated clock, unknown time zone).
+    Clock(String),
+}
+
+impl From<LedgerError> for SubmitError {
+    fn from(e: LedgerError) -> Self {
+        match e {
+            LedgerError::Db(e) => SubmitError::Db(e),
+            e => SubmitError::Clock(e.to_string()),
+        }
+    }
 }
 
 impl From<tokio_postgres::Error> for SubmitError {
@@ -26,31 +39,50 @@ impl From<tokio_postgres::Error> for SubmitError {
 /// account (or, for an opening, its transit) exists, and that its `txn_id` did not already run
 /// as a different command. Returns the pgmq message id.
 ///
+/// A posting is queued with `accepted_on` set to today in its transit's time zone, whatever
+/// the sender put there: its value-date window counts from the day it was accepted, however
+/// long it then waits in the queue (docs/business/deposit-account.md, "Deposit").
+///
 /// Two different commands sent with one `txn_id` before either runs both pass; the second then
 /// fails in the ledger and is parked in the TSQ for an operator.
-pub async fn submit(c: &impl GenericClient, cmd: &Command) -> Result<i64, SubmitError> {
+pub async fn submit(
+    c: &impl GenericClient,
+    clock: Clock,
+    cmd: &Command,
+) -> Result<i64, SubmitError> {
     let problems = cmd.problems();
     if !problems.is_empty() {
         return Err(SubmitError::Invalid(problems));
     }
-    let (exists, canonical) = match cmd {
-        Command::Open(o) => (
+    let (cmd, canonical) = match cmd {
+        Command::Open(o) => {
             c.query_opt("SELECT 1 FROM transit WHERE id = $1", &[&o.transit_id])
-                .await?,
-            serde_json::to_value(o).expect("a command serialises"),
-        ),
-        Command::Post(p) => (
-            c.query_opt("SELECT 1 FROM account WHERE id = $1", &[&p.account_id])
-                .await?,
-            commands::canonical(p),
-        ),
+                .await?
+                .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
+            (
+                cmd.clone(),
+                serde_json::to_value(o).expect("a command serialises"),
+            )
+        }
+        Command::Post(p) => {
+            let time_zone: String = c
+                .query_opt(
+                    "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
+                     WHERE a.id = $1",
+                    &[&p.account_id],
+                )
+                .await?
+                .ok_or(SubmitError::UnknownAccount(p.account_id))?
+                .get(0);
+            let today = clock::date_in(clock::now(c, clock).await?, &time_zone)?;
+            let stamped = Posting {
+                accepted_on: Some(today),
+                ..p.clone()
+            };
+            let canonical = commands::canonical(&stamped);
+            (Command::Post(stamped), canonical)
+        }
     };
-    if exists.is_none() {
-        return Err(match cmd {
-            Command::Open(o) => SubmitError::UnknownTransit(o.transit_id),
-            Command::Post(p) => SubmitError::UnknownAccount(p.account_id),
-        });
-    }
     let stored = c
         .query_opt(
             "SELECT command FROM command_outcome WHERE txn_id = $1",
@@ -60,6 +92,6 @@ pub async fn submit(c: &impl GenericClient, cmd: &Command) -> Result<i64, Submit
     if stored.is_some_and(|r| r.get::<_, serde_json::Value>(0) != canonical) {
         return Err(SubmitError::Conflict(cmd.txn_id()));
     }
-    let body = serde_json::to_value(cmd).expect("a command serialises");
+    let body = serde_json::to_value(&cmd).expect("a command serialises");
     Ok(db::queue().send(c, &body, &cmd.fifo_group()).await?)
 }

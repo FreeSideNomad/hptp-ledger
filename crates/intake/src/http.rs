@@ -70,7 +70,6 @@ struct PostBody {
     #[serde(deserialize_with = "strict_amount")]
     amount: Decimal,
     value_date: Date,
-    accepted_on: Option<Date>,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +79,8 @@ struct CancelBody {
 }
 
 /// An amount as digits, with at most 2 decimals after a point: `"10"`, `"10.5"`, `"10.50"`.
-/// Not what `Decimal` would also take and round (`"1e2"`, `"1_000"`, `".5"`, 30 decimals).
+/// Not what `Decimal` would also take and round (`"1e2"`, `"1_000"`, `".5"`, 30 decimals,
+/// more than 28 significant digits).
 fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
     let s = String::deserialize(d)?;
     let (int, frac) = match s.split_once('.') {
@@ -88,7 +88,8 @@ fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
         None => (s.as_str(), None),
     };
     let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-    if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > 2) {
+    let significant = int.trim_start_matches('0').len() + frac.map_or(0, str::len);
+    if !digits(int) || frac.is_some_and(|f| !digits(f) || f.len() > 2) || significant > 28 {
         return Err(D::Error::custom(format!(
             "amount {s:?}: digits, with at most 2 decimals after a point"
         )));
@@ -116,8 +117,8 @@ fn internal(e: impl std::fmt::Display) -> Response {
     )
 }
 
-async fn submit(db: &Client, cmd: Command) -> Response {
-    match submit::submit(db, &cmd).await {
+async fn submit(api: &Api, cmd: Command) -> Response {
+    match submit::submit(&*api.db, api.handler.clock, &cmd).await {
         Ok(_) => (
             StatusCode::ACCEPTED,
             Json(json!({ "txn_id": cmd.txn_id() })),
@@ -135,6 +136,7 @@ async fn submit(db: &Client, cmd: Command) -> Response {
             vec![format!("txn_id {txn_id} was used for a different command")],
         ),
         Err(SubmitError::Db(e)) => internal(e),
+        Err(SubmitError::Clock(e)) => internal(e),
     }
 }
 
@@ -145,7 +147,7 @@ async fn open(State(api): State<Api>, body: Result<Json<OpenBody>, JsonRejection
                 txn_id: b.txn_id,
                 transit_id: b.transit_id,
             });
-            submit(&api.db, cmd).await
+            submit(&api, cmd).await
         }
         Err(e) => bad_json(e),
     }
@@ -169,9 +171,10 @@ async fn posting(
                 kind,
                 amount: b.amount,
                 value_date: b.value_date,
-                accepted_on: b.accepted_on,
+                // the intake sets the day it was accepted
+                accepted_on: None,
             });
-            submit(&api.db, cmd).await
+            submit(api, cmd).await
         }
         Err(e) => bad_json(e),
     }
