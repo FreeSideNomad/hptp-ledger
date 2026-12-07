@@ -46,7 +46,7 @@ pub async fn set(c: &impl GenericClient, instant: Timestamp) -> Result<(), Ledge
 /// The calendar date of `instant` in the IANA time zone `time_zone`.
 pub fn date_in(instant: Timestamp, time_zone: &str) -> Result<Date, LedgerError> {
     let tz = jiff::tz::TimeZone::get(time_zone)
-        .map_err(|e| LedgerError::Clock(format!("{time_zone}: {e}")))?;
+        .map_err(|e| LedgerError::TimeZone(format!("{time_zone}: {e}")))?;
     Ok(instant.to_zoned_datetime(tz).date())
 }
 

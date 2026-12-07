@@ -7,8 +7,10 @@ pub enum LedgerError {
     Db(tokio_postgres::Error),
     /// The engine failed, or stored state doesn't decode.
     Engine(String),
-    /// The platform clock is unset, would move backwards, or a time zone is unknown.
+    /// The platform clock is unset or would move backwards.
     Clock(String),
+    /// A time zone is unknown to the time-zone database.
+    TimeZone(String),
     /// No such account or transit.
     NotFound(String),
     /// A command id already used for a different command.
@@ -21,6 +23,7 @@ impl fmt::Display for LedgerError {
             LedgerError::Db(e) => write!(f, "database: {e}"),
             LedgerError::Engine(m) => write!(f, "engine: {m}"),
             LedgerError::Clock(m) => write!(f, "clock: {m}"),
+            LedgerError::TimeZone(m) => write!(f, "time zone: {m}"),
             LedgerError::NotFound(m) => write!(f, "not found: {m}"),
             LedgerError::Conflict(m) => write!(f, "conflict: {m}"),
         }

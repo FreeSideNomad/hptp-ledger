@@ -91,7 +91,7 @@ async fn an_unknown_transit_is_not_found() {
     ));
     assert!(matches!(
         open::create_transit(&db.client, 2, "Mars/Olympus").await,
-        Err(LedgerError::Clock(_))
+        Err(LedgerError::TimeZone(_))
     ));
 }
 

@@ -7,7 +7,7 @@ use crate::store::{self, AccountRow, AccountUpdate};
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 use transaction_rules::{AccountTypeRuntime, ExternalTransaction, PostOutcome, Transaction};
 use uuid::Uuid;
 
@@ -15,6 +15,9 @@ use uuid::Uuid;
 /// (docs/business/deposit-account.md, "Deposit"). A product parameter in the business rules;
 /// a constant here because the product file has no field for it.
 pub const REQUEST_WINDOW_DAYS: i64 = 5;
+
+/// The reason of the `transaction_rejected` event of a command an operator cancelled.
+pub const CANCELLED_BY_OPERATOR: &str = "cancelled_by_operator";
 
 /// Amounts from here up don't fit `ledger_entry.amount` (`numeric(38, 10)`): 10^28.
 const MAX_AMOUNT: Decimal = Decimal::from_parts(268435456, 1042612833, 542101086, false, 0);
@@ -82,6 +85,88 @@ struct Decision {
     update: AccountUpdate,
 }
 
+/// The command as stored with its outcome: the amount normalised, so a retry of 10.0 as 10.00
+/// is the same command.
+pub fn canonical(cmd: &Posting) -> serde_json::Value {
+    serde_json::to_value(Posting {
+        amount: cmd.amount.normalize(),
+        ..cmd.clone()
+    })
+    .expect("a posting serialises")
+}
+
+/// What cancelling a command did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cancelled {
+    /// Published `transaction_rejected` with reason [`CANCELLED_BY_OPERATOR`] (rule
+    /// `operator`) and recorded it as the command's outcome, so the command never runs.
+    Rejected { version: i64 },
+    /// The command had run already (its event was published then): nothing more.
+    AlreadyDecided(Outcome),
+    /// The `txn_id` belongs to a different command (the reason this one could not run):
+    /// published the rejection on this account, recorded nothing.
+    Conflicting { version: i64 },
+}
+
+/// Cancel a command an operator gave up on, in the caller's transaction: its account gets a
+/// `transaction_rejected` event, so the event is the result of every command. Books nothing
+/// and rolls no days; the account's open day and state are unchanged, and the rejection is
+/// booked on that open day.
+pub async fn cancel(
+    tx: &impl GenericClient,
+    clock: Clock,
+    cmd: &Posting,
+) -> Result<Cancelled, LedgerError> {
+    store::lock_command(tx, cmd.txn_id).await?;
+    let command = canonical(cmd);
+    let stored = store::outcome(tx, cmd.txn_id).await?;
+    if let Some((stored, outcome)) = &stored {
+        if *stored == command {
+            return Ok(Cancelled::AlreadyDecided(serde_json::from_value(
+                outcome.clone(),
+            )?));
+        }
+    }
+    let row = store::lock_account(tx, cmd.account_id)
+        .await?
+        .ok_or_else(|| LedgerError::NotFound(format!("account {}", cmd.account_id)))?;
+    let now = clock::now(tx, clock).await?;
+    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    let (reason, rule) = (CANCELLED_BY_OPERATOR, "operator");
+    // booked on the account's open day: a cancel rolls no day, so a later day may not be
+    // closed yet, and booking dates must not go backwards
+    ev.rejected(
+        row.open_day,
+        cmd.txn_id,
+        cmd.kind.posting_type(),
+        cmd.amount,
+        cmd.value_date,
+        reason,
+        rule,
+    );
+    let version = ev.version();
+    let update = AccountUpdate {
+        open_day: row.open_day,
+        engine_state: row.engine_state,
+        pending: row.pending,
+        version,
+        day_end_failed: row.day_end_failed,
+        failure_announced: row.failure_announced,
+    };
+    store::update_account(tx, row.id, &update).await?;
+    store::insert_outbox(tx, &ev.rows).await?;
+    if stored.is_some() {
+        return Ok(Cancelled::Conflicting { version });
+    }
+    let outcome = Outcome::Rejected {
+        reason: reason.into(),
+        rule: rule.into(),
+        version,
+    };
+    store::record_outcome(tx, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
+    Ok(Cancelled::Rejected { version })
+}
+
 /// Post a deposit or withdrawal, idempotently by `txn_id`.
 pub async fn post(
     c: &mut Client,
@@ -91,11 +176,7 @@ pub async fn post(
 ) -> Result<Outcome, LedgerError> {
     let tx = c.transaction().await?;
     store::lock_command(&tx, cmd.txn_id).await?;
-    // the amount normalised, so a retry of 10.0 as 10.00 is the same command
-    let command = serde_json::to_value(Posting {
-        amount: cmd.amount.normalize(),
-        ..cmd.clone()
-    })?;
+    let command = canonical(cmd);
     if let Some((stored, outcome)) = store::outcome(&tx, cmd.txn_id).await? {
         if stored != command {
             return Err(LedgerError::Conflict(format!(

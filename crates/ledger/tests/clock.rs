@@ -41,7 +41,7 @@ fn the_date_is_the_transits_local_date() {
     assert_eq!(clock::date_in(t, "UTC").unwrap(), d(2027, 1, 2));
     assert!(matches!(
         clock::date_in(t, "Mars/Olympus"),
-        Err(LedgerError::Clock(_))
+        Err(LedgerError::TimeZone(_))
     ));
 }
 

@@ -16,7 +16,7 @@ pub async fn create_transit(
     time_zone: &str,
 ) -> Result<(), LedgerError> {
     jiff::tz::TimeZone::get(time_zone)
-        .map_err(|e| LedgerError::Clock(format!("{time_zone}: {e}")))?;
+        .map_err(|e| LedgerError::TimeZone(format!("{time_zone}: {e}")))?;
     c.execute(
         "INSERT INTO transit (id, time_zone) VALUES ($1, $2)",
         &[&id, &time_zone],
