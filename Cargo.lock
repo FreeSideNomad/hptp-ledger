@@ -378,8 +378,10 @@ dependencies = [
 name = "cdc"
 version = "0.1.0"
 dependencies = [
+ "archiver",
  "jiff",
  "ledger",
+ "object_store",
  "rdkafka",
  "reqwest 0.12.28",
  "rust_decimal",
