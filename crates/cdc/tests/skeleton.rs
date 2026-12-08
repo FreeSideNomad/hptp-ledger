@@ -2,6 +2,8 @@
 //! bare consumer checking the chain and repairing from the ledger, and the reconciliation stub.
 mod support;
 
+use completeness::Diverged;
+use jiff::{SignedDuration, Timestamp};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
@@ -198,8 +200,9 @@ async fn a_gap_is_detected_and_repaired() {
     };
     assert!(v >= n + 2);
     let latest = stored(&cl.client, a, v).await;
+    let now = Timestamp::now();
     let outcome = consumer
-        .handle(&a.to_string(), latest.as_bytes())
+        .handle(&a.to_string(), latest.as_bytes(), now, now)
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Repaired { reads: 1 });
@@ -213,7 +216,8 @@ async fn a_gap_is_detected_and_repaired() {
 }
 
 /// An event the ledger never wrote, ahead of it: the snapshot stays older than the event, so
-/// after its ten reads the repair fails and the account is marked failed, holding the snapshot.
+/// after its ten reads the repair fails and the account is diverged, wanting that version. The
+/// timer retries a minute later and fails again: the version never comes.
 #[tokio::test]
 async fn an_event_the_ledger_never_wrote_fails_the_repair() {
     let (cl, rt, accounts, mut consumer) = caught_up().await;
@@ -223,13 +227,37 @@ async fn an_event_the_ledger_never_wrote_fails_the_repair() {
         serde_json::from_str(&stored(&cl.client, a, n).await).unwrap();
     forged["version"] = (n + 3).into();
     forged["prev_hash"] = "0".repeat(64).into();
+    let now = Timestamp::now();
     let outcome = consumer
-        .handle(&a.to_string(), forged.to_string().as_bytes())
+        .handle(&a.to_string(), forged.to_string().as_bytes(), now, now)
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Failed { reads: 10 });
     assert!(consumer.is_failed(a));
+    assert_eq!(
+        consumer.tracker.get(a).unwrap().diverged,
+        Some(Diverged {
+            tried: now,
+            wanted: n + 3
+        })
+    );
     assert!(differences(&cl, &consumer, &rt, &accounts).await.is_empty());
+    assert!(
+        consumer
+            .retry_due(now + SignedDuration::from_secs(30))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let later = now + SignedDuration::from_secs(61);
+    assert_eq!(
+        consumer.retry_due(later).await.unwrap(),
+        [(a, Outcome::Failed { reads: 10 })]
+    );
+    assert_eq!(
+        consumer.tracker.get(a).unwrap().diverged.unwrap().tried,
+        later
+    );
 }
 
 /// An exact copy of an event already applied costs nothing: no repair, no difference.
@@ -270,4 +298,148 @@ async fn a_ledger_that_disagrees_is_reported() {
     run_until(&mut consumer, |c| c.last(a) == Some(v)).await;
     assert_eq!(consumer.repairs, 1);
     assert!(differences(&cl, &consumer, &rt, &accounts).await.is_empty());
+}
+
+/// contract-4-review-1, M1: after a repair the account holds only the snapshot's version. A
+/// copy of that version with other bytes meets row 4; the repair reads the same snapshot and
+/// `resume` ignores the copy. The forged copy of version n − 1 handed again is a duplicate
+/// (row 5: no hash is kept for it), with no read.
+#[tokio::test]
+async fn a_stale_copy_after_a_repair_is_a_duplicate() {
+    let (cl, rt, accounts, mut consumer) = caught_up().await;
+    let a = accounts[0];
+    let n = consumer.last(a).unwrap();
+    let mut rewritten: serde_json::Value =
+        serde_json::from_str(&stored(&cl.client, a, n - 1).await).unwrap();
+    rewritten["recorded_at"] = "2027-01-04T23:59:59Z".into();
+    let now = Timestamp::now();
+    let key = a.to_string();
+    let outcome = consumer
+        .handle(&key, rewritten.to_string().as_bytes(), now, now)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Repaired { reads: 1 });
+    assert_eq!(consumer.tracker.get(a).unwrap().hashes.len(), 1);
+
+    let mut copy: serde_json::Value =
+        serde_json::from_str(&stored(&cl.client, a, n).await).unwrap();
+    copy["recorded_at"] = "2027-01-05T23:59:59Z".into();
+    let outcome = consumer
+        .handle(&key, copy.to_string().as_bytes(), now, now)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Repaired { reads: 1 });
+    assert!(!consumer.is_failed(a));
+    assert_eq!(consumer.last(a), Some(n));
+    assert!(differences(&cl, &consumer, &rt, &accounts).await.is_empty());
+
+    let repairs = consumer.repairs;
+    let outcome = consumer
+        .handle(&key, rewritten.to_string().as_bytes(), now, now)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Duplicate);
+    assert_eq!(consumer.repairs, repairs);
+}
+
+/// The events of `account` the ledger wrote, in version order.
+async fn outbox(c: &Client, account: i64) -> Vec<serde_json::Value> {
+    c.query(
+        "SELECT payload FROM test.outbox WHERE account_id = $1
+         ORDER BY (payload::jsonb->>'version')::bigint",
+        &[&account],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| serde_json::from_str(r.get::<_, &str>(0)).unwrap())
+    .collect()
+}
+
+async fn hand(consumer: &mut Consumer, account: i64, events: &[serde_json::Value]) {
+    let now = Timestamp::now();
+    for e in events {
+        let outcome = consumer
+            .handle(&account.to_string(), e.to_string().as_bytes(), now, now)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Applied, "{e}");
+    }
+}
+
+/// Contract 4, "Checked by": A and B in transit 1. A's day-end fails on 4 January and is
+/// announced through the 5th; A is repaired on the 6th, booking its late days on the 6th. B
+/// closes the 6th before A's events arrive: the 6th stays incomplete until A closes it.
+#[tokio::test]
+async fn a_repaired_account_holds_its_transits_repair_day_until_its_events_arrive() {
+    let mut cl = support::start().await;
+    let (fixed, broken) = (product(), Arc::new(support::broken_v2()));
+    at(&cl.client, "2027-01-04T10:00").await;
+    let a = open_account(&mut cl, &fixed).await;
+    let b = open_account(&mut cl, &fixed).await;
+    for (id, amount) in [(a, dec!(950000)), (b, dec!(100))] {
+        let cmd = Posting {
+            txn_id: Uuid::now_v7(),
+            account_id: id,
+            kind: Kind::Deposit,
+            amount,
+            value_date: "2027-01-04".parse().unwrap(),
+            accepted_on: None,
+        };
+        commands::post(&mut cl.client, &fixed, Clock::Simulated, &cmd)
+            .await
+            .unwrap();
+    }
+    let sweep = async |cl: &mut Cluster, rt: &AccountTypeRuntime, id: i64| {
+        ledger::catch_up::catch_up(&mut cl.client, rt, Clock::Simulated, id)
+            .await
+            .unwrap();
+    };
+    at(&cl.client, "2027-01-05T00:10").await;
+    sweep(&mut cl, &broken, a).await;
+    sweep(&mut cl, &fixed, b).await;
+    at(&cl.client, "2027-01-06T00:10").await;
+    sweep(&mut cl, &broken, a).await;
+    sweep(&mut cl, &fixed, b).await;
+    at(&cl.client, "2027-01-06T10:00").await;
+    sweep(&mut cl, &fixed, a).await;
+    at(&cl.client, "2027-01-07T00:10").await;
+    sweep(&mut cl, &fixed, a).await;
+    sweep(&mut cl, &fixed, b).await;
+
+    let (ea, eb) = (outbox(&cl.client, a).await, outbox(&cl.client, b).await);
+    let announced = ea
+        .iter()
+        .rposition(|e| e["event_type"] == "day_end_failed")
+        .unwrap();
+    let repaired = ea
+        .iter()
+        .rposition(|e| e["event_type"] == "day_closed" && e["late"] == true)
+        .unwrap();
+    assert_eq!(ea[announced]["day"], "2027-01-05");
+    assert_eq!(ea[repaired]["booking_date"], "2027-01-06");
+
+    let mut consumer = Consumer::new(fixed.product().clone(), &cl.repair_url, &cl.brokers)
+        .await
+        .unwrap();
+    let day = |s: &str| s.parse::<jiff::civil::Date>().unwrap();
+    hand(&mut consumer, b, &eb).await;
+    hand(&mut consumer, a, &ea[..=announced]).await;
+    let t = &consumer.tracker;
+    assert!(t.is_complete(support::TRANSIT, day("2027-01-04")));
+    assert!(t.is_complete(support::TRANSIT, day("2027-01-05")));
+    assert_eq!(t.waiting_for(support::TRANSIT, day("2027-01-06")), [a]);
+
+    hand(&mut consumer, a, &ea[announced + 1..=repaired]).await;
+    let t = &consumer.tracker;
+    assert!(t.is_complete(support::TRANSIT, day("2027-01-04")));
+    assert!(t.is_complete(support::TRANSIT, day("2027-01-05")));
+    assert_eq!(t.waiting_for(support::TRANSIT, day("2027-01-06")), [a]);
+
+    hand(&mut consumer, a, &ea[repaired + 1..]).await;
+    assert!(
+        consumer
+            .tracker
+            .is_complete(support::TRANSIT, day("2027-01-06"))
+    );
 }

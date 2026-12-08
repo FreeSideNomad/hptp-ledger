@@ -11,6 +11,7 @@ serde_json.workspace = true
 [dev-dependencies]
 ledger.workspace = true
 skeleton.workspace = true
+completeness.workspace = true
 transaction-rules.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true

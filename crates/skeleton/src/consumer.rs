@@ -1,21 +1,18 @@
-//! The bare consumer: reads `events` (contract 2), applies contract 1's table to each event,
-//! and repairs a diverged account with contract 3's read.
+//! The bare consumer: reads `events` (contract 2), decides on each event with the completeness
+//! library (contract 4), and repairs a diverged account with contract 3's read.
 use crate::Error;
-use crate::chain::{AccountChain, Decision};
+use completeness::{
+    AccountProgress, Decision, Diverged, Event, REPAIR_PAUSE, REPAIR_READS, Resume, Tracker, Why,
+    resume,
+};
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{Consumer as _, StreamConsumer};
 use rdkafka::message::Message;
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio_postgres::Client;
 use transaction_rules::AccountType;
-
-/// Reads of a repair, at most (contract 3).
-const REPAIR_READS: u32 = 10;
-const REPAIR_PAUSE: Duration = Duration::from_millis(100);
-/// How often a failed account's repair is tried again.
-const RETRY_FAILED: Duration = Duration::from_secs(60);
 
 /// What handling one event did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,19 +26,10 @@ pub enum Outcome {
     /// The ledger has no such account: the consumer dropped it.
     Dropped,
     /// The repair did not bring the account back in line after `reads` reads (0: not tried,
-    /// because the account's last failed repair was less than a minute ago); it stays failed.
+    /// because the account's last failed repair is not due yet); it stays diverged.
     Failed {
         reads: u32,
     },
-}
-
-/// What the consumer holds for one account.
-#[derive(Debug, Clone, Default)]
-pub struct Account {
-    pub chain: AccountChain,
-    /// When a repair last failed: none of the account's events are applied until a repair
-    /// succeeds, and a repair is tried at most once a minute.
-    pub failed: Option<Instant>,
 }
 
 pub struct Consumer {
@@ -49,7 +37,8 @@ pub struct Consumer {
     /// The ledger, as the read-only repair role.
     ledger: Client,
     kafka: StreamConsumer,
-    pub accounts: HashMap<i64, Account>,
+    /// The progress of every account held.
+    pub tracker: Tracker,
     pub applied: u64,
     pub duplicates: u64,
     pub repairs: u64,
@@ -71,7 +60,7 @@ impl Consumer {
             product,
             ledger,
             kafka,
-            accounts: HashMap::new(),
+            tracker: Tracker::default(),
             applied: 0,
             duplicates: 0,
             repairs: 0,
@@ -80,105 +69,170 @@ impl Consumer {
 
     /// The version last applied for `account`, if the consumer holds it.
     pub fn last(&self, account: i64) -> Option<i64> {
-        self.accounts.get(&account).map(|a| a.chain.last)
+        self.tracker.get(account).map(|p| p.last)
     }
 
+    /// Whether `account` is diverged.
     pub fn is_failed(&self, account: i64) -> bool {
-        self.accounts
-            .get(&account)
-            .is_some_and(|a| a.failed.is_some())
+        self.tracker
+            .get(account)
+            .is_some_and(|p| p.diverged.is_some())
     }
 
-    /// Handle one message: `key` the account id, `value` the event's bytes.
-    pub async fn handle(&mut self, key: &str, value: &[u8]) -> Result<Outcome, Error> {
+    fn held(&self, account: i64) -> AccountProgress {
+        self.tracker
+            .get(account)
+            .cloned()
+            .unwrap_or_else(|| AccountProgress::new(account))
+    }
+
+    /// Handle one message: `key` the account id, `value` the event's bytes, `seen` the
+    /// message's Kafka timestamp, `now` the time a failed repair is marked with.
+    pub async fn handle(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        seen: Timestamp,
+        now: Timestamp,
+    ) -> Result<Outcome, Error> {
         let account: i64 = key.parse()?;
-        let event: serde_json::Value = serde_json::from_slice(value)?;
-        let version = event["version"]
-            .as_i64()
-            .ok_or_else(|| Error(format!("event of account {account} without a version")))?;
-        let prev_hash = event["prev_hash"].as_str();
-        let hash = ledger::events::hash(value);
-        let state = self.accounts.entry(account).or_default();
-        if let Some(at) = state.failed {
-            if at.elapsed() < RETRY_FAILED {
-                return Ok(Outcome::Failed { reads: 0 });
+        let mut p = self.held(account);
+        let e = match Event::parse(value) {
+            Ok(e) if e.account_id == account => e,
+            other => {
+                tracing::error!(
+                    account,
+                    ?other,
+                    "an event the consumer cannot read: repairing"
+                );
+                let wanted = p.diverged.map_or(p.last, |d| d.wanted);
+                p.diverged = Some(Diverged::due_now(wanted));
+                self.tracker.upsert(p);
+                return self.repair(account, None, seen, now).await;
             }
-            return self.repair(account, version, prev_hash, &hash).await;
-        }
-        match state.chain.decide(version, prev_hash, &hash) {
+        };
+        match p.decide(&e) {
+            Decision::Diverged(Why::StillDiverged) => {
+                p.saw(e.version);
+                let due = p.diverged.is_some_and(|d| d.due(now));
+                self.tracker.upsert(p);
+                if due {
+                    return self.repair(account, Some(&e), seen, now).await;
+                }
+                Ok(Outcome::Failed { reads: 0 })
+            }
             Decision::Apply => {
-                state.chain.apply(version, &hash);
+                p.apply(&e, seen);
+                self.tracker.upsert(p);
                 self.applied += 1;
                 Ok(Outcome::Applied)
             }
             Decision::Duplicate => {
+                p.touch(e.version, seen);
+                self.tracker.upsert(p);
                 self.duplicates += 1;
                 Ok(Outcome::Duplicate)
             }
             Decision::DuplicateLearnHash => {
-                state.chain.learn(version, &hash);
+                p.learn(&e, seen);
+                self.tracker.upsert(p);
                 self.duplicates += 1;
                 Ok(Outcome::Duplicate)
             }
-            Decision::Diverged => self.repair(account, version, prev_hash, &hash).await,
+            Decision::Diverged(why) => {
+                tracing::warn!(account, version = e.version, ?why, "diverged: repairing");
+                self.repair(account, Some(&e), seen, now).await
+            }
         }
     }
 
-    /// Contract 3's resume: replace the account from the ledger's read, then put the trigger
-    /// through the table again. A snapshot older than the trigger is read again, up to
-    /// `REPAIR_READS` times, `REPAIR_PAUSE` apart.
+    /// Contract 3's resume through `completeness::resume`: read the account, up to
+    /// `REPAIR_READS` times `REPAIR_PAUSE` apart while the ledger lags, and act on the
+    /// trigger's decision.
     async fn repair(
         &mut self,
         account: i64,
-        version: i64,
-        prev_hash: Option<&str>,
-        hash: &str,
+        trigger: Option<&Event>,
+        seen: Timestamp,
+        now: Timestamp,
     ) -> Result<Outcome, Error> {
+        let held = self.held(account);
         for reads in 1..=REPAIR_READS {
             // the skeleton keeps no postings, so it asks for none
             let snapshot =
                 ledger::repair::read_account(&mut self.ledger, &self.product, account, Date::MAX)
                     .await?;
-            let Some(s) = snapshot else {
-                tracing::warn!(account, "the ledger has no such account: dropped");
-                self.accounts.remove(&account);
-                return Ok(Outcome::Dropped);
-            };
-            let state = self.accounts.entry(account).or_default();
-            state.chain = AccountChain::from_snapshot(s.version, s.last_hash);
-            if s.version < version - 1 {
-                if reads < REPAIR_READS {
-                    tokio::time::sleep(REPAIR_PAUSE).await;
+            match resume(snapshot.as_ref(), &held, trigger, seen) {
+                Resume::Gone => {
+                    tracing::error!(account, "the ledger has no such account: dropped");
+                    self.tracker.remove(account);
+                    return Ok(Outcome::Dropped);
                 }
-                continue;
+                Resume::Lagging => {
+                    if reads < REPAIR_READS {
+                        tokio::time::sleep(REPAIR_PAUSE).await;
+                    }
+                }
+                Resume::Resumed {
+                    mut progress,
+                    decision,
+                    identity_changed,
+                } => {
+                    if identity_changed {
+                        tracing::error!(account, "the id names another account now");
+                    }
+                    match (decision, trigger) {
+                        (Some(Decision::Apply), Some(t)) => {
+                            progress.apply(t, seen);
+                            self.applied += 1;
+                        }
+                        (Some(Decision::DuplicateLearnHash), Some(t)) => progress.learn(t, seen),
+                        (Some(Decision::Diverged(why)), Some(t)) => {
+                            tracing::error!(account, version = t.version, ?why, "still diverged");
+                            progress.fail_repair(now, t.version);
+                            self.tracker.upsert(progress);
+                            return Ok(Outcome::Failed { reads });
+                        }
+                        _ => {}
+                    }
+                    self.tracker.upsert(progress);
+                    self.repairs += 1;
+                    return Ok(Outcome::Repaired { reads });
+                }
             }
-            match state.chain.decide(version, prev_hash, hash) {
-                Decision::Apply => {
-                    state.chain.apply(version, hash);
-                    self.applied += 1;
-                }
-                Decision::DuplicateLearnHash => state.chain.learn(version, hash),
-                Decision::Duplicate => {}
-                Decision::Diverged => {
-                    tracing::error!(account, version, "still diverged after a repair");
-                    state.failed = Some(Instant::now());
-                    return Ok(Outcome::Failed { reads });
-                }
-            }
-            state.failed = None;
-            self.repairs += 1;
-            return Ok(Outcome::Repaired { reads });
         }
-        tracing::error!(account, version, "the ledger never reached the event");
-        self.accounts.entry(account).or_default().failed = Some(Instant::now());
+        let mut p = held;
+        let wanted = trigger.map_or(p.last, |t| t.version);
+        tracing::error!(
+            account,
+            wanted,
+            "the ledger never reached the version wanted"
+        );
+        p.fail_repair(now, wanted);
+        self.tracker.upsert(p);
         Ok(Outcome::Failed {
             reads: REPAIR_READS,
         })
     }
 
-    /// Read `events` and handle each message until `until` holds.
+    /// Repair, with no trigger, every diverged account whose repair is due at `now`.
+    pub async fn retry_due(&mut self, now: Timestamp) -> Result<Vec<(i64, Outcome)>, Error> {
+        let mut done = Vec::new();
+        for account in self.tracker.retry_due(now) {
+            done.push((account, self.repair(account, None, now, now).await?));
+        }
+        Ok(done)
+    }
+
+    /// Read `events` and handle each message until `until` holds, retrying due repairs at
+    /// most once a second between messages.
     pub async fn run(&mut self, until: impl Fn(&Consumer) -> bool) -> Result<(), Error> {
+        let mut retried = Instant::now();
         while !until(self) {
+            if retried.elapsed() >= Duration::from_secs(1) {
+                self.retry_due(Timestamp::now()).await?;
+                retried = Instant::now();
+            }
             let m = match tokio::time::timeout(Duration::from_millis(200), self.kafka.recv()).await
             {
                 Err(_) => continue,
@@ -191,8 +245,14 @@ impl Consumer {
             };
             let key = String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned();
             let value = m.payload().unwrap_or_default().to_vec();
+            let now = Timestamp::now();
+            let seen = m
+                .timestamp()
+                .to_millis()
+                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                .unwrap_or(now);
             drop(m);
-            self.handle(&key, &value).await?;
+            self.handle(&key, &value, seen, now).await?;
         }
         Ok(())
     }
