@@ -12,6 +12,8 @@ pub enum ReconError {
     Ledger(String),
     Kafka(String),
     Store(String),
+    /// A setting missing or not readable.
+    Config(String),
 }
 
 impl fmt::Display for ReconError {
@@ -23,6 +25,7 @@ impl fmt::Display for ReconError {
             ReconError::Ledger(s) => write!(f, "ledger: {s}"),
             ReconError::Kafka(s) => write!(f, "kafka: {s}"),
             ReconError::Store(s) => write!(f, "store: {s}"),
+            ReconError::Config(s) => write!(f, "config: {s}"),
         }
     }
 }

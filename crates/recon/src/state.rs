@@ -531,18 +531,6 @@ impl Recon {
             })
     }
 
-    /// The accounts of `transit` closed for `day` by a `day_closed`.
-    pub fn closed_for(&self, transit: i32, day: Date) -> BTreeSet<i64> {
-        self.transit_accounts(transit)
-            .into_iter()
-            .filter(|id| {
-                self.tracker
-                    .get(*id)
-                    .is_some_and(|p| p.closed_through.is_some_and(|c| c >= day))
-            })
-            .collect()
-    }
-
     /// The accounts of `transit` that count on `day`, in id order.
     pub fn counted(&self, transit: i32, day: Date) -> Vec<i64> {
         self.transit_accounts(transit)
@@ -578,10 +566,10 @@ impl Recon {
         let mut breaks = Vec::new();
         for id in &counted {
             let p = self.tracker.get(*id).expect("counted");
-            if p.closed_through.is_some_and(|c| c >= day) || p.closed_on.is_some_and(|c| c <= day) {
-                closed += 1;
-            } else {
+            if p.announced_failed_for(day) {
                 failed.push(*id);
+            } else {
+                closed += 1;
             }
             let a = self.accounts.get(id);
             if a.and_then(|a| a.repaired)

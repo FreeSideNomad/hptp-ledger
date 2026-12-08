@@ -306,6 +306,7 @@ fn a_checkpoint_round_trip_gives_the_same_report() {
         state: r.save(),
         outbox: vec![("reports/x".into(), "{}".into())],
         audited: Some(D0),
+        checks: Vec::new(),
     };
     let text = serde_json::to_string(&cp).unwrap();
     let back: recon::store::Checkpoint = serde_json::from_str(&text).unwrap();

@@ -3,6 +3,7 @@
 mod support;
 
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use ledger::clock::Clock;
@@ -13,12 +14,14 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use recon::check::{Source, SourceDay};
+use recon::error::ReconError;
 use recon::runner::{Config, Runner};
 use recon::store::Store;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use support::{Cluster, TIME_ZONE, TRANSIT};
@@ -274,6 +277,7 @@ fn config(cl: &Cluster) -> Config {
         settle_every: Duration::from_secs(1),
         archive: None,
         audit_after: jiff::SignedDuration::from_hours(1),
+        sources: Vec::new(),
     }
 }
 
@@ -330,13 +334,44 @@ fn reported(r: &Runner) -> Option<Date> {
     r.recon.reported().get(&TRANSIT).copied()
 }
 
+/// A GL that has closed day 1 only, with nothing in it, and records the accounts it is asked
+/// with.
+#[derive(Default)]
+struct GlClosedDay1(std::sync::Mutex<Vec<(Date, Vec<i64>)>>);
+
+impl Source for GlClosedDay1 {
+    fn name(&self) -> &str {
+        "gl"
+    }
+    fn day<'a>(
+        &'a self,
+        _: i32,
+        day: Date,
+        counted: &'a [i64],
+    ) -> BoxFuture<'a, Result<Option<SourceDay>, ReconError>> {
+        self.0.lock().unwrap().push((day, counted.to_vec()));
+        let answer = (day == D1).then(|| SourceDay {
+            accounts: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            totals: BTreeMap::new(),
+            posting_types: None,
+        });
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
 #[tokio::test]
 async fn reconciliation_reports_each_day_and_finds_no_break() {
     let (mut cl, s3) = tokio::join!(support::start(), minio(&["recon"]));
     let ids = history_to_day_2(&mut cl).await;
     published(&cl).await;
     let os = s3.store("recon");
-    let mut r = start(&cl, os.clone()).await;
+    let gl = Arc::new(GlClosedDay1::default());
+    let mut cfg = config(&cl);
+    cfg.sources = vec![gl.clone()];
+    let mut r = Runner::start(cfg, Store::new(os.clone()), Timestamp::now)
+        .await
+        .unwrap();
     let marks = watermarks(&cl.brokers);
     step(&mut r, |r| reported(r) == Some(D2) && read_to(r, &marks)).await;
     fix_c(&mut cl, &ids).await;
@@ -383,6 +418,23 @@ async fn reconciliation_reports_each_day_and_finds_no_break() {
         "{:?}",
         all.keys()
     );
+
+    // the GL is asked with the accounts counted; its check is written for the day it closed
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert!(gl.0.lock().unwrap().iter().all(|(_, c)| *c == sorted));
+    let check = |day: Date| {
+        all.get(&format!(
+            "reports/dt={day}/transit={TRANSIT}/checks-gl.json"
+        ))
+        .map(|b| serde_json::from_slice::<Value>(b).unwrap())
+    };
+    let c = check(D1).expect("the GL's check of day 1");
+    assert_eq!(c["missing_accounts"], serde_json::json!(sorted));
+    assert_ne!(c["differences"], serde_json::json!([]));
+    assert_eq!(check(D2), None, "the GL has not closed day 2");
+    let waiting: Vec<Date> = r.checker.waiting().into_iter().map(|w| w.1).collect();
+    assert_eq!(waiting, vec![D2, D3]);
 }
 
 #[tokio::test]

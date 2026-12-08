@@ -78,8 +78,8 @@ pub struct LateArrival {
     pub transit_id: i32,
     pub day: Date,
     pub account_id: i64,
-    /// `day_closed_after_gl` when the day's `checks.json` was already built (LedgerTM
-    /// addition 2); absent otherwise.
+    /// `day_closed_after_gl` when the day's `checks-gl.json` was already built (LedgerTM
+    /// addition 4); absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub lines: Vec<Line>,

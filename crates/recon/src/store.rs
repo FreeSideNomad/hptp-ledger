@@ -24,6 +24,10 @@ pub struct Checkpoint {
     /// saved before the audit existed.
     #[serde(default)]
     pub audited: Option<Date>,
+    /// The reported days whose GL or read-store check is not written yet (Task 6); absent in
+    /// a checkpoint saved before the checks existed.
+    #[serde(default)]
+    pub checks: Vec<crate::check::PendingCheck>,
 }
 
 #[derive(Clone)]

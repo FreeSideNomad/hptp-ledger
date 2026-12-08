@@ -1,5 +1,6 @@
 //! The runner: every partition of `events` into the core, the ledger reads through the reader,
 //! days confirmed against every partition's mark, and the state and outputs to S3.
+use crate::check::{Checker, Ours, Source};
 use crate::error::ReconError;
 use crate::reader::{self, Answer, Purpose, Read};
 use crate::state::{Recon, Resumed};
@@ -28,7 +29,7 @@ pub struct Config {
     /// The ledger as the read-only repair role (contract 3).
     pub repair_url: String,
     pub products: Vec<AccountType>,
-    /// No day before it is reported.
+    /// No day before it is reported: `GL_FIRST_DAY` (see `first_day`).
     pub first_day: Date,
     pub settle_every: Duration,
     /// Plan 6's archive, audited daily (Task 7); `None`: no audit.
@@ -36,6 +37,19 @@ pub struct Config {
     /// How long after an arrival day's UTC midnight its audit runs: the archiver's last batch
     /// of the day is written by then.
     pub audit_after: jiff::SignedDuration,
+    /// The GL and the read store, each asked on every settle for the reported days it has
+    /// not closed (contract 5); none: no checks.
+    pub sources: Vec<std::sync::Arc<dyn Source>>,
+}
+
+/// `Config::first_day`, read from `GL_FIRST_DAY`, the GL's own setting (contract 5): days
+/// before it have no manifest. Required: without it reconciliation would check days the GL
+/// never writes.
+pub fn first_day(get: impl Fn(&str) -> Option<String>) -> Result<Date, ReconError> {
+    let v =
+        get("GL_FIRST_DAY").ok_or_else(|| ReconError::Config("GL_FIRST_DAY is not set".into()))?;
+    v.parse()
+        .map_err(|e| ReconError::Config(format!("GL_FIRST_DAY {v}: {e}")))
 }
 
 /// A ready day waiting for its partition marks, then for its reads.
@@ -52,6 +66,7 @@ pub struct Runner {
     store: Store,
     now: Box<dyn Fn() -> Timestamp + Send>,
     pub recon: Recon,
+    pub checker: Checker,
     kafka: StreamConsumer,
     partitions: Vec<i32>,
     /// The next offset to read, per partition.
@@ -95,10 +110,17 @@ impl Runner {
             .map_err(kafka_err)?;
         let partitions = partitions(&kafka, &config.topic).await?;
         let mut audited = None;
+        let names: Vec<String> = config
+            .sources
+            .iter()
+            .map(|s| s.name().to_string())
+            .collect();
+        let mut checker = Checker::new(names.clone());
         let (recon, offsets, outbox, quiet) = match store.load().await? {
             Some(cp) => {
                 store.write_once(&cp.outbox).await?;
                 audited = cp.audited;
+                checker = Checker::restore(names, cp.checks);
                 let r = Recon::restore(config.products.clone(), config.first_day, cp.state);
                 (r, cp.offsets, Vec::new(), false)
             }
@@ -123,6 +145,7 @@ impl Runner {
             store,
             now: Box::new(now),
             recon,
+            checker,
             kafka,
             partitions,
             offsets,
@@ -261,9 +284,11 @@ impl Runner {
             if let Some(req) = &day.requested {
                 if req.iter().all(|id| day.reads.contains_key(id)) {
                     let day = self.days.remove(&(t, d)).expect("held");
+                    let counted = self.recon.counted(t, d);
                     if let Some(report) = self.recon.report(t, d, &day.reads) {
                         let text = String::from_utf8(report.to_bytes()).expect("JSON is UTF-8");
                         self.outbox.push((report.path(), text));
+                        self.checker.reported(Ours::of(&report, counted), now);
                     }
                 }
             }
@@ -356,7 +381,8 @@ impl Runner {
                 self.late.remove(&(transit, day, id));
                 match result {
                     Ok(s) => {
-                        let arrival = self.recon.late(transit, day, id, s.as_ref());
+                        let mut arrival = self.recon.late(transit, day, id, s.as_ref());
+                        arrival.kind = self.checker.late_kind(transit, day).map(str::to_string);
                         let text = String::from_utf8(arrival.to_bytes()).expect("JSON is UTF-8");
                         self.outbox.push((arrival.path(), text));
                     }
@@ -366,10 +392,36 @@ impl Runner {
         }
     }
 
-    /// Audit every arrival day due (Task 7), then save the checkpoint with the outbox, then
-    /// write the outbox once and empty it. An audit is written once: after a crash it is
-    /// written again with the same bytes.
+    /// Ask each source about the reported days it has not closed, and add a check to the
+    /// outbox for each it has; log a source still waiting a day after the report, once a day.
+    /// A source that fails is asked again on the next settle.
+    async fn check(&mut self) {
+        for (t, d, name, counted) in self.checker.waiting() {
+            let Some(source) = self.config.sources.iter().find(|s| s.name() == name) else {
+                continue;
+            };
+            match source.day(t, d, &counted).await {
+                Ok(Some(answer)) => self.checker.answered(t, d, &name, answer),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!(transit_id = t, day = %d, source = name, "check read failed: {e}")
+                }
+            }
+        }
+        for c in self.checker.due() {
+            let text = String::from_utf8(c.to_bytes()).expect("JSON is UTF-8");
+            self.outbox.push((c.path(), text));
+        }
+        for (t, d, name) in self.checker.overdue((self.now)()) {
+            tracing::warn!(transit_id = t, day = %d, source = name, "the source has not closed a reported day");
+        }
+    }
+
+    /// Check the reported days against the sources (Task 6) and audit every arrival day due
+    /// (Task 7), then save the checkpoint with the outbox, then write the outbox once and empty
+    /// it. An audit is written once: after a crash it is written again with the same bytes.
     pub async fn settle(&mut self) -> Result<(), ReconError> {
+        self.check().await;
         if let Some(archive) = &self.config.archive {
             let now = (self.now)();
             for d in crate::audit::due(
@@ -387,6 +439,7 @@ impl Runner {
             state: self.recon.save(),
             outbox: self.outbox.clone(),
             audited: self.audited,
+            checks: self.checker.save(),
         };
         self.store.save(&cp).await?;
         self.store.write_once(&self.outbox).await?;
@@ -433,4 +486,23 @@ async fn partitions(kafka: &StreamConsumer, topic: &str) -> Result<Vec<i32>, Rec
     Err(ReconError::Kafka(format!(
         "topic {topic} has no partitions"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_day_is_the_gls_and_is_required() {
+        let set = |v: &'static str| move |k: &str| (k == "GL_FIRST_DAY").then(|| v.to_string());
+        assert_eq!(
+            first_day(set("2027-01-04")),
+            Ok(jiff::civil::date(2027, 1, 4))
+        );
+        assert!(matches!(first_day(|_| None), Err(ReconError::Config(_))));
+        assert!(matches!(
+            first_day(set("2027-13-01")),
+            Err(ReconError::Config(_))
+        ));
+    }
 }
