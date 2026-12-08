@@ -9,13 +9,14 @@ publish.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+archiver = { workspace = true, features = ["testing"] }
+object_store.workspace = true
 ledger.workspace = true
 skeleton.workspace = true
 completeness.workspace = true
 readstore.workspace = true
 mongodb.workspace = true
 gl.workspace = true
-object_store.workspace = true
 parquet.workspace = true
 arrow-array.workspace = true
 bytes.workspace = true

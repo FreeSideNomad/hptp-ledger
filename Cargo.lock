@@ -36,6 +36,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "archiver"
+version = "0.1.0"
+dependencies = [
+ "archiver",
+ "arrow-array",
+ "arrow-schema",
+ "bytes",
+ "futures",
+ "jiff",
+ "ledger",
+ "object_store",
+ "parquet",
+ "rdkafka",
+ "serde_json",
+ "testcontainers",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -401,6 +423,7 @@ dependencies = [
 name = "cdc"
 version = "0.1.0"
 dependencies = [
+ "archiver",
  "arrow-array",
  "bytes",
  "completeness",
