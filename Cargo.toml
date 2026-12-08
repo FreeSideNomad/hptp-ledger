@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ledger", "crates/intake", "crates/service", "crates/relay"]
+members = ["crates/ledger", "crates/intake", "crates/service"]
 
 [workspace.package]
 edition = "2024"
@@ -28,5 +28,4 @@ testcontainers-modules = { version = "0.12", features = ["postgres"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-rdkafka = "0.40"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
