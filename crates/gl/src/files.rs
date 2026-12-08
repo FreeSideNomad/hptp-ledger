@@ -33,11 +33,11 @@ pub fn prefix(transit: i32, day: Date) -> String {
     format!("gl/dt={day}/transit={transit}")
 }
 
-/// What the manifest counts of the transit's accounts (contract 4's `counts_on`), and those
-/// announced failed for the day.
+/// The ids, ascending, of the transit's accounts counted on the day (contract 4's `counts_on`),
+/// and of those announced failed for it (`announced_failed_for`; contract 5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
-    pub accounts: u64,
+    pub accounts: Vec<i64>,
     pub accounts_failed: Vec<i64>,
 }
 
@@ -400,7 +400,7 @@ mod tests {
 
     fn counts() -> Counts {
         Counts {
-            accounts: 2,
+            accounts: vec![1, 2],
             accounts_failed: vec![],
         }
     }
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn the_manifest_describes_each_file() {
         let c = Counts {
-            accounts: 3,
+            accounts: vec![5, 11, 12],
             accounts_failed: vec![11],
         };
         let day = build(1, d("2027-01-04"), &sample(), &c, "abc").unwrap();
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(m["booking_date"], "2027-01-04");
         assert_eq!(m["transit_id"], 1);
         assert_eq!(m["rules"], "abc");
-        assert_eq!(m["accounts"], 3);
+        assert_eq!(m["accounts"], json!([5, 11, 12]));
         assert_eq!(m["accounts_failed"], json!([11]));
         assert_eq!(m["lines"], 3);
         assert_eq!(m["debit"], "135.5");
