@@ -58,7 +58,12 @@ fn posting_types_map_to_event_types() {
 #[test]
 fn account_events_share_the_envelope_and_number_versions_from_the_last() {
     let mut ev = AccountEvents::new(7, 1, 4, None, recorded());
-    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "division by zero");
+    ev.day_end_failed(
+        d(2027, 1, 2),
+        d(2027, 1, 1),
+        d(2027, 1, 1),
+        "division by zero",
+    );
     ev.account_opened("everyday_savings", 2, d(2027, 1, 2), Uuid::nil());
     assert_eq!(ev.version(), 6);
     assert_eq!(ev.rows[0].event_id, "7:5");
@@ -68,7 +73,8 @@ fn account_events_share_the_envelope_and_number_versions_from_the_last() {
         json!({
             "event_id": "7:5", "event_type": "day_end_failed", "account_id": 7, "transit_id": 1,
             "version": 5, "booking_date": "2027-01-02", "recorded_at": "2027-01-01T17:00:00Z",
-            "day": "2027-01-01", "reason": "division by zero", "prev_hash": null,
+            "day": "2027-01-01", "since": "2027-01-01", "reason": "division by zero",
+            "prev_hash": null,
         })
     );
     assert_eq!(payload(&ev.rows[1])["product_version"], 2);
@@ -181,8 +187,8 @@ fn hash_is_sha256_in_lowercase_hex() {
 fn each_event_links_to_the_bytes_of_the_one_before() {
     let mut ev = AccountEvents::new(7, 1, 0, None, recorded());
     ev.account_opened("everyday_savings", 2, d(2027, 1, 2), Uuid::nil());
-    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "x");
-    ev.day_end_failed(d(2027, 1, 3), d(2027, 1, 2), "y");
+    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), d(2027, 1, 1), "x");
+    ev.day_end_failed(d(2027, 1, 3), d(2027, 1, 2), d(2027, 1, 1), "y");
     assert_eq!(payload(&ev.rows[0])["prev_hash"], serde_json::Value::Null);
     for w in ev.rows.windows(2) {
         assert_eq!(
@@ -204,6 +210,6 @@ fn the_first_event_links_to_the_accounts_stored_hash() {
     let ev = AccountEvents::new(7, 1, 4, Some(stored.clone()), recorded());
     assert_eq!(ev.last_hash(), Some(stored.clone()));
     let mut ev = AccountEvents::new(7, 1, 4, Some(stored.clone()), recorded());
-    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "x");
+    ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), d(2027, 1, 1), "x");
     assert_eq!(payload(&ev.rows[0])["prev_hash"], json!(stored));
 }

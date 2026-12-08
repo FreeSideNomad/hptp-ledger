@@ -20,7 +20,8 @@ pub struct CatchUp {
 }
 
 /// Roll the account until its open day is the clock's date in its transit. If it is left
-/// flagged for a day before that date, publish `day_end_failed` for it, once.
+/// flagged for a day before that date, publish `day_end_failed` up to the day before that date,
+/// once a day (contract 4).
 pub async fn catch_up(
     c: &mut Client,
     rt: &AccountTypeRuntime,
@@ -60,12 +61,13 @@ pub async fn catch_up(
         Announcer::Sweep,
         row.day_end_failed,
         row.failure_announced,
+        row.failed_through,
         rolled.failed,
         today,
     );
-    if let Some(day) = publish {
+    if let Some(a) = publish {
         let reason = rolled.reason.as_deref().unwrap_or("unknown");
-        ev.day_end_failed(today, day, reason);
+        ev.day_end_failed(today, a.day, a.since, reason);
     }
     let update = AccountUpdate {
         open_day: rolled.open_day,
@@ -77,6 +79,7 @@ pub async fn catch_up(
         version: ev.version(),
         day_end_failed: rolled.failed,
         failure_announced: announced,
+        failed_through: publish.map(|a| a.day).or(row.failed_through),
         last_hash: ev.last_hash(),
     };
     store::update_account(&tx, row.id, &update).await?;

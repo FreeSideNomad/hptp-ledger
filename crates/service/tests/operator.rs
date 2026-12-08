@@ -115,7 +115,7 @@ async fn a_flagged_account_is_listed_and_rolled_after_the_fix() {
     let still_broken = ops(&db.url, broken_v2()).await;
     let listed = json!([{
         "account_id": id, "transit_id": 1, "open_day": "2027-01-01",
-        "day_end_failed": "2027-01-01", "announced": false
+        "day_end_failed": "2027-01-01", "announced": false, "failed_through": null
     }]);
     assert_eq!(
         call(&still_broken, "GET", "/accounts/flagged", Some(TOKEN)).await,
@@ -127,6 +127,7 @@ async fn a_flagged_account_is_listed_and_rolled_after_the_fix() {
         .unwrap();
     let (_, flagged) = call(&still_broken, "GET", "/accounts/flagged", Some(TOKEN)).await;
     assert_eq!(flagged[0]["announced"], true);
+    assert_eq!(flagged[0]["failed_through"], "2027-01-01");
     // the next page, after this account, is empty
     assert_eq!(
         call(

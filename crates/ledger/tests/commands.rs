@@ -676,10 +676,12 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
         (
             last["event_type"].as_str(),
             last["day"].as_str(),
+            last["since"].as_str(),
             last["booking_date"].as_str()
         ),
         (
             Some("day_end_failed"),
+            Some("2027-01-03"),
             Some("2027-01-02"),
             Some("2027-01-04")
         )

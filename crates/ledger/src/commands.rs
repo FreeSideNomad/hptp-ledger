@@ -79,8 +79,8 @@ enum Step {
 
 struct Decision {
     rolled: Rolled,
-    /// The failed day to publish `day_end_failed` for, after the rolled days.
-    announce: Option<Date>,
+    /// The `day_end_failed` to publish, after the rolled days.
+    announce: Option<dayend::Announce>,
     step: Step,
     update: AccountUpdate,
 }
@@ -169,6 +169,7 @@ pub async fn cancel(
         version,
         day_end_failed: row.day_end_failed,
         failure_announced: row.failure_announced,
+        failed_through: row.failed_through,
         last_hash: ev.last_hash(),
     };
     store::update_account(tx, row.id, &update).await?;
@@ -225,9 +226,9 @@ pub async fn post(
         now,
     );
     dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
-    if let Some(day) = d.announce {
+    if let Some(a) = d.announce {
         let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
-        ev.day_end_failed(business, day, reason);
+        ev.day_end_failed(business, a.day, a.since, reason);
     }
     let outcome = match d.step {
         Step::Posted(postings) => {
@@ -340,6 +341,7 @@ fn decide(
         Announcer::Command,
         row.day_end_failed,
         row.failure_announced,
+        row.failed_through,
         failed,
         business,
     );
@@ -350,6 +352,7 @@ fn decide(
         version: row.version,
         day_end_failed: failed,
         failure_announced: announced,
+        failed_through: announce.map(|a| a.day).or(row.failed_through),
         last_hash: row.last_hash.clone(),
     };
     Ok(Decision {

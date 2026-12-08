@@ -159,6 +159,20 @@ async fn an_unannounced_failure_is_not_reported() {
         .unwrap()
         .unwrap();
     assert_eq!(s.failed_day, Some(d(2027, 1, 1)));
+    assert_eq!(s.failed_through, Some(d(2027, 1, 1)));
+
+    at(&db.client, "2027-01-03T00:10").await;
+    ledger::catch_up::catch_up(&mut db.client, &rt, SIM, id)
+        .await
+        .unwrap();
+    let s = repair::read_account(&mut db.client, rt.product(), id, d(2027, 1, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.failed_day, s.failed_through),
+        (Some(d(2027, 1, 1)), Some(d(2027, 1, 2)))
+    );
 }
 
 /// A consumer reads with a role that may only select from `account` and `ledger_entry` (the

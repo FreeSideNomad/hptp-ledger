@@ -96,6 +96,7 @@ pub async fn open_account(
             version: ev.version(),
             day_end_failed: failed,
             failure_announced: false,
+            failed_through: None,
             last_hash: ev.last_hash(),
         },
     )

@@ -77,8 +77,41 @@ async fn an_idle_account_is_rolled_to_the_clocks_date() {
     assert_eq!(events(&db.client, id).await.len(), 2 + 3 * 2);
 }
 
+async fn flag_through(c: &Client, id: i64) -> Option<String> {
+    c.query_one(
+        "SELECT failed_through::text FROM account WHERE id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// The account's `day_end_failed` events: (version, day, since, booking date).
+async fn announcements(c: &Client, id: i64) -> Vec<(i64, String, String, String)> {
+    events(c, id)
+        .await
+        .into_iter()
+        .filter(|e| e["event_type"] == "day_end_failed")
+        .map(|e| {
+            (
+                e["version"].as_i64().unwrap(),
+                e["day"].as_str().unwrap().to_string(),
+                e["since"].as_str().unwrap().to_string(),
+                e["booking_date"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn days(a: &[(i64, String, String, String)]) -> Vec<(&str, &str, &str)> {
+    a.iter()
+        .map(|(_, day, since, booked)| (day.as_str(), since.as_str(), booked.as_str()))
+        .collect()
+}
+
 #[tokio::test]
-async fn a_flagged_account_announces_its_failed_day_once() {
+async fn a_failed_account_is_announced_again_after_every_midnight() {
     let mut db = support::start().await;
     let rt = broken_v2();
     let id = funded(&mut db.client, &rt, "2027-01-01T09:00", dec!(950000)).await;
@@ -91,10 +124,6 @@ async fn a_flagged_account_announces_its_failed_day_once() {
     let ev = events(&db.client, id).await;
     let failed = ev.last().unwrap();
     assert_eq!(failed["event_type"], "day_end_failed");
-    assert_eq!(
-        (failed["day"].as_str(), failed["booking_date"].as_str()),
-        (Some("2027-01-01"), Some("2027-01-02"))
-    );
     assert!(
         failed["reason"]
             .as_str()
@@ -105,9 +134,75 @@ async fn a_flagged_account_announces_its_failed_day_once() {
         flag(&db.client, id).await,
         (Some("2027-01-01".into()), true)
     );
+    assert_eq!(
+        flag_through(&db.client, id).await.as_deref(),
+        Some("2027-01-01")
+    );
+
     let again = catch_up(&mut db.client, &rt, SIM, id).await.unwrap();
-    assert!(!again.announced);
+    assert!(!again.announced, "once a day");
     assert_eq!(events(&db.client, id).await.len(), ev.len());
+
+    at(&db.client, "2027-01-03T00:10").await;
+    let next = catch_up(&mut db.client, &rt, SIM, id).await.unwrap();
+    assert!(next.announced);
+    assert_eq!(
+        days(&announcements(&db.client, id).await),
+        [
+            ("2027-01-01", "2027-01-01", "2027-01-02"),
+            ("2027-01-02", "2027-01-01", "2027-01-03")
+        ]
+    );
+    assert_eq!(
+        flag_through(&db.client, id).await.as_deref(),
+        Some("2027-01-02")
+    );
+    assert_eq!(
+        flag(&db.client, id).await,
+        (Some("2027-01-01".into()), true)
+    );
+}
+
+#[tokio::test]
+async fn a_sweep_that_comes_late_announces_up_to_yesterday() {
+    let mut db = support::start().await;
+    let rt = broken_v2();
+    let id = funded(&mut db.client, &rt, "2027-01-01T09:00", dec!(950000)).await;
+    at(&db.client, "2027-01-04T00:10").await;
+    catch_up(&mut db.client, &rt, SIM, id).await.unwrap();
+    assert_eq!(
+        days(&announcements(&db.client, id).await),
+        [("2027-01-03", "2027-01-01", "2027-01-04")]
+    );
+    assert_eq!(
+        flag_through(&db.client, id).await.as_deref(),
+        Some("2027-01-03")
+    );
+}
+
+/// A repair books the account's late days on the repair day, which no announcement covers yet:
+/// the account is not done for that day until it closes it.
+#[tokio::test]
+async fn a_repair_books_on_a_day_no_announcement_covers() {
+    let mut db = support::start().await;
+    let broken = broken_v2();
+    let id = funded(&mut db.client, &broken, "2027-01-01T09:00", dec!(950000)).await;
+    at(&db.client, "2027-01-02T00:10").await;
+    catch_up(&mut db.client, &broken, SIM, id).await.unwrap();
+    at(&db.client, "2027-01-03T00:10").await;
+    catch_up(&mut db.client, &broken, SIM, id).await.unwrap();
+    at(&db.client, "2027-01-03T10:00").await;
+    catch_up(&mut db.client, &v2(), SIM, id).await.unwrap();
+    let through = flag_through(&db.client, id).await.unwrap();
+    assert_eq!(through, "2027-01-02");
+    let late: Vec<String> = events(&db.client, id)
+        .await
+        .into_iter()
+        .filter(|e| e["event_type"] == "day_closed")
+        .map(|e| e["booking_date"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(late, ["2027-01-03", "2027-01-03"]);
+    assert!(late.iter().all(|b| *b > through));
 }
 
 #[tokio::test]
@@ -154,6 +249,20 @@ async fn a_repair_after_the_announcement_books_every_rolled_day_on_the_repair_da
         .get(0);
     assert_eq!(accrual_booked, "2027-01-03");
     assert_eq!(flag(&db.client, id).await, (None, false));
+    assert_eq!(
+        flag_through(&db.client, id).await.as_deref(),
+        Some("2027-01-01")
+    );
+    let ev = events(&db.client, id).await;
+    let last_announced = ev
+        .iter()
+        .rposition(|e| e["event_type"] == "day_end_failed")
+        .unwrap();
+    let first_late = ev
+        .iter()
+        .position(|e| e["event_type"] == "day_closed")
+        .unwrap();
+    assert!(first_late > last_announced);
 }
 
 #[tokio::test]
@@ -294,19 +403,30 @@ async fn a_command_on_an_announced_account_still_broken_keeps_it_announced() {
             .unwrap(),
         Outcome::UnderRepair { day: d(2027, 1, 1) }
     );
+    assert_eq!(
+        flag(&db.client, id).await,
+        (Some("2027-01-01".into()), true)
+    );
+    assert_eq!(
+        announcements(&db.client, id).await.len(),
+        1,
+        "the command announces nothing"
+    );
     at(&db.client, "2027-01-03T00:10").await;
     assert!(
-        !catch_up(&mut db.client, &broken, SIM, id)
+        catch_up(&mut db.client, &broken, SIM, id)
             .await
             .unwrap()
-            .announced
+            .announced,
+        "the next midnight's sweep announces the 2nd"
     );
-    let failures = event_types(&db.client, id)
-        .await
-        .iter()
-        .filter(|t| *t == "day_end_failed")
-        .count();
-    assert_eq!(failures, 1);
+    assert_eq!(
+        days(&announcements(&db.client, id).await),
+        [
+            ("2027-01-01", "2027-01-01", "2027-01-02"),
+            ("2027-01-02", "2027-01-01", "2027-01-03")
+        ]
+    );
 }
 
 #[tokio::test]

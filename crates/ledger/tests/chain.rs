@@ -134,7 +134,12 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
         row.last_hash.clone(),
         "2027-01-04T15:00:00Z".parse().unwrap(),
     );
-    ev.day_end_failed(d(2027, 1, 4), d(2027, 1, 4), "never committed");
+    ev.day_end_failed(
+        d(2027, 1, 4),
+        d(2027, 1, 4),
+        d(2027, 1, 4),
+        "never committed",
+    );
     store::update_account(
         &tx,
         a,
@@ -145,6 +150,7 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
             version: ev.version(),
             day_end_failed: row.day_end_failed,
             failure_announced: row.failure_announced,
+            failed_through: row.failed_through,
             last_hash: ev.last_hash(),
         },
     )

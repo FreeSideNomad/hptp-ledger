@@ -46,26 +46,42 @@ pub enum Announcer {
     Command,
 }
 
-/// After a roll: whether the account's flag is announced, and the day to publish
-/// `day_end_failed` for now, if any. A flag that is announced stays announced until it clears
-/// or moves; a moved flag of an announced account is announced again at once, so its later
-/// days are still booked late.
+/// A `day_end_failed` to publish: `day`, the last day announced as failed (the day before the
+/// run date), and `since`, the first day the account has not closed (contract 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Announce {
+    pub day: Date,
+    pub since: Date,
+}
+
+/// After a roll: whether the account's flag is announced, and the `day_end_failed` to publish
+/// now, if any.
+///
+/// A flag left on a day before the run date is announced by the sweep; a command only carries
+/// an earlier announcement forward. An announced account is announced again for every day up
+/// to the day before the run date that `failed_through` does not cover yet, so each day's
+/// postings come before that day's announcement; and at once when its flag moves (a partial
+/// repair), so its later days are still booked late.
 pub fn announcement(
     who: Announcer,
     was_flagged: Option<Date>,
     was_announced: bool,
+    failed_through: Option<Date>,
     failed: Option<Date>,
     run_date: Date,
-) -> (bool, Option<Date>) {
-    if was_announced && failed == was_flagged {
-        return (true, None);
+) -> (bool, Option<Announce>) {
+    let Some(since) = failed else {
+        return (false, None);
+    };
+    if since >= run_date || !(was_announced || who == Announcer::Sweep) {
+        return (false, None);
     }
-    match failed {
-        Some(day) if day < run_date && (was_announced || who == Announcer::Sweep) => {
-            (true, Some(day))
-        }
-        _ => (false, None),
-    }
+    let day = run_date
+        .yesterday()
+        .expect("a run date after a failed day has a day before it");
+    let moved = was_announced && failed != was_flagged;
+    let behind = failed_through.is_none_or(|t| t < day);
+    (true, (behind || moved).then_some(Announce { day, since }))
 }
 
 /// `account.pending`: the engine's pending day-end and the fingerprint of the product that

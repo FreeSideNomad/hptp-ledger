@@ -24,6 +24,9 @@ pub struct AccountSnapshot {
     /// The day of a `day_end_failed` the ledger has announced and not yet cleared. A failure
     /// not announced yet is not reported: it can still be fixed and booked on its own day.
     pub failed_day: Option<Date>,
+    /// The last day the ledger announced as failed, cleared or not (contract 3): every day up
+    /// to it is done for completeness (contract 4).
+    pub failed_through: Option<Date>,
     /// The account's last event version.
     pub version: i64,
     /// The hash of that event (contract 1); `None` if it was written before the chain.
@@ -72,7 +75,8 @@ pub async fn read_account(
     let Some(a) = tx
         .query_opt(
             "SELECT transit_id, product, product_version, opened_on::text, open_day::text,
-                    day_end_failed::text, failure_announced, version, last_hash, engine_state
+                    day_end_failed::text, failure_announced, version, last_hash, engine_state,
+                    failed_through::text
              FROM account WHERE id = $1",
             &[&account_id],
         )
@@ -143,6 +147,7 @@ pub async fn read_account(
             .get::<_, Option<String>>(5)
             .filter(|_| announced)
             .map(date),
+        failed_through: a.get::<_, Option<String>>(10).map(date),
         version: a.get(7),
         last_hash: a.get(8),
         positions: product

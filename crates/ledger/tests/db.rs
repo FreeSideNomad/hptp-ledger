@@ -34,7 +34,7 @@ async fn migrate_creates_the_tables_and_runs_again_without_change() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(applied, 3);
+    assert_eq!(applied, 4);
 }
 
 #[tokio::test]
@@ -83,6 +83,6 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
     }
 }

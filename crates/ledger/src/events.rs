@@ -223,8 +223,14 @@ impl AccountEvents {
         self.push("day_closed", booking_date, fields);
     }
 
-    pub fn day_end_failed(&mut self, booking_date: Date, day: Date, reason: &str) {
-        let fields = obj(json!({ "day": day.to_string(), "reason": reason }));
+    /// `day` is the last day announced as failed; `since` the first day the account has not
+    /// closed (contract 4).
+    pub fn day_end_failed(&mut self, booking_date: Date, day: Date, since: Date, reason: &str) {
+        let fields = obj(json!({
+            "day": day.to_string(),
+            "since": since.to_string(),
+            "reason": reason
+        }));
         self.push("day_end_failed", booking_date, fields);
     }
 }

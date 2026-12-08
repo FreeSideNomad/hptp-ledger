@@ -64,8 +64,8 @@ struct After {
 }
 
 /// Accounts whose day-end failed and is not fixed yet, by id, [`FLAGGED_PAGE`] at a time
-/// after `?after=<id>`: the open day, the failed day, and whether `day_end_failed` was
-/// published.
+/// after `?after=<id>`: the open day, the failed day, whether `day_end_failed` was published,
+/// and the last day it announced (contract 4).
 async fn flagged(State(api): State<Api>, after: Result<Query<After>, QueryRejection>) -> Response {
     let after = match after {
         Ok(Query(a)) => a.after.unwrap_or(0),
@@ -76,7 +76,8 @@ async fn flagged(State(api): State<Api>, after: Result<Query<After>, QueryReject
         .lock()
         .await
         .query(
-            "SELECT id, transit_id, open_day::text, day_end_failed::text, failure_announced
+            "SELECT id, transit_id, open_day::text, day_end_failed::text, failure_announced,
+                    failed_through::text
              FROM account WHERE day_end_failed IS NOT NULL AND id > $1 ORDER BY id LIMIT $2",
             &[&after, &FLAGGED_PAGE],
         )
@@ -91,6 +92,7 @@ async fn flagged(State(api): State<Api>, after: Result<Query<After>, QueryReject
                         "open_day": r.get::<_, String>(2),
                         "day_end_failed": r.get::<_, String>(3),
                         "announced": r.get::<_, bool>(4),
+                        "failed_through": r.get::<_, Option<String>>(5),
                     })
                 })
                 .collect::<Vec<_>>(),
