@@ -34,4 +34,7 @@ http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rdkafka = "0.40"
 sha2 = "0.11"
+object_store = { version = "0.14", features = ["aws"] }
+bytes = "1"
+futures = "0.3"
 bson = "2.15"

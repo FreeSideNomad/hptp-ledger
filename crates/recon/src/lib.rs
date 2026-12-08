@@ -2,6 +2,9 @@
 //! day totalled and compared with the ledger's read, and the day-end report written once.
 pub mod error;
 pub mod posting;
+pub mod reader;
 pub mod report;
 pub mod rules;
+pub mod runner;
 pub mod state;
+pub mod store;

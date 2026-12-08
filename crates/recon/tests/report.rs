@@ -292,3 +292,39 @@ fn a_report_drops_the_days_postings_from_every_account_of_the_transit() {
         assert!(acc.position_breaks.is_empty());
     }
 }
+
+#[test]
+fn a_checkpoint_round_trip_gives_the_same_report() {
+    let (a, b, c) = three();
+    let (a, b, c) = (a.close(D1), b.close(D1), c.close(D1));
+    let mut r = recon();
+    feed(&mut r, &a);
+    feed(&mut r, &b);
+    feed(&mut r, &c);
+    let cp = recon::store::Checkpoint {
+        offsets: BTreeMap::from([(0, 7)]),
+        state: r.save(),
+        outbox: vec![("reports/x".into(), "{}".into())],
+    };
+    let text = serde_json::to_string(&cp).unwrap();
+    let back: recon::store::Checkpoint = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, cp);
+    let mut restored = Recon::restore(vec![product()], D0, back.state);
+    let rd = reads(&r, &[&a, &b, &c], T1, D1);
+    assert_eq!(
+        restored.report(T1, D1, &rd).unwrap().to_bytes(),
+        r.report(T1, D1, &rd).unwrap().to_bytes()
+    );
+}
+
+#[test]
+fn a_report_path_parses_back() {
+    assert_eq!(
+        recon::store::parse_report_path("reports/dt=2027-02-02/transit=12/day-end.json"),
+        Some((12, D1))
+    );
+    assert_eq!(
+        recon::store::parse_report_path("reports/dt=2027-02-02/transit=12/late/5.json"),
+        None
+    );
+}

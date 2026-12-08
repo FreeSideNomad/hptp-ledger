@@ -91,6 +91,9 @@ pub struct Recon {
     pub(crate) accounts: BTreeMap<i64, Account>,
     pub(crate) reported: BTreeMap<i32, Date>,
     pub(crate) late: BTreeSet<(i32, Date, i64)>,
+    /// While set, no account is marked a late arrival: after a start with no checkpoint, the
+    /// accounts read until every partition reaches its mark were in the reports listed.
+    pub quiet: bool,
 }
 
 impl Recon {
@@ -114,6 +117,7 @@ impl Recon {
             accounts: BTreeMap::new(),
             reported,
             late: BTreeSet::new(),
+            quiet: false,
         }
     }
 
@@ -174,6 +178,11 @@ impl Recon {
             .get(account_id)
             .cloned()
             .unwrap_or_else(|| AccountProgress::new(account_id))
+    }
+
+    /// Mark the account diverged and due now: a ledger read for its day failed.
+    pub fn diverge(&mut self, account_id: i64) {
+        self.diverge_now(account_id, 0);
     }
 
     /// Mark the account diverged and due now, wanting at least `version` and its `last`.
@@ -475,6 +484,9 @@ impl Recon {
     /// An account first held, or moved into its transit: a late arrival for every reported day
     /// of its transit on which it counts.
     fn mark_late(&mut self, account_id: i64) {
+        if self.quiet {
+            return;
+        }
         let Some(p) = self.tracker.get(account_id) else {
             return;
         };
@@ -517,6 +529,18 @@ impl Recon {
                         || p.failed_through.is_some_and(|f| f >= d)
                 })
             })
+    }
+
+    /// The accounts of `transit` closed for `day` by a `day_closed`.
+    pub fn closed_for(&self, transit: i32, day: Date) -> BTreeSet<i64> {
+        self.transit_accounts(transit)
+            .into_iter()
+            .filter(|id| {
+                self.tracker
+                    .get(*id)
+                    .is_some_and(|p| p.closed_through.is_some_and(|c| c >= day))
+            })
+            .collect()
     }
 
     /// The accounts of `transit` that count on `day`, in id order.
@@ -669,6 +693,7 @@ impl Recon {
             transit_id: transit,
             day,
             account_id,
+            kind: None,
             lines,
             totals,
             rejections,

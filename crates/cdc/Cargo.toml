@@ -22,3 +22,6 @@ rdkafka.workspace = true
 reqwest.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
+recon.workspace = true
+object_store.workspace = true
+futures.workspace = true

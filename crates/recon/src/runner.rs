@@ -1,0 +1,411 @@
+//! The runner: every partition of `events` into the core, the ledger reads through the reader,
+//! days confirmed against every partition's mark, and the state and outputs to S3.
+use crate::error::ReconError;
+use crate::reader::{self, Answer, Purpose, Read};
+use crate::state::{Recon, Resumed};
+use crate::store::{Checkpoint, Store};
+use completeness::{REPAIR_PAUSE, REPAIR_READS};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use ledger::repair::AccountSnapshot;
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::error::KafkaError;
+use rdkafka::message::Message;
+use rdkafka::types::RDKafkaErrorCode;
+use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
+use transaction_rules::AccountType;
+
+const KAFKA_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct Config {
+    pub brokers: String,
+    pub topic: String,
+    /// The ledger as the read-only repair role (contract 3).
+    pub repair_url: String,
+    pub products: Vec<AccountType>,
+    /// No day before it is reported.
+    pub first_day: Date,
+    pub settle_every: Duration,
+}
+
+/// A ready day waiting for its partition marks, then for its reads.
+struct DayRead {
+    /// Every partition's high watermark when the day became ready.
+    marks: BTreeMap<i32, i64>,
+    /// The accounts read, once the marks are reached.
+    requested: Option<BTreeSet<i64>>,
+    reads: BTreeMap<i64, Option<AccountSnapshot>>,
+}
+
+pub struct Runner {
+    config: Config,
+    store: Store,
+    now: Box<dyn Fn() -> Timestamp + Send>,
+    pub recon: Recon,
+    kafka: StreamConsumer,
+    partitions: Vec<i32>,
+    /// The next offset to read, per partition.
+    offsets: BTreeMap<i32, i64>,
+    to_reader: UnboundedSender<Read>,
+    from_reader: UnboundedReceiver<Answer>,
+    repairing: BTreeSet<i64>,
+    days: BTreeMap<(i32, Date), DayRead>,
+    late: BTreeSet<(i32, Date, i64)>,
+    /// After a start with no checkpoint: no late arrival is marked until every partition is
+    /// read up to these marks (the accounts read meanwhile were in the reports listed).
+    quiet_until: Option<BTreeMap<i32, i64>>,
+    /// Reports and late arrivals not saved yet: (path, bytes).
+    outbox: Vec<(String, String)>,
+    /// Repairs done, messages handled, objects written.
+    pub repairs: u64,
+    pub handled: u64,
+    pub written: Vec<String>,
+}
+
+fn kafka_err(e: impl std::fmt::Display) -> ReconError {
+    ReconError::Kafka(e.to_string())
+}
+
+impl Runner {
+    /// Load the checkpoint (writing its outbox again), or without one take the reported days
+    /// from `reports/`; assign every partition of the topic from the offsets.
+    pub async fn start(
+        config: Config,
+        store: Store,
+        now: impl Fn() -> Timestamp + Send + 'static,
+    ) -> Result<Runner, ReconError> {
+        let kafka: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &config.brokers)
+            .set("group.id", "recon")
+            .set("enable.auto.commit", "false")
+            .set("auto.offset.reset", "error")
+            .create()
+            .map_err(kafka_err)?;
+        let partitions = partitions(&kafka, &config.topic).await?;
+        let (recon, offsets, outbox, quiet) = match store.load().await? {
+            Some(cp) => {
+                store.write_once(&cp.outbox).await?;
+                let r = Recon::restore(config.products.clone(), config.first_day, cp.state);
+                (r, cp.offsets, Vec::new(), false)
+            }
+            None => {
+                let reported = store.reported().await?;
+                let quiet = !reported.is_empty();
+                let r = Recon::new(config.products.clone(), config.first_day, reported);
+                (r, BTreeMap::new(), Vec::new(), quiet)
+            }
+        };
+        let mut tpl = TopicPartitionList::new();
+        for p in &partitions {
+            let offset = offsets
+                .get(p)
+                .map_or(Offset::Beginning, |o| Offset::Offset(*o));
+            tpl.add_partition_offset(&config.topic, *p, offset)
+                .map_err(kafka_err)?;
+        }
+        kafka.assign(&tpl).map_err(kafka_err)?;
+        let (to_reader, from_reader) = reader::spawn(config.repair_url.clone());
+        let mut runner = Runner {
+            store,
+            now: Box::new(now),
+            recon,
+            kafka,
+            partitions,
+            offsets,
+            to_reader,
+            from_reader,
+            repairing: BTreeSet::new(),
+            days: BTreeMap::new(),
+            late: BTreeSet::new(),
+            quiet_until: None,
+            outbox,
+            repairs: 0,
+            handled: 0,
+            written: Vec::new(),
+            config,
+        };
+        if quiet {
+            runner.quiet_until = Some(runner.marks()?);
+            runner.recon.quiet = true;
+        }
+        Ok(runner)
+    }
+
+    /// Every partition's high watermark.
+    fn marks(&self) -> Result<BTreeMap<i32, i64>, ReconError> {
+        self.partitions
+            .iter()
+            .map(|p| {
+                self.kafka
+                    .fetch_watermarks(&self.config.topic, *p, KAFKA_TIMEOUT)
+                    .map(|(_, high)| (*p, high))
+                    .map_err(kafka_err)
+            })
+            .collect()
+    }
+
+    /// Every partition read up to `marks`.
+    fn reached(&self, marks: &BTreeMap<i32, i64>) -> bool {
+        marks
+            .iter()
+            .all(|(p, m)| *m == 0 || self.offsets.get(p).is_some_and(|o| o >= m))
+    }
+
+    /// Each partition's next offset to read.
+    pub fn offsets(&self) -> &BTreeMap<i32, i64> {
+        &self.offsets
+    }
+
+    /// The reports and late arrivals built and not saved yet, by path.
+    pub fn outbox(&self) -> &[(String, String)] {
+        &self.outbox
+    }
+
+    /// Read and handle messages, sending reads and taking answers between them, until `until`
+    /// holds.
+    pub async fn step(&mut self, until: impl Fn(&Runner) -> bool) -> Result<(), ReconError> {
+        loop {
+            self.service()?;
+            if until(self) {
+                return Ok(());
+            }
+            self.poll().await?;
+        }
+    }
+
+    async fn poll(&mut self) -> Result<(), ReconError> {
+        let got = tokio::time::timeout(Duration::from_millis(50), self.kafka.recv()).await;
+        let m = match got {
+            Err(_) => return Ok(()),
+            Ok(Ok(m)) => m,
+            Ok(Err(KafkaError::MessageConsumption(
+                RDKafkaErrorCode::UnknownTopicOrPartition | RDKafkaErrorCode::AllBrokersDown,
+            ))) => return Ok(()),
+            Ok(Err(KafkaError::PartitionEOF(_))) => return Ok(()),
+            Ok(Err(e)) => return Err(kafka_err(e)),
+        };
+        let key = String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned();
+        let seen = m
+            .timestamp()
+            .to_millis()
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .unwrap_or_else(|| (self.now)());
+        let (partition, offset) = (m.partition(), m.offset());
+        let value = m.payload().unwrap_or_default().to_vec();
+        drop(m);
+        self.recon.handle(&key, &value, seen);
+        self.handled += 1;
+        self.offsets.insert(partition, offset + 1);
+        Ok(())
+    }
+
+    /// Answers in, repairs and reads out, ready days confirmed and reported.
+    fn service(&mut self) -> Result<(), ReconError> {
+        while let Ok(a) = self.from_reader.try_recv() {
+            self.answer(a);
+        }
+        if let Some(marks) = &self.quiet_until {
+            if self.reached(marks) {
+                self.quiet_until = None;
+                self.recon.quiet = false;
+            }
+        }
+        let now = (self.now)();
+        for id in self.recon.repairs_due(now) {
+            if self.repairing.insert(id) {
+                let from = self.recon.repair_from();
+                self.send(id, from, Purpose::Repair, None, 1);
+            }
+        }
+        let ready: BTreeSet<(i32, Date)> = self.recon.ready().into_iter().collect();
+        self.days.retain(|k, _| ready.contains(k));
+        for k in &ready {
+            if !self.days.contains_key(k) {
+                let marks = self.marks()?;
+                self.days.insert(
+                    *k,
+                    DayRead {
+                        marks,
+                        requested: None,
+                        reads: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        let keys: Vec<(i32, Date)> = self.days.keys().copied().collect();
+        for (t, d) in keys {
+            let day = &self.days[&(t, d)];
+            if day.requested.is_none() && self.reached(&day.marks) {
+                let counted: BTreeSet<i64> = self.recon.counted(t, d).into_iter().collect();
+                for id in &counted {
+                    self.send(*id, d, Purpose::Day { transit: t, day: d }, None, 1);
+                }
+                self.days.get_mut(&(t, d)).expect("held").requested = Some(counted);
+            }
+            let day = &self.days[&(t, d)];
+            if let Some(req) = &day.requested {
+                if req.iter().all(|id| day.reads.contains_key(id)) {
+                    let day = self.days.remove(&(t, d)).expect("held");
+                    if let Some(report) = self.recon.report(t, d, &day.reads) {
+                        let text = String::from_utf8(report.to_bytes()).expect("JSON is UTF-8");
+                        self.outbox.push((report.path(), text));
+                    }
+                }
+            }
+        }
+        for (t, d, id) in self.recon.late_due() {
+            if self.late.insert((t, d, id)) {
+                self.send(id, d, Purpose::Late { transit: t, day: d }, None, 1);
+            }
+        }
+        Ok(())
+    }
+
+    fn send(
+        &self,
+        account_id: i64,
+        from: Date,
+        purpose: Purpose,
+        not_before: Option<tokio::time::Instant>,
+        reads: u32,
+    ) {
+        let products = self
+            .recon
+            .products_for(account_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let _ = self.to_reader.send(Read {
+            account_id,
+            from,
+            products,
+            purpose,
+            not_before,
+            reads,
+        });
+    }
+
+    fn answer(&mut self, a: Answer) {
+        let Answer { read, result } = a;
+        let id = read.account_id;
+        let now = (self.now)();
+        match read.purpose {
+            Purpose::Repair => {
+                let resumed = match &result {
+                    Ok(s) => self.recon.resumed(id, read.from, s.as_ref(), now),
+                    Err(e) => {
+                        tracing::error!(account_id = id, "repair read failed: {e}");
+                        self.recon.failed_repair(id, now);
+                        self.repairing.remove(&id);
+                        return;
+                    }
+                };
+                match resumed {
+                    Resumed::Done => {
+                        self.repairs += 1;
+                        self.repairing.remove(&id);
+                    }
+                    Resumed::Gone => {
+                        self.repairing.remove(&id);
+                    }
+                    Resumed::ReadAgain { from } => {
+                        self.send(id, from, Purpose::Repair, None, read.reads + 1);
+                    }
+                    Resumed::Lagging if read.reads < REPAIR_READS => {
+                        let at = tokio::time::Instant::now() + REPAIR_PAUSE;
+                        self.send(id, read.from, Purpose::Repair, Some(at), read.reads + 1);
+                    }
+                    Resumed::Lagging => {
+                        tracing::error!(account_id = id, "the ledger never reached the version");
+                        self.recon.failed_repair(id, now);
+                        self.repairing.remove(&id);
+                    }
+                }
+            }
+            Purpose::Day { transit, day } => {
+                let Some(d) = self.days.get_mut(&(transit, day)) else {
+                    return;
+                };
+                match result {
+                    Ok(s) => {
+                        d.reads.insert(id, s);
+                    }
+                    Err(e) => {
+                        tracing::error!(account_id = id, "day read failed: {e}");
+                        self.recon.diverge(id);
+                        self.days.remove(&(transit, day));
+                    }
+                }
+            }
+            Purpose::Late { transit, day } => {
+                self.late.remove(&(transit, day, id));
+                match result {
+                    Ok(s) => {
+                        let arrival = self.recon.late(transit, day, id, s.as_ref());
+                        let text = String::from_utf8(arrival.to_bytes()).expect("JSON is UTF-8");
+                        self.outbox.push((arrival.path(), text));
+                    }
+                    Err(e) => tracing::error!(account_id = id, "late read failed: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Save the checkpoint with the outbox, then write the outbox once and empty it.
+    pub async fn settle(&mut self) -> Result<(), ReconError> {
+        let cp = Checkpoint {
+            offsets: self.offsets.clone(),
+            state: self.recon.save(),
+            outbox: self.outbox.clone(),
+        };
+        self.store.save(&cp).await?;
+        self.store.write_once(&self.outbox).await?;
+        self.written
+            .extend(self.outbox.drain(..).map(|(path, _)| path));
+        Ok(())
+    }
+
+    /// For a deployment: `step`, and `settle` every `settle_every`, settling once more on stop.
+    pub async fn run(
+        config: Config,
+        store: Store,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<(), ReconError> {
+        let every = config.settle_every;
+        let mut r = Runner::start(config, store, Timestamp::now).await?;
+        loop {
+            let due = tokio::time::Instant::now() + every;
+            let stopping = *stop.borrow();
+            if !stopping {
+                let changed = stop.clone();
+                r.step(|_| tokio::time::Instant::now() >= due || *changed.borrow())
+                    .await?;
+            }
+            r.settle().await?;
+            if stopping || *stop.borrow_and_update() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn partitions(kafka: &StreamConsumer, topic: &str) -> Result<Vec<i32>, ReconError> {
+    for _ in 0..300 {
+        if let Ok(m) = kafka.fetch_metadata(Some(topic), KAFKA_TIMEOUT) {
+            if let Some(t) = m.topics().first() {
+                if t.error().is_none() && !t.partitions().is_empty() {
+                    return Ok(t.partitions().iter().map(|p| p.id()).collect());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(ReconError::Kafka(format!(
+        "topic {topic} has no partitions"
+    )))
+}
