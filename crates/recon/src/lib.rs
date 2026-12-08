@@ -3,3 +3,4 @@
 pub mod error;
 pub mod posting;
 pub mod rules;
+pub mod state;
