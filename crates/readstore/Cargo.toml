@@ -1,0 +1,31 @@
+[package]
+name = "readstore"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hptp-readstore"
+path = "src/main.rs"
+
+[dependencies]
+completeness.workspace = true
+ledger.workspace = true
+transaction-rules.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+uuid.workspace = true
+mongodb.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rdkafka.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true

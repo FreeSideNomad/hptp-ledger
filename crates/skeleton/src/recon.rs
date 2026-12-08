@@ -28,9 +28,9 @@ pub async fn compare(
         // the stub compares versions and hashes only, so it asks for no postings
         let snapshot = ledger::repair::read_account(client, product, id, Date::MAX).await?;
         let ledger = snapshot.map(|s| (s.version, s.last_hash));
-        let held = consumer.accounts.get(&id).map(|a| {
-            let last = a.chain.last;
-            (last, a.chain.hashes.get(&last).cloned().flatten())
+        let held = consumer.tracker.get(id).map(|p| {
+            let hash = p.hashes.get(&p.last).and_then(|k| k.hash.clone());
+            (p.last, hash)
         });
         if held != ledger {
             found.push(Difference {

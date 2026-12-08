@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton"]
+members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,8 @@ publish = false
 ledger = { path = "crates/ledger" }
 intake = { path = "crates/intake" }
 skeleton = { path = "crates/skeleton" }
+completeness = { path = "crates/completeness" }
+readstore = { path = "crates/readstore" }
 reliable-command = "0.1"
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
@@ -25,10 +27,12 @@ jiff = { version = "1.1", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 testcontainers = "0.24"
-testcontainers-modules = { version = "0.12", features = ["postgres"] }
+testcontainers-modules = { version = "0.12", features = ["postgres", "mongo"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rdkafka = "0.40"
 sha2 = "0.11"
+bson = "2.15"
+mongodb = "3.6"

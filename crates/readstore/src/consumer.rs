@@ -1,0 +1,115 @@
+//! The Kafka loop: one message at a time, its offset stored after `handle` returns and
+//! committed by librdkafka every 5 s, on a rebalance, and synchronously on the way out.
+use crate::config::Config;
+use crate::handler::Handler;
+use crate::store;
+use completeness::REPAIR_RETRY;
+use jiff::Timestamp;
+use rdkafka::ClientConfig;
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::error::KafkaError;
+use rdkafka::message::Message;
+use std::fmt;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// An error that stops the process.
+#[derive(Debug)]
+pub enum Error {
+    Kafka(KafkaError),
+    Store(store::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Kafka(e) => write!(f, "Kafka: {e}"),
+            Error::Store(e) => write!(f, "store: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<KafkaError> for Error {
+    fn from(e: KafkaError) -> Self {
+        Error::Kafka(e)
+    }
+}
+
+impl From<store::Error> for Error {
+    fn from(e: store::Error) -> Self {
+        Error::Store(e)
+    }
+}
+
+/// Read `config.topic` in `config.group_id` until `stop` turns true (or its sender is gone),
+/// handling each message with `handler`. A store error stops it, after the offsets stored so
+/// far are committed.
+pub async fn run(
+    handler: &mut Handler,
+    config: &Config,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    let kafka: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &config.brokers)
+        .set("group.id", &config.group_id)
+        .set("auto.offset.reset", "earliest")
+        .set("enable.auto.commit", "true")
+        .set("enable.auto.offset.store", "false")
+        .create()?;
+    kafka.subscribe(&[&config.topic])?;
+    let retry_every = Duration::from_secs(REPAIR_RETRY.as_secs() as u64);
+    let mut retried = Instant::now();
+    let result = loop {
+        if *stop.borrow() {
+            break Ok(());
+        }
+        let mut due = retried.elapsed() >= retry_every;
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    break Ok(());
+                }
+                continue;
+            }
+            r = tokio::time::timeout(Duration::from_secs(1), kafka.recv()) => match r {
+                Err(_) => due = true,
+                Ok(Err(e)) => {
+                    // librdkafka reconnects; a topic that does not exist yet is such an error
+                    tracing::warn!(error = %e, "Kafka: going on in a second");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(Ok(m)) => {
+                    let key = String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned();
+                    let now = Timestamp::now();
+                    let seen = m
+                        .timestamp()
+                        .to_millis()
+                        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                        .unwrap_or(now);
+                    let value = m.payload().unwrap_or_default();
+                    if let Err(e) = handler.handle(&key, value, seen, now).await {
+                        break Err(e.into());
+                    }
+                    if let Err(e) = kafka.store_offset_from_message(&m) {
+                        break Err(e.into());
+                    }
+                }
+            }
+        }
+        if due {
+            if let Err(e) = handler.retry_due(Timestamp::now()).await {
+                break Err(e.into());
+            }
+            retried = Instant::now();
+        }
+    };
+    match kafka.commit_consumer_state(CommitMode::Sync) {
+        Ok(()) => {}
+        // nothing stored since the last commit
+        Err(KafkaError::ConsumerCommit(rdkafka::types::RDKafkaErrorCode::NoOffset)) => {}
+        Err(e) => tracing::warn!(error = %e, "the last offsets were not committed"),
+    }
+    result
+}

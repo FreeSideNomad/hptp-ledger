@@ -1,8 +1,7 @@
 //! The walking skeleton (plan 5s): a bare consumer that checks the event chain and repairs a
 //! diverged account from the ledger, and a reconciliation stub. Not a consumer to deploy: it
-//! keeps its state in memory and stores no offsets. Plan 7's completeness library replaces
-//! `chain`, and plan 9 replaces `recon`.
-pub mod chain;
+//! keeps its state in memory and stores no offsets. It decides and repairs with the
+//! completeness library (contract 4); plan 9 replaces `recon`.
 pub mod consumer;
 pub mod recon;
 
