@@ -392,8 +392,14 @@ dependencies = [
 name = "cdc"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "bytes",
+ "completeness",
+ "gl",
  "jiff",
  "ledger",
+ "object_store",
+ "parquet",
  "rdkafka",
  "reqwest 0.12.28",
  "rust_decimal",
@@ -952,6 +958,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "tracing-subscriber",
  "transaction-rules",
  "uuid",
 ]

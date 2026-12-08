@@ -1,0 +1,218 @@
+//! The consumer loop (plan 8, "The consumer loop", "The catch-up barrier").
+use crate::GlError;
+use crate::config::Config;
+use crate::held::Held;
+use crate::rules::Rules;
+use crate::state::{Io, LedgerClient, LedgerRead, Outcome, State};
+use crate::store;
+use jiff::Timestamp;
+use jiff::civil::Date;
+use object_store::aws::AmazonS3Builder;
+use rdkafka::ClientConfig;
+use rdkafka::consumer::{CommitMode, Consumer as _, StreamConsumer};
+use rdkafka::message::Message;
+use rdkafka::topic_partition_list::Offset;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use transaction_rules::AccountType;
+
+/// Contract 2's topic.
+pub const TOPIC: &str = "events";
+/// How long a batch is gathered for, at most.
+const GATHER: Duration = Duration::from_millis(100);
+const WATERMARK_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Io<LedgerClient> {
+    /// The binary's connections: the GL's database, the ledger as the repair role with the
+    /// deployment's product, and S3 (`AWS_*`, `GL_BUCKET`).
+    pub async fn connect(config: &Config) -> Result<Io<LedgerClient>, GlError> {
+        let gl = ledger::db::connect(&config.database_url).await?;
+        let client = ledger::db::connect(&config.ledger_repair_url).await?;
+        let product = ledger::product::load(&config.product_path)?
+            .product()
+            .clone();
+        let objects = AmazonS3Builder::from_env()
+            .with_bucket_name(&config.bucket)
+            .build()?;
+        Ok(Io {
+            gl,
+            ledger: LedgerClient { client, product },
+            objects: Arc::new(objects),
+        })
+    }
+}
+
+/// The product's types that reach the GL as postings: those the ledger publishes a posting
+/// event for (`ledger::events::posting_event_type`). Memo types never post.
+pub fn posting_types(product: &AccountType) -> Vec<&str> {
+    product
+        .transaction_types
+        .iter()
+        .map(|t| t.name.as_str())
+        .filter(|n| ledger::events::posting_event_type(n, false).is_ok())
+        .collect()
+}
+
+/// One turn's work, for logs and tests.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Turn {
+    pub outcomes: Vec<Outcome>,
+    pub retries: Vec<(i64, Outcome)>,
+    pub written: Vec<(i32, Date)>,
+}
+
+pub struct Gl {
+    pub state: State,
+    kafka: StreamConsumer,
+    batch: usize,
+    /// Per partition at start: the high watermark, and where reading starts.
+    targets: Option<HashMap<i32, (i64, i64)>>,
+    /// Per partition: the offset after the last message read.
+    read_to: HashMap<i32, i64>,
+}
+
+/// Migrate, take the lock, load what the store holds, check the rules against the product
+/// (addition 3), then subscribe.
+pub async fn start<L: LedgerRead>(
+    config: &Config,
+    io: &mut Io<L>,
+    product: &AccountType,
+) -> Result<Gl, GlError> {
+    store::migrate(&mut io.gl).await?;
+    store::lock(&io.gl).await?;
+    let held = Held::new(store::load(&io.gl).await?, config.first_day);
+    let rules = Rules::load(&config.rules_path)?;
+    let first = held
+        .transits
+        .keys()
+        .filter(|t| held.written_through(**t).is_some())
+        .map(|t| held.first_unwritten(*t))
+        .min()
+        .or(config.first_day);
+    rules.check(&product.name, &posting_types(product), first)?;
+
+    let kafka: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &config.brokers)
+        .set("group.id", &config.group)
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "earliest")
+        .create()?;
+    kafka.subscribe(&[TOPIC])?;
+    tracing::info!(?config, "the GL started");
+    Ok(Gl {
+        state: State::new(held, rules),
+        kafka,
+        batch: config.batch,
+        targets: None,
+        read_to: HashMap::new(),
+    })
+}
+
+impl Gl {
+    /// Whether every partition assigned at start has been read to its high watermark then.
+    fn barrier(&mut self) -> Result<bool, GlError> {
+        if self.state.barrier_passed() {
+            return Ok(true);
+        }
+        if self.targets.is_none() {
+            let assigned = self.kafka.assignment()?;
+            if assigned.count() == 0 {
+                return Ok(false);
+            }
+            let committed = self.kafka.committed(WATERMARK_TIMEOUT)?;
+            let mut targets = HashMap::new();
+            for e in assigned.elements() {
+                let p = e.partition();
+                let (low, high) = self.kafka.fetch_watermarks(TOPIC, p, WATERMARK_TIMEOUT)?;
+                let start = match committed.find_partition(TOPIC, p).map(|c| c.offset()) {
+                    Some(Offset::Offset(o)) => o,
+                    _ => low,
+                };
+                targets.insert(p, (high, start));
+            }
+            tracing::info!(?targets, "the catch-up barrier");
+            self.targets = Some(targets);
+        }
+        let targets = self.targets.as_ref().expect("set above");
+        let passed = targets.iter().all(|(p, (high, start))| {
+            (*start).max(self.read_to.get(p).copied().unwrap_or(0)) >= *high
+        });
+        if passed {
+            tracing::info!("the backlog is read: days are written from now on");
+            self.state.pass_barrier();
+        }
+        Ok(passed)
+    }
+
+    /// One turn: gather a batch, handle it, store it, commit the offsets, write the days now
+    /// complete, then repair the accounts due.
+    pub async fn turn<L: LedgerRead>(
+        &mut self,
+        io: &mut Io<L>,
+        now: Timestamp,
+    ) -> Result<Turn, GlError> {
+        let mut out = Turn::default();
+        self.state.new_turn();
+        let mut batch = Vec::new();
+        let deadline = tokio::time::Instant::now() + GATHER;
+        while batch.len() < self.batch {
+            let m = match tokio::time::timeout_at(deadline, self.kafka.recv()).await {
+                Err(_) => break,
+                Ok(Ok(m)) => m,
+                // Kafka Connect creates the topic with the first event
+                Ok(Err(rdkafka::error::KafkaError::MessageConsumption(
+                    rdkafka::types::RDKafkaErrorCode::UnknownTopicOrPartition,
+                ))) => continue,
+                Ok(Err(e)) => return Err(e.into()),
+            };
+            let seen = m
+                .timestamp()
+                .to_millis()
+                .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                .unwrap_or(now);
+            batch.push((
+                String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned(),
+                m.payload().unwrap_or_default().to_vec(),
+                seen,
+                m.partition(),
+                m.offset(),
+            ));
+        }
+        for (key, value, seen, partition, offset) in &batch {
+            out.outcomes.push(
+                self.state
+                    .handle(&mut io.ledger, key, value, *seen, now)
+                    .await?,
+            );
+            self.read_to.insert(*partition, offset + 1);
+        }
+        self.state.commit(&mut io.gl).await?;
+        if !batch.is_empty() {
+            self.kafka.commit_consumer_state(CommitMode::Sync)?;
+        }
+        self.barrier()?;
+        out.written = self.state.write_days(&mut io.gl, &*io.objects).await?;
+        out.retries = self.state.repair_due(&mut io.ledger, now).await;
+        self.state.commit(&mut io.gl).await?;
+        out.written
+            .extend(self.state.write_days(&mut io.gl, &*io.objects).await?);
+        Ok(out)
+    }
+}
+
+/// Start, then turn until `stop` is set. `clock` gives `now` for repair retries.
+pub async fn run<L: LedgerRead>(
+    config: &Config,
+    io: &mut Io<L>,
+    product: &AccountType,
+    clock: impl Fn() -> Timestamp,
+    stop: &AtomicBool,
+) -> Result<(), GlError> {
+    let mut gl = start(config, io, product).await?;
+    while !stop.load(Ordering::Relaxed) {
+        gl.turn(io, clock()).await?;
+    }
+    Ok(())
+}
