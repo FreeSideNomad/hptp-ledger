@@ -1627,6 +1627,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "recon"
+version = "0.1.0"
+dependencies = [
+ "completeness",
+ "jiff",
+ "ledger",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "transaction-rules",
+ "uuid",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
