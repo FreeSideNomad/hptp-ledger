@@ -390,3 +390,22 @@ fn progress_round_trips_through_json_and_bson() {
     let b = bson::to_document(&fresh).unwrap();
     assert_eq!(bson::from_document::<AccountProgress>(b).unwrap(), fresh);
 }
+
+/// Contract 5: a day closed before the failure's `since` is closed, not announced failed,
+/// even though `failed_through` covers it.
+#[test]
+fn a_day_closed_before_the_failure_is_not_announced_failed() {
+    let mut p = AccountProgress::new(ACCOUNT);
+    p.closed_through = Some(d("2027-01-02"));
+    p.failed_through = Some(d("2027-01-05"));
+    p.failed_day = Some(d("2027-01-03"));
+    assert!(p.closed_for(d("2027-01-02")));
+    assert!(!p.announced_failed_for(d("2027-01-02")));
+    assert!(!p.closed_for(d("2027-01-03")));
+    assert!(p.announced_failed_for(d("2027-01-03")));
+    assert!(p.announced_failed_for(d("2027-01-05")));
+    assert!(!p.announced_failed_for(d("2027-01-06")));
+    p.closed_on = Some(d("2027-01-05"));
+    assert!(p.closed_for(d("2027-01-05")));
+    assert!(!p.announced_failed_for(d("2027-01-05")));
+}
