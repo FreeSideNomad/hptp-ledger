@@ -1,0 +1,23 @@
+[package]
+name = "cdc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+ledger.workspace = true
+transaction-rules.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+jiff.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+uuid.workspace = true
+rdkafka.workspace = true
+reqwest.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
