@@ -45,6 +45,7 @@ dependencies = [
  "ledger",
  "object_store",
  "parquet",
+ "rdkafka",
  "serde_json",
  "uuid",
 ]

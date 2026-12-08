@@ -16,5 +16,9 @@
 //! A rewrite that is still an account's last event cannot be seen here: only the ledger's read
 //! (contract 3) or the account's next event shows it. [`audit::check`] finds gaps, rewrites and
 //! broken links.
+pub mod archive;
+pub mod audit;
+pub mod batch;
+pub mod config;
 pub mod event;
 pub mod file;
