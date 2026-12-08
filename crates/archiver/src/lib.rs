@@ -20,5 +20,8 @@ pub mod archive;
 pub mod audit;
 pub mod batch;
 pub mod config;
+pub mod connect;
 pub mod event;
 pub mod file;
+#[cfg(feature = "testing")]
+pub mod testing;

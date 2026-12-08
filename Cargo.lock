@@ -38,15 +38,21 @@ dependencies = [
 name = "archiver"
 version = "0.1.0"
 dependencies = [
+ "archiver",
  "arrow-array",
  "arrow-schema",
  "bytes",
+ "futures",
  "jiff",
  "ledger",
  "object_store",
  "parquet",
  "rdkafka",
  "serde_json",
+ "testcontainers",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
