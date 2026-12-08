@@ -60,6 +60,34 @@ async fn the_topic_is_created_once_with_its_partitions_retention_and_broker_time
     );
 }
 
+/// A deployment may create the topic itself and let the relay write to it but not create
+/// topics; the relay then must not ask to create it. Looking must not create it either (the
+/// brokers create a topic a client asks about, by default).
+#[tokio::test]
+async fn the_relay_looks_for_the_topic_before_creating_it_and_looking_creates_nothing() {
+    let k = support::start_kafka().await;
+    assert!(
+        !kafka::topic_exists(&k.brokers, "events", WAIT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !kafka::topic_exists(&k.brokers, "events", WAIT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        kafka::ensure_topic(&k.brokers, "events", 3, WAIT)
+            .await
+            .unwrap()
+    );
+    assert!(
+        kafka::topic_exists(&k.brokers, "events", WAIT)
+            .await
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn a_batch_arrives_keyed_by_account_each_account_in_order() {
     let k = support::start_kafka().await;
@@ -95,7 +123,7 @@ async fn an_unreachable_broker_fails_the_topic_check_within_its_timeout() {
     let err = kafka::ensure_topic("127.0.0.1:1", "events", 3, Duration::from_secs(2))
         .await
         .unwrap_err();
-    assert!(err.starts_with("creating topic events"), "{err}");
+    assert!(err.starts_with("looking for topic events"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 

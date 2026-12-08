@@ -21,6 +21,25 @@ async fn a_missing_setting_stops_the_process_naming_it() {
 }
 
 #[tokio::test]
+async fn a_setting_that_is_not_utf8_stops_the_process_naming_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(BIN)
+        .env_clear()
+        .env("DATABASE_URL", "postgres://ledger@db/ledger")
+        .env("KAFKA_BROKERS", "127.0.0.1:9092")
+        .env("RELAY_BATCH", std::ffi::OsStr::from_bytes(b"\xff"))
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(10), out)
+        .await
+        .expect("exits within 10 s")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(log.contains("RELAY_BATCH is not valid UTF-8"), "{log}");
+}
+
+#[tokio::test]
 async fn the_process_relays_and_stops_on_sigterm() {
     let pg = support::start_db().await;
     let k = support::start_kafka().await;

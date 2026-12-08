@@ -18,16 +18,22 @@ pub const SERVER_SESSION: &str = "SET tcp_keepalives_idle = 30; \
      SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 3; \
      SET tcp_user_timeout = 30000";
 
-/// A connection named `hptp-relay`, its driver task spawned on the current runtime.
+/// [`connect_as`] named `hptp-relay`: the connection that holds the relay lock and publishes.
+pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+    connect_as(url, "hptp-relay").await
+}
+
+/// A connection named `name` (unless the URL names it), its driver task spawned on the current
+/// runtime.
 ///
 /// Its client side is bounded as plan 4's `service::db::settings` bounds the service's
 /// connections, keeping what the URL sets: 5 s per connection attempt, a TCP user timeout of
 /// 30 s where the system has one, keepalives after 30 s of silence and every 10 s. Its server
 /// side gets [`SERVER_SESSION`], and every statement a 30 s `statement_timeout`.
-pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+pub async fn connect_as(url: &str, name: &str) -> Result<Client, tokio_postgres::Error> {
     let mut config: Config = url.parse()?;
     if config.get_application_name().is_none() {
-        config.application_name("hptp-relay");
+        config.application_name(name);
     }
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(Duration::from_secs(5));
@@ -63,4 +69,44 @@ pub async fn try_lock(c: &Client) -> Result<bool, tokio_postgres::Error> {
             .await?
             .get(0),
     )
+}
+
+/// How often [`standby_has`] looks again.
+const STANDBY_POLL: Duration = Duration::from_millis(10);
+
+/// Wait, up to `timeout`, until a synchronous standby has flushed everything this connection
+/// can see now: `true` once it has (or at once if the server waits for no synchronous
+/// standby), `false` if the timeout passes first.
+///
+/// A commit waiting for the standby can stop waiting (its statement times out, its session is
+/// terminated, the primary restarts) and become visible on the primary first; a failover then
+/// loses it. Read after the rows, the server's WAL insert position is at or past the commit of
+/// every row read, so once a synchronous standby has flushed that far, a failover to it keeps
+/// them. The standby's position is in `pg_stat_replication`, which shows it to superusers and
+/// members of `pg_monitor` only: the relay's role needs one of these.
+pub async fn standby_has(c: &Client, timeout: Duration) -> Result<bool, tokio_postgres::Error> {
+    let read_up_to: String = c
+        .query_one("SELECT pg_current_wal_insert_lsn()::text", &[])
+        .await?
+        .get(0);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let caught_up: bool = c
+            .query_one(
+                "SELECT current_setting('synchronous_standby_names') = ''
+                     OR EXISTS (SELECT 1 FROM pg_stat_replication
+                                WHERE sync_state IN ('sync', 'quorum')
+                                  AND flush_lsn >= $1::text::pg_lsn)",
+                &[&read_up_to],
+            )
+            .await?
+            .get(0);
+        if caught_up {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(STANDBY_POLL).await;
+    }
 }

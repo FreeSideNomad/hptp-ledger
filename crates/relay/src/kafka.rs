@@ -5,6 +5,8 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::types::RDKafkaRespErr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Kafka deletes a segment once its newest event is 7 days old (the index, item 8)...
@@ -13,20 +15,56 @@ pub const RETENTION_MS: &str = "604800000";
 /// (the brokers' default segment is 7 days: up to 14).
 pub const SEGMENT_MS: &str = "86400000";
 
-/// Create `topic` if it does not exist: `partitions` partitions, the brokers' default
-/// replication, 7 days' retention in daily segments, and each event stamped with the time the
-/// broker wrote it (`LogAppendTime`, which the archiver files events by). An existing topic is left as it is. `true` if created; an
-/// error if the brokers do not answer within `timeout`.
+fn admin(brokers: &str) -> Result<AdminClient<DefaultClientContext>, String> {
+    ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        // asking about a missing topic must not create it (librdkafka's default for this
+        // client, a producer, is to let the brokers create it)
+        .set("allow.auto.create.topics", "false")
+        .create()
+        .map_err(|e| format!("kafka admin client: {e}"))
+}
+
+/// Whether the brokers know `topic`, from its metadata. Asking creates nothing. An error if the
+/// brokers do not answer within `timeout` or refuse to describe the topic.
+pub async fn topic_exists(brokers: &str, topic: &str, timeout: Duration) -> Result<bool, String> {
+    let admin = admin(brokers)?;
+    let name = topic.to_string();
+    // a blocking call: librdkafka waits for the answer
+    tokio::task::spawn_blocking(move || {
+        let metadata = admin
+            .inner()
+            .fetch_metadata(Some(&name), timeout)
+            .map_err(|e| format!("looking for topic {name}: {e}"))?;
+        match metadata.topics().first().and_then(|t| t.error()) {
+            None => Ok(true),
+            Some(RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART) => Ok(false),
+            Some(e) => Err(format!(
+                "looking for topic {name}: {}",
+                RDKafkaErrorCode::from(e)
+            )),
+        }
+    })
+    .await
+    .map_err(|e| format!("looking for topic {topic}: {e}"))?
+}
+
+/// Create `topic` if its metadata shows it missing: `partitions` partitions, the brokers'
+/// default replication, 7 days' retention in daily segments, and each event stamped with the
+/// time the broker wrote it (`LogAppendTime`, which the archiver files events by). An existing
+/// topic is left as it is, and the relay does not ask to create it, so a relay allowed to write
+/// to the topic but not to create topics works. `true` if created; an error if the brokers do
+/// not answer within `timeout`.
 pub async fn ensure_topic(
     brokers: &str,
     topic: &str,
     partitions: i32,
     timeout: Duration,
 ) -> Result<bool, String> {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .create()
-        .map_err(|e| format!("kafka admin client: {e}"))?;
+    if topic_exists(brokers, topic, timeout).await? {
+        return Ok(false);
+    }
+    let admin = admin(brokers)?;
     let new = NewTopic::new(topic, partitions, TopicReplication::Fixed(-1))
         .set("retention.ms", RETENTION_MS)
         .set("segment.ms", SEGMENT_MS)
@@ -43,6 +81,14 @@ pub async fn ensure_topic(
         Some(Err((_, code))) => Err(format!("creating topic {topic}: {code}")),
         None => Err(format!("creating topic {topic}: no result")),
     }
+}
+
+/// Producers this process has made: the relay makes one per tenure and one after each failed
+/// batch. Logged, and read by a test.
+static PRODUCERS_MADE: AtomicU64 = AtomicU64::new(0);
+
+pub fn producers_made() -> u64 {
+    PRODUCERS_MADE.load(Ordering::Relaxed)
 }
 
 /// An idempotent producer for one topic.
@@ -80,11 +126,17 @@ impl Publisher {
         let producer = Publisher::config(brokers)
             .create()
             .map_err(|e| format!("kafka producer: {e}"))?;
+        PRODUCERS_MADE.fetch_add(1, Ordering::Relaxed);
         Ok(Publisher {
             producer,
             topic: topic.into(),
             timeout,
         })
+    }
+
+    /// How long [`Publisher::publish`] waits for Kafka's acknowledgements.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Publish every row, keyed by its account id, and wait until Kafka has acknowledged each

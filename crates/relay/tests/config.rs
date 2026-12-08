@@ -60,9 +60,26 @@ fn a_bad_setting_names_its_variable() {
         ("RELAY_DELIVERY_TIMEOUT_SECS", "0"),
         ("OUTBOX_RETENTION_HOURS", "-1"),
         ("RELAY_DELIVERY_TIMEOUT_SECS", "18446744073709551615"),
+        ("DATABASE_URL", ""),
+        ("DATABASE_URL", "not a url"),
+        ("DATABASE_URL", "postgres:///ledger"),
+        ("KAFKA_BROKERS", ""),
+        ("KAFKA_BROKERS", " "),
+        ("KAFKA_TOPIC", "a b"),
+        ("KAFKA_TOPIC", "."),
+        ("KAFKA_TOPIC", ".."),
+        ("KAFKA_TOPIC", &"t".repeat(250)),
     ] {
         let err = Config::from_env(env(&[(k, v)])).unwrap_err();
         assert!(err.starts_with(k), "{k}={v}: {err}");
+    }
+}
+
+#[test]
+fn a_topic_may_use_letters_digits_dots_underscores_and_dashes() {
+    for topic in ["events", "ledger.events_v2-eu", &"t".repeat(249)] {
+        let c = Config::from_env(env(&[("KAFKA_TOPIC", topic)])).unwrap();
+        assert_eq!(c.topic, topic);
     }
 }
 

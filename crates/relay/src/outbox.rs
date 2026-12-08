@@ -112,7 +112,10 @@ pub async fn delete_sent_below(
 }
 
 /// The relay's lag: unsent rows, counted up to [`BACKLOG_CAP`], and the age in seconds of the
-/// first unsent row by id. Both read only the `outbox_unsent` index's first entries.
+/// first unsent row by id. Both start at the `outbox_unsent` index's first entry; while a
+/// snapshot older than recent marks exists anywhere on the primary, the index still holds the
+/// entries of rows marked since, and both (and [`unsent`]) walk them (see the plan's
+/// deployment preconditions).
 pub async fn backlog(c: &Client) -> Result<(i64, Option<f64>), tokio_postgres::Error> {
     let r = c
         .query_one(

@@ -118,6 +118,55 @@ async fn a_batch_kafka_does_not_acknowledge_stays_unsent_and_goes_again() {
     fresh.discard();
 }
 
+/// A commit that stopped waiting for the synchronous standby (a statement timeout, a
+/// terminate) is visible on the primary before the standby has it, and a failover would lose
+/// it: the relay waits for the standby before publishing. Here no standby ever connects, and
+/// the writer commits with `synchronous_commit = local`, as such a commit ends.
+#[tokio::test]
+async fn a_row_the_synchronous_standby_lacks_is_not_published() {
+    let pg = support::start_db().await;
+    let k = support::start_kafka().await;
+    kafka::ensure_topic(&k.brokers, "events", 3, WAIT)
+        .await
+        .unwrap();
+    let standby = |names: &'static str| {
+        let c = &pg.client;
+        async move {
+            c.batch_execute(&format!(
+                "ALTER SYSTEM SET synchronous_standby_names = '{names}'"
+            ))
+            .await
+            .unwrap();
+            c.batch_execute("SELECT pg_reload_conf()").await.unwrap();
+        }
+    };
+    standby("standby").await;
+    let writer = ledger::db::connect(&pg.url).await.unwrap();
+    writer
+        .batch_execute("SET synchronous_commit = local")
+        .await
+        .unwrap();
+    insert(&writer, 7, 1).await;
+    let c = db::connect(&pg.url).await.unwrap();
+    let p = Publisher::new(&k.brokers, "events", Duration::from_secs(1)).unwrap();
+    // published without the wait, the relay's own commit of the marks would hang
+    let err = tokio::time::timeout(Duration::from_secs(10), step(&c, &p, 10))
+        .await
+        .expect("the batch ends within 10 s")
+        .unwrap_err();
+    assert!(matches!(err, Error::Standby(_)), "{err}");
+    assert_eq!(unsent_ids(&pg.client).await, ["7:1"]);
+    standby("").await;
+    eventually(
+        "the row is published once nothing waits for a standby",
+        || async { step(&c, &p, 10).await.is_ok() && unsent_ids(&pg.client).await.is_empty() },
+    )
+    .await;
+    let got = consume_until(&k.brokers, "events", |m| !m.is_empty()).await;
+    assert_eq!(version(&got[0]), 1);
+    p.discard();
+}
+
 /// Set the simulated clock to `local` (`YYYY-MM-DDTHH:MM`) in Toronto.
 async fn at(c: &Client, local: &str) {
     let instant = format!("{local}:00[{TIME_ZONE}]")
@@ -299,4 +348,106 @@ async fn a_relay_that_cannot_reach_kafka_lets_another_take_over() {
     .await;
     let got = consume_until(&k.brokers, "events", |m| !m.is_empty()).await;
     assert_eq!(version(&got[0]), 1);
+}
+
+/// A stop does not wait for the batch in hand: here Kafka does not answer and the relay would
+/// wait 30 s for it.
+#[tokio::test]
+async fn a_stop_ends_the_relay_while_kafka_does_not_answer() {
+    let pg = support::start_db().await;
+    let k = support::start_kafka().await;
+    let (stop, running) = spawn(Config {
+        delivery_timeout: Duration::from_secs(30),
+        ..config(&pg.url, &k.brokers)
+    });
+    eventually("the relay holds the lock", || async {
+        holder(&pg.client).await.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await; // it has made its producer
+    k.container.pause().await.unwrap();
+    insert(&pg.client, 7, 1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await; // the batch is in hand
+    let asked = std::time::Instant::now();
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the relay ends within 5 s of the stop")
+        .unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert_eq!(unsent_ids(&pg.client).await, ["7:1"]);
+    k.container.unpause().await.unwrap();
+}
+
+/// Housekeeping runs on its own connection: when it fails, publishing goes on.
+#[tokio::test]
+async fn publishing_goes_on_while_housekeeping_fails() {
+    let pg = support::start_db().await;
+    let k = support::start_kafka().await;
+    insert(&pg.client, 1, 1).await;
+    pg.client
+        .batch_execute(
+            "UPDATE outbox SET sent_at = clock_timestamp() - interval '48 hours';
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'no deletes'; END $$;
+             CREATE TRIGGER refuse BEFORE DELETE ON outbox
+                 FOR EACH STATEMENT EXECUTE FUNCTION refuse();",
+        )
+        .await
+        .unwrap();
+    let (_stop, _running) = spawn(config(&pg.url, &k.brokers));
+    insert(&pg.client, 7, 1).await;
+    eventually("the relay publishes", || async {
+        unsent_ids(&pg.client).await.is_empty()
+    })
+    .await;
+    let rows: i64 = pg
+        .client
+        .query_one("SELECT count(*) FROM outbox", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 2, "the old row could not be deleted");
+}
+
+/// The server ends the relay's session (an administrator, a restart): the relay connects
+/// again, takes the lock again and goes on publishing.
+#[tokio::test]
+async fn a_relay_whose_session_is_ended_takes_the_lock_again_and_goes_on() {
+    let pg = support::start_db().await;
+    let k = support::start_kafka().await;
+    let (_stop, _running) = spawn(config(
+        &format!("{}?application_name=relay-a", pg.url),
+        &k.brokers,
+    ));
+    let lock_holder = || async {
+        pg.client
+            .query_opt(
+                "SELECT l.pid FROM pg_locks l
+                 WHERE l.locktype = 'advisory' AND l.granted
+                   AND l.objid = ($1::bigint & 4294967295)::oid",
+                &[&db::RELAY_LOCK],
+            )
+            .await
+            .unwrap()
+            .map(|r| r.get::<_, i32>(0))
+    };
+    eventually("the relay holds the lock", || async {
+        lock_holder().await.is_some()
+    })
+    .await;
+    let first = lock_holder().await.unwrap();
+    pg.client
+        .execute("SELECT pg_terminate_backend($1)", &[&first])
+        .await
+        .unwrap();
+    eventually("the relay holds the lock again", || async {
+        lock_holder().await.is_some_and(|pid| pid != first)
+    })
+    .await;
+    insert(&pg.client, 7, 1).await;
+    eventually("the relay publishes", || async {
+        unsent_ids(&pg.client).await.is_empty()
+    })
+    .await;
 }

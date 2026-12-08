@@ -34,6 +34,26 @@ impl fmt::Debug for Config {
     }
 }
 
+/// The variables the relay reads.
+pub const VARIABLES: [&str; 7] = [
+    "DATABASE_URL",
+    "KAFKA_BROKERS",
+    "KAFKA_TOPIC",
+    "KAFKA_PARTITIONS",
+    "RELAY_BATCH",
+    "RELAY_DELIVERY_TIMEOUT_SECS",
+    "OUTBOX_RETENTION_HOURS",
+];
+
+/// Kafka's rule for a topic name.
+fn valid_topic(t: &str) -> bool {
+    (1..=249).contains(&t.len())
+        && t != "."
+        && t != ".."
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// The largest values accepted. A batch is held in librdkafka's queue at once (its default
 /// limit is 100,000 messages); a longer wait or retention is a mistake, not a setting.
 pub const MAX_PARTITIONS: u64 = 10_000;
@@ -58,13 +78,27 @@ impl Config {
             }
         };
         let topic = var("KAFKA_TOPIC").unwrap_or_else(|| "events".into());
-        if topic.is_empty() {
-            return Err("KAFKA_TOPIC must not be empty".into());
+        if !valid_topic(&topic) {
+            return Err(format!(
+                "KAFKA_TOPIC must be 1 to 249 letters, digits, '.', '_' or '-', and not '.' or \
+                 '..', not {topic:?}"
+            ));
+        }
+        let database_url = required("DATABASE_URL")?;
+        let parsed: tokio_postgres::Config = database_url
+            .parse()
+            .map_err(|e| format!("DATABASE_URL is not a connection string: {e}"))?;
+        if database_url.trim().is_empty() || parsed.get_hosts().is_empty() {
+            return Err("DATABASE_URL must name a host".into());
+        }
+        let kafka_brokers = required("KAFKA_BROKERS")?;
+        if kafka_brokers.trim().is_empty() {
+            return Err("KAFKA_BROKERS must not be empty".into());
         }
         let hours = number("OUTBOX_RETENTION_HOURS", 24, 0, MAX_RETENTION_HOURS)?;
         Ok(Config {
-            database_url: required("DATABASE_URL")?,
-            kafka_brokers: required("KAFKA_BROKERS")?,
+            database_url,
+            kafka_brokers,
             topic,
             // the bounds keep both within their types
             partitions: number("KAFKA_PARTITIONS", 12, 1, MAX_PARTITIONS)? as i32,
