@@ -1,0 +1,124 @@
+//! The checkpoint and the outputs in S3.
+use crate::error::ReconError;
+use crate::state::Saved;
+use futures::TryStreamExt;
+use jiff::civil::Date;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub const CHECKPOINT: &str = "recon/checkpoint.json";
+pub const REPORTS: &str = "reports";
+
+/// Everything reconciliation needs to go on after a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The next offset to read, per partition.
+    pub offsets: BTreeMap<i32, i64>,
+    pub state: Saved,
+    /// Objects to write once, after this checkpoint is saved: (path, bytes as text).
+    pub outbox: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    os: Arc<dyn ObjectStore>,
+}
+
+fn store_err(e: impl std::fmt::Display) -> ReconError {
+    ReconError::Store(e.to_string())
+}
+
+impl Store {
+    pub fn new(os: Arc<dyn ObjectStore>) -> Store {
+        Store { os }
+    }
+
+    pub async fn load(&self) -> Result<Option<Checkpoint>, ReconError> {
+        match self.os.get(&Path::from(CHECKPOINT)).await {
+            Ok(g) => {
+                let bytes = g.bytes().await.map_err(store_err)?;
+                Ok(Some(serde_json::from_slice(&bytes).map_err(store_err)?))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(store_err(e)),
+        }
+    }
+
+    pub async fn save(&self, c: &Checkpoint) -> Result<(), ReconError> {
+        let bytes = serde_json::to_vec(c).map_err(store_err)?;
+        self.os
+            .put(&Path::from(CHECKPOINT), PutPayload::from(bytes))
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Write each object only if none is there (`If-None-Match: *`). One already there with the
+    /// same bytes is a replay after a crash; with other bytes it is an alert, and it is left as
+    /// it is. Returns the paths whose stored bytes differ.
+    pub async fn write_once(
+        &self,
+        objects: &[(String, String)],
+    ) -> Result<Vec<String>, ReconError> {
+        let mut differ = Vec::new();
+        for (path, text) in objects {
+            let location = Path::from(path.as_str());
+            let opts = PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            };
+            match self
+                .os
+                .put_opts(&location, PutPayload::from(text.clone().into_bytes()), opts)
+                .await
+            {
+                Ok(_) => {}
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    let stored = self
+                        .os
+                        .get(&location)
+                        .await
+                        .map_err(store_err)?
+                        .bytes()
+                        .await
+                        .map_err(store_err)?;
+                    if stored.as_ref() != text.as_bytes() {
+                        tracing::error!(path, "already written with other bytes: left as it is");
+                        differ.push(path.clone());
+                    }
+                }
+                Err(e) => return Err(store_err(e)),
+            }
+        }
+        Ok(differ)
+    }
+
+    /// Each transit's last reported day, from the `day-end.json` objects under `reports/`.
+    pub async fn reported(&self) -> Result<BTreeMap<i32, Date>, ReconError> {
+        let metas: Vec<_> = self
+            .os
+            .list(Some(&Path::from(REPORTS)))
+            .try_collect()
+            .await
+            .map_err(store_err)?;
+        let mut out: BTreeMap<i32, Date> = BTreeMap::new();
+        for m in metas {
+            if let Some((t, d)) = parse_report_path(m.location.as_ref()) {
+                let e = out.entry(t).or_insert(d);
+                *e = (*e).max(d);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// (transit, day) of `reports/dt=D/transit=T/day-end.json`.
+pub fn parse_report_path(path: &str) -> Option<(i32, Date)> {
+    let rest = path.strip_prefix("reports/dt=")?;
+    let (day, rest) = rest.split_once("/transit=")?;
+    let transit = rest.strip_suffix("/day-end.json")?;
+    Some((transit.parse().ok()?, day.parse().ok()?))
+}

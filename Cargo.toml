@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl"]
+members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon"]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +15,7 @@ skeleton = { path = "crates/skeleton" }
 completeness = { path = "crates/completeness" }
 readstore = { path = "crates/readstore" }
 gl = { path = "crates/gl" }
+recon = { path = "crates/recon" }
 reliable-command = "0.1"
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
@@ -35,10 +36,11 @@ http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rdkafka = "0.40"
 sha2 = "0.11"
+object_store = { version = "0.14", features = ["aws"] }
+bytes = "1"
+futures = "0.3"
 bson = "2.15"
 mongodb = "3.6"
-bytes = "1"
 arrow-array = "59"
 arrow-schema = "59"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
-object_store = { version = "0.14", features = ["aws"] }

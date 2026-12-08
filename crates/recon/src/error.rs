@@ -1,0 +1,30 @@
+//! Reconciliation's errors.
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconError {
+    /// The account's product is not among those reconciliation runs.
+    UnknownProduct(String),
+    /// A posting type the account's product has no non-internal type for.
+    UnknownPostingType(String),
+    /// An event's payload is missing a field reconciliation reads, or has one of the wrong type.
+    Malformed(String),
+    Ledger(String),
+    Kafka(String),
+    Store(String),
+}
+
+impl fmt::Display for ReconError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReconError::UnknownProduct(s) => write!(f, "unknown product {s}"),
+            ReconError::UnknownPostingType(s) => write!(f, "unknown posting type {s}"),
+            ReconError::Malformed(s) => write!(f, "malformed event: {s}"),
+            ReconError::Ledger(s) => write!(f, "ledger: {s}"),
+            ReconError::Kafka(s) => write!(f, "kafka: {s}"),
+            ReconError::Store(s) => write!(f, "store: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ReconError {}

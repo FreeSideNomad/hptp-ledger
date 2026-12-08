@@ -404,6 +404,7 @@ dependencies = [
  "arrow-array",
  "bytes",
  "completeness",
+ "futures",
  "gl",
  "jiff",
  "ledger",
@@ -412,6 +413,7 @@ dependencies = [
  "parquet",
  "rdkafka",
  "readstore",
+ "recon",
  "reqwest 0.12.28",
  "rust_decimal",
  "rust_decimal_macros",
@@ -2572,6 +2574,28 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "tracing-subscriber",
+ "transaction-rules",
+ "uuid",
+]
+
+[[package]]
+name = "recon"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "completeness",
+ "futures",
+ "jiff",
+ "ledger",
+ "object_store",
+ "rdkafka",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
  "transaction-rules",
  "uuid",
 ]
