@@ -1,5 +1,6 @@
 //! The walking skeleton end to end (plan 5s): the ledger, Debezium and Kafka in containers, the
-//! bare consumer checking the chain and repairing from the ledger, and the reconciliation stub.
+//! bare consumer checking the chain and repairing from the ledger, checked against the ledger
+//! with reconciliation's version-and-hash check (plan 9).
 mod support;
 
 use completeness::Diverged;
@@ -11,7 +12,6 @@ use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rust_decimal_macros::dec;
 use skeleton::consumer::{Consumer, Outcome};
-use skeleton::recon;
 use std::sync::Arc;
 use std::time::Duration;
 use support::{Cluster, TIME_ZONE};
@@ -148,16 +148,30 @@ async fn produce(brokers: &str, account: i64, value: &str) {
         .unwrap();
 }
 
+/// The accounts among `accounts` where the consumer and the ledger disagree, by plan 9's
+/// version-and-hash check (`recon::report::compare_last`); an account one side lacks is one.
 async fn differences(
     cl: &Cluster,
     consumer: &Consumer,
     rt: &AccountTypeRuntime,
     accounts: &[i64],
-) -> Vec<recon::Difference> {
+) -> Vec<i64> {
     let mut c = ledger::db::connect(&cl.repair_url).await.unwrap();
-    recon::compare(consumer, &mut c, rt.product(), accounts)
-        .await
-        .unwrap()
+    let mut found = Vec::new();
+    for &id in accounts {
+        // the check compares versions and hashes only, so it asks for no postings
+        let s = ledger::repair::read_account(&mut c, rt.product(), id, jiff::civil::Date::MAX)
+            .await
+            .unwrap();
+        let differs = match (consumer.tracker.get(id), s) {
+            (Some(p), Some(s)) => recon::report::compare_last(p, &s).is_some(),
+            _ => true,
+        };
+        if differs {
+            found.push(id);
+        }
+    }
+    found
 }
 
 /// With nothing going wrong, the consumer follows the ledger without a repair, and
@@ -288,7 +302,7 @@ async fn a_ledger_that_disagrees_is_reported() {
         .await
         .unwrap();
     let found = differences(&cl, &consumer, &rt, &accounts).await;
-    assert_eq!(found.iter().map(|d| d.account_id).collect::<Vec<_>>(), [a]);
+    assert_eq!(found, [a]);
 
     deposit(&mut cl.client, &rt, a).await;
     let [(_, v)] = ledger_versions(&cl.client, &[a]).await[..] else {
