@@ -19,6 +19,10 @@ uuid.workspace = true
 jiff.workspace = true
 tracing.workspace = true
 rdkafka.workspace = true
+bytes.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
 object_store.workspace = true
 
 [dev-dependencies]

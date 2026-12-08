@@ -2,6 +2,7 @@
 //! the `completeness` library, maps postings to debit and credit GL accounts with versioned
 //! rules, and writes each transit's complete days as Parquet files and a manifest.
 pub mod error;
+pub mod files;
 pub mod line;
 pub mod rules;
 
