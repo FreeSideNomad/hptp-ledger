@@ -134,11 +134,6 @@ impl Publisher {
         })
     }
 
-    /// How long [`Publisher::publish`] waits for Kafka's acknowledgements.
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
     /// Publish every row, keyed by its account id, and wait until Kafka has acknowledged each
     /// one, for at most the timeout. On an error, some rows may have landed: the caller marks
     /// nothing, discards this producer and publishes the rows again with a new one.

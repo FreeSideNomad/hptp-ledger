@@ -27,8 +27,6 @@ const CLEANUP_BATCH: i64 = 10_000;
 pub enum Error {
     Db(tokio_postgres::Error),
     Kafka(String),
-    /// The synchronous standby does not have what the relay read, within the timeout.
-    Standby(String),
 }
 
 impl fmt::Display for Error {
@@ -36,7 +34,6 @@ impl fmt::Display for Error {
         match self {
             Error::Db(e) => write!(f, "database: {e}"),
             Error::Kafka(e) => write!(f, "kafka: {e}"),
-            Error::Standby(e) => write!(f, "standby: {e}"),
         }
     }
 }
@@ -47,21 +44,12 @@ impl From<tokio_postgres::Error> for Error {
     }
 }
 
-/// One batch: read up to `batch` unsent rows, wait until the synchronous standby has them (for
-/// at most the publisher's timeout), publish them, mark them sent once Kafka has acknowledged
-/// every one. Returns the rows published. On an error nothing is marked.
+/// One batch: read up to `batch` unsent rows, publish them, mark them sent once Kafka has
+/// acknowledged every one. Returns the rows published. On an error nothing is marked.
 pub async fn step(c: &Client, p: &Publisher, batch: i64) -> Result<usize, Error> {
     let rows = outbox::unsent(c, batch).await?;
     if rows.is_empty() {
         return Ok(0);
-    }
-    if !db::standby_has(c, p.timeout()).await? {
-        return Err(Error::Standby(format!(
-            "the synchronous standby does not have outbox rows {} to {} after {:?}",
-            rows[0].id,
-            rows[rows.len() - 1].id,
-            p.timeout()
-        )));
     }
     p.publish(&rows).await.map_err(Error::Kafka)?;
     outbox::mark_sent(c, &rows).await?;
@@ -145,11 +133,6 @@ async fn tenure(config: &Config, stop: &mut watch::Receiver<bool>) -> Result<(),
                         "{MAX_FAILURES} batches failed in a row; let go of the relay lock"
                     ));
                 }
-                pause(stop, RETRY).await;
-            }
-            Err(Error::Standby(e)) => {
-                // the rows stay unsent; the next batch reads them again
-                tracing::warn!("relay: {e}");
                 pause(stop, RETRY).await;
             }
             Err(e) => break Err(e.to_string()),

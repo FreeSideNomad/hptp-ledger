@@ -118,55 +118,6 @@ async fn a_batch_kafka_does_not_acknowledge_stays_unsent_and_goes_again() {
     fresh.discard();
 }
 
-/// A commit that stopped waiting for the synchronous standby (a statement timeout, a
-/// terminate) is visible on the primary before the standby has it, and a failover would lose
-/// it: the relay waits for the standby before publishing. Here no standby ever connects, and
-/// the writer commits with `synchronous_commit = local`, as such a commit ends.
-#[tokio::test]
-async fn a_row_the_synchronous_standby_lacks_is_not_published() {
-    let pg = support::start_db().await;
-    let k = support::start_kafka().await;
-    kafka::ensure_topic(&k.brokers, "events", 3, WAIT)
-        .await
-        .unwrap();
-    let standby = |names: &'static str| {
-        let c = &pg.client;
-        async move {
-            c.batch_execute(&format!(
-                "ALTER SYSTEM SET synchronous_standby_names = '{names}'"
-            ))
-            .await
-            .unwrap();
-            c.batch_execute("SELECT pg_reload_conf()").await.unwrap();
-        }
-    };
-    standby("standby").await;
-    let writer = ledger::db::connect(&pg.url).await.unwrap();
-    writer
-        .batch_execute("SET synchronous_commit = local")
-        .await
-        .unwrap();
-    insert(&writer, 7, 1).await;
-    let c = db::connect(&pg.url).await.unwrap();
-    let p = Publisher::new(&k.brokers, "events", Duration::from_secs(1)).unwrap();
-    // published without the wait, the relay's own commit of the marks would hang
-    let err = tokio::time::timeout(Duration::from_secs(10), step(&c, &p, 10))
-        .await
-        .expect("the batch ends within 10 s")
-        .unwrap_err();
-    assert!(matches!(err, Error::Standby(_)), "{err}");
-    assert_eq!(unsent_ids(&pg.client).await, ["7:1"]);
-    standby("").await;
-    eventually(
-        "the row is published once nothing waits for a standby",
-        || async { step(&c, &p, 10).await.is_ok() && unsent_ids(&pg.client).await.is_empty() },
-    )
-    .await;
-    let got = consume_until(&k.brokers, "events", |m| !m.is_empty()).await;
-    assert_eq!(version(&got[0]), 1);
-    p.discard();
-}
-
 /// Set the simulated clock to `local` (`YYYY-MM-DDTHH:MM`) in Toronto.
 async fn at(c: &Client, local: &str) {
     let instant = format!("{local}:00[{TIME_ZONE}]")
