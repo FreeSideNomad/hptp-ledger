@@ -1,0 +1,38 @@
+[package]
+name = "gl"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hptp-gl"
+path = "src/main.rs"
+
+[dependencies]
+completeness.workspace = true
+ledger.workspace = true
+transaction-rules.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+jiff.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rdkafka.workspace = true
+bytes.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+parquet.workspace = true
+object_store.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+testcontainers.workspace = true
+testcontainers-modules.workspace = true
+async-trait = "0.1"
+futures = "0.3"

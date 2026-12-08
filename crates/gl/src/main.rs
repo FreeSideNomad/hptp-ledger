@@ -1,0 +1,33 @@
+//! `hptp-gl`: the GL consumer (plan 8). Exits 1 on any error, for its supervisor.
+use gl::config::Config;
+use gl::consumer;
+use gl::state::Io;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt().init();
+    let stop = Arc::new(AtomicBool::new(false));
+    let on_signal = stop.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_signal.store(true, Ordering::Relaxed);
+        }
+    });
+    let result = async {
+        let config = Config::from_env()?;
+        let mut io = Io::connect(&config).await?;
+        let product = io.ledger.product.clone();
+        consumer::run(&config, &mut io, &product, jiff::Timestamp::now, &stop).await
+    }
+    .await;
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
