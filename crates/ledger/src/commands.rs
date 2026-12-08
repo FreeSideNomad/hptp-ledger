@@ -136,7 +136,13 @@ pub async fn cancel(
         .await?
         .ok_or_else(|| LedgerError::NotFound(format!("account {}", cmd.account_id)))?;
     let now = clock::now(tx, clock).await?;
-    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    let mut ev = AccountEvents::new(
+        row.id,
+        row.transit_id,
+        row.version,
+        row.last_hash.clone(),
+        now,
+    );
     let (reason, rule) = (CANCELLED_BY_OPERATOR, "operator");
     // booked on the account's open day: a cancel rolls no day, so a later day may not be
     // closed yet, and booking dates must not go backwards. Once the open day was announced as
@@ -163,6 +169,7 @@ pub async fn cancel(
         version,
         day_end_failed: row.day_end_failed,
         failure_announced: row.failure_announced,
+        last_hash: ev.last_hash(),
     };
     store::update_account(tx, row.id, &update).await?;
     store::insert_outbox(tx, &ev.rows).await?;
@@ -210,7 +217,13 @@ pub async fn post(
     };
     let d = decide(rt, &row, cmd, business, value_date, history)?;
 
-    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    let mut ev = AccountEvents::new(
+        row.id,
+        row.transit_id,
+        row.version,
+        row.last_hash.clone(),
+        now,
+    );
     dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
     if let Some(day) = d.announce {
         let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
@@ -247,6 +260,7 @@ pub async fn post(
     };
     let update = AccountUpdate {
         version: ev.version(),
+        last_hash: ev.last_hash(),
         ..d.update
     };
     store::update_account(&tx, row.id, &update).await?;
@@ -336,6 +350,7 @@ fn decide(
         version: row.version,
         day_end_failed: failed,
         failure_announced: announced,
+        last_hash: row.last_hash.clone(),
     };
     Ok(Decision {
         rolled,

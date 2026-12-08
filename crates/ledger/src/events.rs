@@ -4,6 +4,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use transaction_rules::{AccountType, Transaction};
 use uuid::Uuid;
 
@@ -50,26 +51,51 @@ pub fn posting_event_type(
     })
 }
 
-/// The events of one account, numbered from the account's last version.
+/// SHA-256 of `bytes`, as 64 lowercase hexadecimal characters: the event chain's hash
+/// (contract 1).
+pub fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The events of one account, numbered from the account's last version and linked from its
+/// last hash (contract 1): each event's `prev_hash` is the hash of the previous event's bytes.
 #[derive(Debug)]
 pub struct AccountEvents {
     account_id: i64,
     transit_id: i32,
     recorded_at: Timestamp,
     version: i64,
+    last_hash: Option<String>,
     pub rows: Vec<OutboxRow>,
 }
 
 impl AccountEvents {
-    /// Events after `version`, the account's last event version (0 for a new account).
-    pub fn new(account_id: i64, transit_id: i32, version: i64, recorded_at: Timestamp) -> Self {
+    /// Events after `version`, the account's last event version (0 for a new account), whose
+    /// event has the hash `last_hash` (`None` for a new account, or one whose events were written
+    /// before the chain existed).
+    pub fn new(
+        account_id: i64,
+        transit_id: i32,
+        version: i64,
+        last_hash: Option<String>,
+        recorded_at: Timestamp,
+    ) -> Self {
         AccountEvents {
             account_id,
             transit_id,
             recorded_at,
             version,
+            last_hash,
             rows: Vec::new(),
         }
+    }
+
+    /// The hash of the last event: the account's `last_hash` to store with its update.
+    pub fn last_hash(&self) -> Option<String> {
+        self.last_hash.clone()
     }
 
     /// The version of the last event, or the starting version if there is none.
@@ -91,11 +117,14 @@ impl AccountEvents {
         payload.insert("booking_date".into(), json!(booking_date.to_string()));
         payload.insert("recorded_at".into(), json!(self.recorded_at.to_string()));
         payload.extend(fields);
+        payload.insert("prev_hash".into(), json!(self.last_hash));
+        let bytes = Value::Object(payload).to_string();
+        self.last_hash = Some(hash(bytes.as_bytes()));
         self.rows.push(OutboxRow {
             event_id: format!("{}:{}", self.account_id, self.version),
             account_id: self.account_id,
             transit_id: self.transit_id,
-            payload: Value::Object(payload).to_string(),
+            payload: bytes,
         });
     }
 

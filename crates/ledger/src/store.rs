@@ -22,6 +22,8 @@ pub struct AccountRow {
     pub version: i64,
     pub day_end_failed: Option<Date>,
     pub failure_announced: bool,
+    /// The hash of the account's last event (contract 1); `None` before the chain.
+    pub last_hash: Option<String>,
 }
 
 /// What a write changes on the account row.
@@ -33,6 +35,7 @@ pub struct AccountUpdate {
     pub version: i64,
     pub day_end_failed: Option<Date>,
     pub failure_announced: bool,
+    pub last_hash: Option<String>,
 }
 
 fn date(s: String) -> Date {
@@ -47,7 +50,8 @@ pub async fn lock_account(
     let row = c
         .query_opt(
             "SELECT a.transit_id, t.time_zone, a.product, a.opened_on::text, a.open_day::text,
-                    a.engine_state, a.pending, a.version, a.day_end_failed::text, a.failure_announced
+                    a.engine_state, a.pending, a.version, a.day_end_failed::text, a.failure_announced,
+                    a.last_hash
              FROM account a JOIN transit t ON t.id = a.transit_id
              WHERE a.id = $1
              FOR UPDATE OF a",
@@ -66,6 +70,7 @@ pub async fn lock_account(
         version: r.get(7),
         day_end_failed: r.get::<_, Option<String>>(8).map(date),
         failure_announced: r.get(9),
+        last_hash: r.get(10),
     }))
 }
 
@@ -76,7 +81,7 @@ pub async fn update_account(
 ) -> Result<(), LedgerError> {
     c.execute(
         "UPDATE account SET open_day = $2::text::date, engine_state = $3, pending = $4, version = $5,
-                day_end_failed = $6::text::date, failure_announced = $7
+                day_end_failed = $6::text::date, failure_announced = $7, last_hash = $8
          WHERE id = $1",
         &[
             &id,
@@ -86,6 +91,7 @@ pub async fn update_account(
             &u.version,
             &u.day_end_failed.map(|d| d.to_string()),
             &u.failure_announced,
+            &u.last_hash,
         ],
     )
     .await?;

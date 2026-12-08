@@ -48,7 +48,13 @@ pub async fn catch_up(
         )?;
         (rolled, serde_json::to_value(rt.save_state(&acc)?)?)
     };
-    let mut ev = AccountEvents::new(row.id, row.transit_id, row.version, now);
+    let mut ev = AccountEvents::new(
+        row.id,
+        row.transit_id,
+        row.version,
+        row.last_hash.clone(),
+        now,
+    );
     dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
     let (announced, publish) = dayend::announcement(
         Announcer::Sweep,
@@ -71,6 +77,7 @@ pub async fn catch_up(
         version: ev.version(),
         day_end_failed: rolled.failed,
         failure_announced: announced,
+        last_hash: ev.last_hash(),
     };
     store::update_account(&tx, row.id, &update).await?;
     store::insert_outbox(&tx, &ev.rows).await?;

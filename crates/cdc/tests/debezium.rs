@@ -252,3 +252,35 @@ async fn a_killed_connector_loses_nothing_and_keeps_each_accounts_order() {
         got.len() - stored.len()
     );
 }
+
+/// The event chain end to end (contract 1): for each account, the hash of the bytes a consumer
+/// received for version n is the `prev_hash` of version n + 1, and version 1 has none.
+#[tokio::test]
+async fn each_event_links_to_the_bytes_received_for_the_accounts_previous_event() {
+    let mut cl = support::start().await;
+    let rt = product();
+    at(&cl.client, "2027-01-04T10:00").await;
+    let accounts = open_accounts(&mut cl, &rt, 3).await;
+    deposit_concurrently(&cl.db_url, &rt, &accounts, 12).await;
+    at(&cl.client, "2027-01-06T09:00").await;
+    for id in &accounts {
+        ledger::catch_up::catch_up(&mut cl.client, &rt, Clock::Simulated, *id)
+            .await
+            .unwrap();
+    }
+    let stored = written(&cl.client).await;
+    let got = consume_until(&cl.brokers, "events", |m| m.len() >= stored.len()).await;
+    for id in &accounts {
+        let mine: Vec<&Received> = got.iter().filter(|m| m.key == id.to_string()).collect();
+        assert_eq!(version(mine[0]), 1);
+        assert_eq!(parsed(&mine[0].value)["prev_hash"], serde_json::Value::Null);
+        for w in mine.windows(2) {
+            assert_eq!(
+                parsed(&w[1].value)["prev_hash"],
+                serde_json::json!(ledger::events::hash(w[0].value.as_bytes())),
+                "account {id} version {}",
+                version(w[1])
+            );
+        }
+    }
+}

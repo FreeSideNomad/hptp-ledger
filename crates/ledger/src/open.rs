@@ -77,7 +77,7 @@ pub async fn open_account(
         (postings, state, pending, failed)
     };
     let product = rt.product();
-    let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, now);
+    let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, None, now);
     ev.account_opened(&product.name, product.version, opened_on, cmd.txn_id);
     ev.postings(product, opened_on, None, &postings)?;
     tx.execute(
@@ -96,6 +96,7 @@ pub async fn open_account(
             version: ev.version(),
             day_end_failed: failed,
             failure_announced: false,
+            last_hash: ev.last_hash(),
         },
     )
     .await?;

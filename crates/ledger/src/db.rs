@@ -7,6 +7,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_outbox_cdc",
         include_str!("../migrations/0002_outbox_cdc.sql"),
     ),
+    (
+        "0003_event_chain",
+        include_str!("../migrations/0003_event_chain.sql"),
+    ),
 ];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.

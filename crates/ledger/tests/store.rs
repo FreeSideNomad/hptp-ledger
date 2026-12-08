@@ -45,6 +45,7 @@ async fn an_account_row_reads_back_with_its_transits_time_zone_and_updates() {
         version: 3,
         day_end_failed: Some(d(2027, 1, 2)),
         failure_announced: true,
+        last_hash: Some("cd".repeat(32)),
     };
     store::update_account(&tx, id, &update).await.unwrap();
     let row = store::lock_account(&tx, id).await.unwrap().unwrap();
@@ -54,6 +55,7 @@ async fn an_account_row_reads_back_with_its_transits_time_zone_and_updates() {
     );
     assert!(row.failure_announced);
     assert_eq!(row.engine_state, json!({"s": 2}));
+    assert_eq!(row.last_hash, Some("cd".repeat(32)));
     tx.commit().await.unwrap();
 }
 
@@ -116,7 +118,7 @@ async fn history_returns_postings_from_a_value_date_in_sequence_order() {
 #[tokio::test]
 async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     let db = support::start().await;
-    let mut ev = AccountEvents::new(9, 1, 0, "2027-01-01T17:00:00Z".parse().unwrap());
+    let mut ev = AccountEvents::new(9, 1, 0, None, "2027-01-01T17:00:00Z".parse().unwrap());
     ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "x");
     store::insert_outbox(&db.client, &ev.rows).await.unwrap();
     let left: i64 = db

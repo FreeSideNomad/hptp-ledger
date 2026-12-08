@@ -199,6 +199,7 @@ fn a_pending_day_end_computed_by_another_product_is_dropped() {
         version: 2,
         day_end_failed: None,
         failure_announced: false,
+        last_hash: None,
     };
     assert!(dayend::load(&doubled, &row).unwrap().1.is_some());
     assert_eq!(dayend::load(&v2(), &row).unwrap().1, None);
