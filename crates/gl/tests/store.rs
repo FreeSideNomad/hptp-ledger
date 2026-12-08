@@ -362,7 +362,7 @@ async fn writing_a_day_puts_the_manifest_last(pg: &Pg) {
         serde_json::from_slice(&objects.bytes(T, day(1), MANIFEST).await.unwrap()).unwrap();
     assert_eq!(
         (m["lines"].clone(), m["accounts"].clone()),
-        (json!(2), json!(1))
+        (json!(2), json!([7]))
     );
     assert!(store::all_lines(&c).await.unwrap().is_empty());
     assert_eq!(h.written_through(T), Some(day(1)));

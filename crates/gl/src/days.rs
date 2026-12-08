@@ -68,11 +68,12 @@ pub fn days_to_write(
 pub fn counts<'a>(d: Date, accounts: impl Iterator<Item = &'a AccountProgress>) -> Counts {
     let mut c = Counts::default();
     for p in accounts.filter(|p| p.counts_on(d)) {
-        c.accounts += 1;
-        if p.failed_through.is_some_and(|f| f >= d) {
+        c.accounts.push(p.account_id);
+        if p.announced_failed_for(d) {
             c.accounts_failed.push(p.account_id);
         }
     }
+    c.accounts.sort_unstable();
     c.accounts_failed.sort_unstable();
     c
 }
@@ -85,10 +86,6 @@ mod tests {
     use serde_json::{Value, json};
 
     const T: i32 = 1;
-
-    fn d(s: &str) -> Date {
-        s.parse().unwrap()
-    }
 
     fn day(n: i8) -> Date {
         Date::new(2027, 1, n).unwrap()
@@ -275,22 +272,31 @@ mod tests {
         let mut a = Account::opened(1, day(1));
         let b = Account::opened(2, day(3));
         let mut c = Account::opened(3, day(1));
+        let mut e = Account::opened(4, day(1));
         a.closed(day(1));
         c.failed(day(1), day(1));
-        let c1 = counts(d("2027-01-01"), [&a.p, &b.p, &c.p].into_iter());
+        // closed day 1, then failed since day 2 through day 3: day 1 is closed, not failed
+        e.closed(day(1)).failed(day(3), day(2));
+        let all = [&a.p, &b.p, &c.p, &e.p];
         assert_eq!(
-            c1,
+            counts(day(1), all.into_iter()),
             Counts {
-                accounts: 2,
+                accounts: vec![1, 3, 4],
                 accounts_failed: vec![3]
             }
         );
-        let c3 = counts(day(3), [&a.p, &b.p, &c.p].into_iter());
         assert_eq!(
-            c3,
+            counts(day(2), all.into_iter()),
             Counts {
-                accounts: 3,
-                accounts_failed: vec![]
+                accounts: vec![1, 3, 4],
+                accounts_failed: vec![4]
+            }
+        );
+        assert_eq!(
+            counts(day(3), all.into_iter()),
+            Counts {
+                accounts: vec![1, 2, 3, 4],
+                accounts_failed: vec![4]
             }
         );
     }

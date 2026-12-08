@@ -122,6 +122,13 @@ async fn post(cl: &mut Cluster, account_id: i64, kind: Kind, amount: Decimal, va
         .unwrap();
 }
 
+/// The ids ascending, as the manifest lists them.
+fn sorted(ids: &[i64]) -> Vec<i64> {
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    v
+}
+
 /// Roll `accounts` to the clock's date (the sweep's work): each closes its days.
 async fn roll(cl: &mut Cluster, accounts: &[i64]) {
     for id in accounts {
@@ -443,7 +450,7 @@ async fn the_gl_writes_a_complete_day_that_matches_the_ledger(cl: &mut Cluster) 
     })
     .await;
     let m = manifest(&*s3, T, day).await.expect("the manifest");
-    assert_eq!(m["accounts"], 2);
+    assert_eq!(m["accounts"], json!(sorted(&[a, b])));
     assert_eq!(m["accounts_failed"], json!([]));
     let rules = Rules::load(&run.config.rules_path).unwrap();
     let totals = totals_of(object(&*s3, T, day, TOTALS).await.unwrap());
@@ -606,7 +613,7 @@ async fn a_late_starter_writes_no_day_before_its_backlog_is_read(cl: &mut Cluste
     })
     .await;
     let m = manifest(&*objects, T, day).await.unwrap();
-    assert_eq!(m["accounts"], accounts.len());
+    assert_eq!(m["accounts"], json!(sorted(&accounts)));
 }
 
 /// A message keyed by A that is not JSON: A is diverged and due now; the turn's retry repairs
@@ -801,5 +808,8 @@ async fn a_late_day_closed_holds_the_day(cl: &mut Cluster) {
         .unwrap();
     s.commit(&mut db).await.unwrap();
     assert_eq!(s.write_days(&mut db, &objects).await.unwrap(), [(T, day)]);
-    assert_eq!(manifest(&objects, T, day).await.unwrap()["accounts"], 2);
+    assert_eq!(
+        manifest(&objects, T, day).await.unwrap()["accounts"],
+        json!(sorted(&[a, b]))
+    );
 }
