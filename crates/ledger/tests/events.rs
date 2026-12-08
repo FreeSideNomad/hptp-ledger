@@ -7,6 +7,13 @@ use support::d;
 use transaction_rules::Transaction;
 use uuid::Uuid;
 
+/// The event a row holds, parsed. Its bytes are the ledger's one serialisation of it.
+fn payload(row: &ledger::events::OutboxRow) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
+    assert_eq!(serde_json::to_string(&v).unwrap(), row.payload);
+    v
+}
+
 fn recorded() -> jiff::Timestamp {
     "2027-01-01T17:00:00Z".parse().unwrap()
 }
@@ -57,16 +64,16 @@ fn account_events_share_the_envelope_and_number_versions_from_the_last() {
     assert_eq!(ev.rows[0].event_id, "7:5");
     assert_eq!((ev.rows[0].account_id, ev.rows[0].transit_id), (7, 1));
     assert_eq!(
-        ev.rows[0].payload,
+        payload(&ev.rows[0]),
         json!({
             "event_id": "7:5", "event_type": "day_end_failed", "account_id": 7, "transit_id": 1,
             "version": 5, "booking_date": "2027-01-02", "recorded_at": "2027-01-01T17:00:00Z",
             "day": "2027-01-01", "reason": "division by zero",
         })
     );
-    assert_eq!(ev.rows[1].payload["product_version"], 2);
-    assert_eq!(ev.rows[1].payload["opened_on"], "2027-01-02");
-    assert_eq!(ev.rows[1].payload["txn_id"], Uuid::nil().to_string());
+    assert_eq!(payload(&ev.rows[1])["product_version"], 2);
+    assert_eq!(payload(&ev.rows[1])["opened_on"], "2027-01-02");
+    assert_eq!(payload(&ev.rows[1])["txn_id"], Uuid::nil().to_string());
 }
 
 #[test]
@@ -97,14 +104,14 @@ fn posting_events_carry_the_posting_fields() {
     ];
     ev.postings(rt.product(), d(2027, 2, 2), Some(txn), &postings)
         .unwrap();
-    let p = &ev.rows[0].payload;
+    let p = &payload(&ev.rows[0]);
     assert_eq!(p["event_type"], "deposited");
     assert_eq!(p["amount"], "1000.00");
     assert_eq!(p["sequence"], 40);
     assert_eq!(p["parent_sequence"], serde_json::Value::Null);
     assert_eq!(p["txn_id"], json!(txn));
     assert!(p.get("item").is_none());
-    let p = &ev.rows[1].payload;
+    let p = &payload(&ev.rows[1]);
     assert_eq!(p["event_type"], "month_end_adjusted");
     assert_eq!(
         (p["item"].as_str(), p["month"].as_str()),
@@ -142,7 +149,7 @@ fn day_closed_names_every_position_and_rejections_carry_the_rule() {
         "insufficient_funds",
         "no_overdraft",
     );
-    let p = &ev.rows[0].payload;
+    let p = &payload(&ev.rows[0]);
     assert_eq!(p["positions"].as_object().unwrap().len(), n);
     assert_eq!(p["positions"]["balance"], "0");
     assert_eq!(p["positions"]["min_monthly_balance"], "6");
@@ -150,7 +157,7 @@ fn day_closed_names_every_position_and_rejections_carry_the_rule() {
         (p["day"].as_str(), p["late"].as_bool()),
         (Some("2027-01-01"), Some(false))
     );
-    let p = &ev.rows[1].payload;
+    let p = &payload(&ev.rows[1]);
     assert_eq!(p["event_type"], "transaction_rejected");
     assert_eq!(
         (p["reason"].as_str(), p["rule"].as_str()),

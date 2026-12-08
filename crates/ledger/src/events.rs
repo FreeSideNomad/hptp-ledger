@@ -13,7 +13,8 @@ pub struct OutboxRow {
     pub event_id: String,
     pub account_id: i64,
     pub transit_id: i32,
-    pub payload: Value,
+    /// The event, serialised once: the bytes stored, published and hashed (contract 1).
+    pub payload: String,
 }
 
 /// The event type of a posting, and for a month-end adjustment the item it adjusts.
@@ -94,7 +95,7 @@ impl AccountEvents {
             event_id: format!("{}:{}", self.account_id, self.version),
             account_id: self.account_id,
             transit_id: self.transit_id,
-            payload: Value::Object(payload),
+            payload: Value::Object(payload).to_string(),
         });
     }
 

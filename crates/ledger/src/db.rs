@@ -1,8 +1,13 @@
 //! Connecting and migrating.
 use tokio_postgres::{Client, Config, NoTls};
 
-const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_ledger", include_str!("../migrations/0001_ledger.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_ledger", include_str!("../migrations/0001_ledger.sql")),
+    (
+        "0002_outbox_cdc",
+        include_str!("../migrations/0002_outbox_cdc.sql"),
+    ),
+];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.
 pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {

@@ -10,5 +10,6 @@ pub mod events;
 pub mod open;
 pub mod product;
 pub mod store;
+pub mod testing;
 
 pub use error::LedgerError;

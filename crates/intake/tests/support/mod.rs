@@ -30,6 +30,7 @@ pub async fn start() -> Db {
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
     let mut client = ledger::db::connect(&url).await.unwrap();
     intake::db::migrate(&mut client).await.unwrap();
+    ledger::testing::capture_outbox(&client).await.unwrap();
     client
         .execute(
             "INSERT INTO transit (id, time_zone) VALUES ($1, $2)",
@@ -83,7 +84,7 @@ pub async fn at(c: &Client, local: &str) {
 /// The outbox payloads of an account, in version order.
 pub async fn events(c: &Client, account_id: i64) -> Vec<serde_json::Value> {
     c.query(
-        "SELECT payload FROM outbox WHERE account_id = $1 ORDER BY (payload->>'version')::bigint",
+        "SELECT payload::jsonb FROM test.outbox WHERE account_id = $1 ORDER BY (payload::jsonb->>'version')::bigint",
         &[&account_id],
     )
     .await

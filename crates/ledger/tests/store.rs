@@ -110,22 +110,65 @@ async fn history_returns_postings_from_a_value_date_in_sequence_order() {
     assert_eq!(booked[2], ("2027-01-03".to_string(), Some(txn)));
 }
 
+/// Debezium reads each outbox row from the WAL as it is inserted, so the ledger deletes the
+/// rows in the transaction that writes them: the table stays empty. Tests see the rows through
+/// `ledger::testing::capture_outbox`. The payload is stored as the exact bytes given.
 #[tokio::test]
-async fn outbox_rows_are_stored_once_per_event_id() {
+async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     let db = support::start().await;
     let mut ev = AccountEvents::new(9, 1, 0, "2027-01-01T17:00:00Z".parse().unwrap());
     ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), "x");
     store::insert_outbox(&db.client, &ev.rows).await.unwrap();
-    let (id, payload): (String, serde_json::Value) = {
+    let left: i64 = db
+        .client
+        .query_one("SELECT count(*) FROM outbox", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0);
+    let (id, payload): (String, String) = {
         let r = db
             .client
-            .query_one("SELECT event_id, payload FROM outbox", &[])
+            .query_one("SELECT event_id, payload FROM test.outbox", &[])
             .await
             .unwrap();
         (r.get(0), r.get(1))
     };
     assert_eq!((id.as_str(), &payload), ("9:1", &ev.rows[0].payload));
-    assert!(store::insert_outbox(&db.client, &ev.rows).await.is_err());
+    // one write holds an event id once
+    let twice = [ev.rows.clone(), ev.rows.clone()].concat();
+    assert!(store::insert_outbox(&db.client, &twice).await.is_err());
+}
+
+/// Debezium reads the outbox through this publication: inserts only, so the deletes that empty
+/// the table are not published.
+#[tokio::test]
+async fn the_outbox_publication_publishes_inserts_only() {
+    let db = support::start().await;
+    let r = db
+        .client
+        .query_one(
+            "SELECT pubinsert, pubupdate, pubdelete, pubtruncate FROM pg_publication
+             WHERE pubname = 'ledger_outbox'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let flags: (bool, bool, bool, bool) = (r.get(0), r.get(1), r.get(2), r.get(3));
+    assert_eq!(flags, (true, false, false, false));
+    let tables: Vec<String> = db
+        .client
+        .query(
+            "SELECT schemaname || '.' || tablename FROM pg_publication_tables
+             WHERE pubname = 'ledger_outbox'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(tables, ["public.outbox"]);
 }
 
 #[tokio::test]

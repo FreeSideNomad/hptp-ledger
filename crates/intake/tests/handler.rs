@@ -163,7 +163,7 @@ async fn a_queued_opening_announces_its_command_id() {
     let ev: serde_json::Value = db
         .client
         .query_one(
-            "SELECT payload FROM outbox WHERE payload->>'event_type' = 'account_opened'",
+            "SELECT payload::jsonb FROM test.outbox WHERE payload::jsonb->>'event_type' = 'account_opened'",
             &[],
         )
         .await

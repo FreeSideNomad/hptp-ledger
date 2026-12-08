@@ -169,6 +169,10 @@ pub async fn history(
         .collect())
 }
 
+/// Write `rows` to the outbox in the order given and delete them again, in the caller's
+/// transaction. Debezium reads each insert from the WAL (the `ledger_outbox` publication
+/// publishes inserts only), so the table stays empty. Within one call an event id may appear
+/// once.
 pub async fn insert_outbox(c: &impl GenericClient, rows: &[OutboxRow]) -> Result<(), LedgerError> {
     if rows.is_empty() {
         return Ok(());
@@ -176,13 +180,20 @@ pub async fn insert_outbox(c: &impl GenericClient, rows: &[OutboxRow]) -> Result
     let ids: Vec<&str> = rows.iter().map(|r| r.event_id.as_str()).collect();
     let acc: Vec<i64> = rows.iter().map(|r| r.account_id).collect();
     let tr: Vec<i32> = rows.iter().map(|r| r.transit_id).collect();
-    let pay: Vec<&Value> = rows.iter().map(|r| &r.payload).collect();
-    c.execute(
-        "INSERT INTO outbox (event_id, account_id, transit_id, payload)
-         SELECT e, a, t, p FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::jsonb[]) AS u(e, a, t, p)",
-        &[&ids, &acc, &tr, &pay],
-    )
-    .await?;
+    let pay: Vec<&str> = rows.iter().map(|r| r.payload.as_str()).collect();
+    let written: Vec<i64> = c
+        .query(
+            "INSERT INTO outbox (event_id, account_id, transit_id, payload)
+             SELECT e, a, t, p FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::text[]) AS u(e, a, t, p)
+             RETURNING id",
+            &[&ids, &acc, &tr, &pay],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    c.execute("DELETE FROM outbox WHERE id = ANY($1)", &[&written])
+        .await?;
     Ok(())
 }
 
