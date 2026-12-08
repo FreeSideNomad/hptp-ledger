@@ -221,6 +221,16 @@ impl AccountProgress {
             || self.closed_on.is_some_and(|c| c <= d)
     }
 
+    /// Closed for `d`: its day closed, or the account closed on or before it.
+    pub fn closed_for(&self, d: Date) -> bool {
+        self.closed_through.is_some_and(|c| c >= d) || self.closed_on.is_some_and(|c| c <= d)
+    }
+
+    /// Done for `d` only because a failure was announced: it turns false once `d` closes.
+    pub fn announced_failed_for(&self, d: Date) -> bool {
+        self.is_done_for(d) && !self.closed_for(d)
+    }
+
     /// Held, opened on or before `d`, and not closed before `d`.
     pub fn counts_on(&self, d: Date) -> bool {
         self.last > 0

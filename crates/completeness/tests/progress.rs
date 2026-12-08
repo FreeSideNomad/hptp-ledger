@@ -390,3 +390,37 @@ fn progress_round_trips_through_json_and_bson() {
     let b = bson::to_document(&fresh).unwrap();
     assert_eq!(bson::from_document::<AccountProgress>(b).unwrap(), fresh);
 }
+
+#[test]
+fn a_day_announced_failed_is_no_longer_failed_once_it_closes() {
+    let (mut p, _) = held(1);
+    p.apply(&day_closed(2, "2027-01-01").event(), t0());
+    p.apply(&day_end_failed(3, "2027-01-02", "2027-01-02").event(), t0());
+    assert!(p.announced_failed_for(d("2027-01-02")));
+    assert!(!p.closed_for(d("2027-01-02")));
+    assert!(!p.announced_failed_for(d("2027-01-01")), "a closed day");
+    assert!(!p.announced_failed_for(d("2027-01-03")), "a day not done");
+    p.apply(&day_closed(4, "2027-01-02").event(), t0());
+    assert!(p.closed_for(d("2027-01-02")));
+    assert!(!p.announced_failed_for(d("2027-01-02")), "repaired");
+}
+
+#[test]
+fn a_day_closed_before_the_failure_began_is_not_announced_failed() {
+    let (mut p, _) = held(1);
+    p.apply(&day_closed(2, "2027-01-02").event(), t0());
+    p.apply(&day_end_failed(3, "2027-01-04", "2027-01-03").event(), t0());
+    assert!(!p.announced_failed_for(d("2027-01-02")));
+    assert!(p.announced_failed_for(d("2027-01-03")));
+    assert!(p.announced_failed_for(d("2027-01-04")));
+}
+
+#[test]
+fn a_closed_account_is_closed_for_every_day_from_its_closing() {
+    let (mut p, _) = held(1);
+    p.closed_on = Some(d("2027-01-04"));
+    assert!(!p.closed_for(d("2027-01-03")));
+    assert!(p.closed_for(d("2027-01-04")));
+    assert!(p.closed_for(d("2027-01-09")));
+    assert!(!p.announced_failed_for(d("2027-01-09")));
+}
