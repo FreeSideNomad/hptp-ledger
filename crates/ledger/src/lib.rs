@@ -9,6 +9,7 @@ pub mod error;
 pub mod events;
 pub mod open;
 pub mod product;
+pub mod repair;
 pub mod store;
 pub mod testing;
 
