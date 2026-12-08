@@ -47,6 +47,7 @@ fn agreeing() -> SourceDay {
             (("withdrawal".to_string(), false), (1, dec!(30))),
         ]),
         posting_types: None,
+        damaged: Vec::new(),
     }
 }
 

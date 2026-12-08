@@ -1,5 +1,6 @@
 //! Reconciliation (plan 9): every account's positions recomputed from its postings, each transit
 //! day totalled and compared with the ledger's read, and the day-end report written once.
+pub mod adapters;
 pub mod audit;
 pub mod check;
 pub mod error;

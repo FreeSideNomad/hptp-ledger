@@ -26,6 +26,9 @@ pub struct SourceDay {
     pub totals: BTreeMap<(String, bool), (u64, Decimal)>,
     /// The posting types it keeps, if not every one.
     pub posting_types: Option<BTreeSet<String>>,
+    /// Files whose length or SHA-256 differs from the source's own manifest: a finding, never
+    /// retried (the day never changes). With any, the totals are not compared.
+    pub damaged: Vec<String>,
 }
 
 /// The GL or the read store.
@@ -69,6 +72,8 @@ pub struct Check {
     /// Counted accounts the source took as announced failed and reconciliation holds closed:
     /// their `day_closed` for the day came after the source closed it (LedgerTM addition 4).
     pub late_day_closed: Vec<i64>,
+    /// The source's files that do not match its manifest; the totals are not compared then.
+    pub damaged: Vec<String>,
 }
 
 impl Check {
@@ -131,7 +136,7 @@ pub fn compare(ours: &Ours, name: &str, s: &SourceDay) -> Check {
         .collect();
     let zero = (0, Decimal::ZERO);
     let mut differences = Vec::new();
-    for k in keys {
+    for k in keys.into_iter().filter(|_| s.damaged.is_empty()) {
         let o = summed.get(k).copied().unwrap_or(zero);
         let t = s.totals.get(k).copied().unwrap_or(zero);
         if o.0 != t.0 || o.1 != t.1 {
@@ -161,6 +166,7 @@ pub fn compare(ours: &Ours, name: &str, s: &SourceDay) -> Check {
         unknown_accounts: s.accounts.difference(&counted).copied().collect(),
         source_failed: s.failed.iter().copied().collect(),
         late_day_closed,
+        damaged: s.damaged.clone(),
     }
 }
 

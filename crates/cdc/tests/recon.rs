@@ -355,6 +355,7 @@ impl Source for GlClosedDay1 {
             failed: BTreeSet::new(),
             totals: BTreeMap::new(),
             posting_types: None,
+            damaged: Vec::new(),
         });
         Box::pin(async move { Ok(answer) })
     }
