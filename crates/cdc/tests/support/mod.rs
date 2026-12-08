@@ -22,6 +22,9 @@ pub struct Cluster {
     /// A connection to the ledger's database, from the host.
     pub client: Client,
     pub db_url: String,
+    /// The ledger's database as the role consumers repair with (contract 3): it may only
+    /// select from `account` and `ledger_entry`.
+    pub repair_url: String,
     /// Kafka's bootstrap servers, from the host.
     pub brokers: String,
     pub pg: ContainerAsync<Postgres>,
@@ -95,6 +98,14 @@ pub async fn start() -> Cluster {
     let mut client = ledger::db::connect(&db_url).await.unwrap();
     ledger::db::migrate(&mut client).await.unwrap();
     ledger::testing::capture_outbox(&client).await.unwrap();
+    client
+        .batch_execute(
+            "CREATE ROLE ledger_repair LOGIN PASSWORD 'repair';
+             GRANT SELECT ON account, ledger_entry TO ledger_repair;",
+        )
+        .await
+        .unwrap();
+    let repair_url = format!("postgres://ledger_repair:repair@127.0.0.1:{pg_port}/postgres");
     ledger::open::create_transit(&client, TRANSIT, TIME_ZONE)
         .await
         .unwrap();
@@ -151,6 +162,7 @@ pub async fn start() -> Cluster {
     let cluster = Cluster {
         client,
         db_url,
+        repair_url,
         brokers: format!("127.0.0.1:{kafka_port}"),
         pg,
         kafka,
