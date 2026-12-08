@@ -230,3 +230,29 @@ pub fn feed(r: &mut recon::state::Recon, chain: &Chain) {
         r.handle(&row.account_id.to_string(), bytes.as_bytes(), seen());
     }
 }
+
+impl Chain {
+    /// `account_closed` booked on `day`: the chain's last event (the ledger's `AccountEvents` has
+    /// no method for it).
+    pub fn close_account(mut self, day: Date) -> Chain {
+        let last = self.events.rows.last().unwrap().clone();
+        let version = self.events.version() + 1;
+        let v = serde_json::json!({
+            "event_id": format!("{}:{version}", last.account_id),
+            "event_type": "account_closed",
+            "account_id": last.account_id,
+            "transit_id": last.transit_id,
+            "version": version,
+            "booking_date": day.to_string(),
+            "recorded_at": Timestamp::UNIX_EPOCH.to_string(),
+            "prev_hash": ledger::events::hash(last.payload.as_bytes()),
+        });
+        self.events.rows.push(OutboxRow {
+            event_id: format!("{}:{version}", last.account_id),
+            account_id: last.account_id,
+            transit_id: last.transit_id,
+            payload: v.to_string(),
+        });
+        self
+    }
+}

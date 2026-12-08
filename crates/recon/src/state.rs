@@ -496,3 +496,184 @@ impl Recon {
         }
     }
 }
+
+impl Recon {
+    /// Each transit's next day to report, when it is ready: every account counting on it is
+    /// done for it (contract 4), and some account is done for it by an event of its own.
+    pub fn ready(&self) -> Vec<(i32, Date)> {
+        self.transits()
+            .into_iter()
+            .filter_map(|t| self.next_day(t).map(|d| (t, d)))
+            .filter(|(t, d)| self.is_ready(*t, *d))
+            .collect()
+    }
+
+    fn is_ready(&self, t: i32, d: Date) -> bool {
+        self.next_day(t) == Some(d)
+            && self.tracker.is_complete(t, d)
+            && self.transit_accounts(t).iter().any(|id| {
+                self.tracker.get(*id).is_some_and(|p| {
+                    p.closed_through.is_some_and(|c| c >= d)
+                        || p.failed_through.is_some_and(|f| f >= d)
+                })
+            })
+    }
+
+    /// The accounts of `transit` that count on `day`, in id order.
+    pub fn counted(&self, transit: i32, day: Date) -> Vec<i64> {
+        self.transit_accounts(transit)
+            .into_iter()
+            .filter(|id| self.tracker.get(*id).is_some_and(|p| p.counts_on(day)))
+            .collect()
+    }
+
+    /// The report of `day` for `transit`, from the ledger's read of every counted account;
+    /// `None` if the day is no longer ready or an account counted has no read. Records the day
+    /// as reported, drops its postings, rejections and breaks, and marks each account with a
+    /// ledger break diverged and due now.
+    pub fn report(
+        &mut self,
+        transit: i32,
+        day: Date,
+        reads: &BTreeMap<i64, Option<AccountSnapshot>>,
+    ) -> Option<crate::report::DayReport> {
+        use crate::report::{Accounts, DayReport, ledger_breaks, lines};
+        if !self.is_ready(transit, day) {
+            return None;
+        }
+        let counted = self.counted(transit, day);
+        if counted.iter().any(|id| !reads.contains_key(id)) {
+            return None;
+        }
+        let mut closed = 0;
+        let mut failed = Vec::new();
+        let mut repaired = Vec::new();
+        let mut postings = Vec::new();
+        let mut rejections: BTreeMap<String, u32> = BTreeMap::new();
+        let mut position_breaks = Vec::new();
+        let mut breaks = Vec::new();
+        for id in &counted {
+            let p = self.tracker.get(*id).expect("counted");
+            if p.closed_through.is_some_and(|c| c >= day) || p.closed_on.is_some_and(|c| c <= day) {
+                closed += 1;
+            } else {
+                failed.push(*id);
+            }
+            let a = self.accounts.get(id);
+            if a.and_then(|a| a.repaired)
+                .is_some_and(|(f, t)| f <= day && day <= t)
+            {
+                repaired.push(*id);
+            }
+            let held = a.and_then(|a| a.postings.get(&day));
+            postings.extend(held.into_iter().flat_map(|m| m.values()));
+            if let Some(r) = a.and_then(|a| a.rejections.get(&day)) {
+                for (reason, n) in r {
+                    *rejections.entry(reason.clone()).or_default() += n;
+                }
+            }
+            if let Some(b) = a.and_then(|a| a.position_breaks.get(&day)) {
+                position_breaks.extend(b.iter().cloned());
+            }
+            breaks.extend(ledger_breaks(p, transit, day, held, reads[id].as_ref()));
+        }
+        let (lines, totals) = lines(postings.into_iter());
+        position_breaks.sort();
+        breaks.sort();
+        let report = DayReport {
+            transit_id: transit,
+            day,
+            accounts: Accounts {
+                counted: counted.len() as u32,
+                closed,
+                failed,
+                repaired,
+            },
+            lines,
+            totals,
+            rejections,
+            balanced: position_breaks.is_empty() && breaks.is_empty(),
+            position_breaks,
+            ledger_breaks: breaks,
+        };
+        for b in &report.ledger_breaks {
+            tracing::warn!(account_id = b.account_id, kind = ?b.kind, "{}", b.detail);
+            self.diverge_now(b.account_id, 0);
+        }
+        self.reported.insert(transit, day);
+        for id in self.transit_accounts(transit) {
+            let late: BTreeSet<Date> = self
+                .late
+                .iter()
+                .filter(|(t, _, a)| *t == transit && *a == id)
+                .map(|(_, d, _)| *d)
+                .collect();
+            if let Some(a) = self.accounts.get_mut(&id) {
+                let keep = |d: &Date| *d > day || late.contains(d);
+                a.postings.retain(|d, _| keep(d));
+                a.rejections.retain(|d, _| keep(d));
+                a.position_breaks.retain(|d, _| keep(d));
+                if a.repaired.is_some_and(|(_, t)| t <= day) {
+                    a.repaired = None;
+                }
+            }
+        }
+        Some(report)
+    }
+
+    /// The late arrivals whose account is done for their day: ready to read and write.
+    pub fn late_due(&self) -> Vec<(i32, Date, i64)> {
+        self.late
+            .iter()
+            .filter(|(t, d, id)| {
+                self.tracker
+                    .get(*id)
+                    .is_some_and(|p| p.transit_id == Some(*t) && p.is_done_for(*d))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// The late arrival of `account_id` on `day`, from the ledger's read; it is then written
+    /// once, so it leaves the pending set, and the account's data for the day is dropped.
+    pub fn late(
+        &mut self,
+        transit: i32,
+        day: Date,
+        account_id: i64,
+        read: Option<&AccountSnapshot>,
+    ) -> crate::report::LateArrival {
+        use crate::report::{LateArrival, ledger_breaks, lines};
+        self.late.remove(&(transit, day, account_id));
+        let p = self.held_or_new(account_id);
+        let a = self.accounts.get_mut(&account_id);
+        let (held, rejections, mut position_breaks) = match a {
+            Some(a) => (
+                a.postings.remove(&day),
+                a.rejections.remove(&day).unwrap_or_default(),
+                a.position_breaks.remove(&day).unwrap_or_default(),
+            ),
+            None => (None, BTreeMap::new(), Vec::new()),
+        };
+        let (lines, totals) = lines(held.iter().flat_map(|m| m.values()));
+        let mut breaks = ledger_breaks(&p, transit, day, held.as_ref(), read);
+        breaks.sort();
+        position_breaks.sort();
+        for b in &breaks {
+            tracing::warn!(account_id, kind = ?b.kind, "{}", b.detail);
+        }
+        if !breaks.is_empty() {
+            self.diverge_now(account_id, 0);
+        }
+        LateArrival {
+            transit_id: transit,
+            day,
+            account_id,
+            lines,
+            totals,
+            rejections,
+            position_breaks,
+            ledger_breaks: breaks,
+        }
+    }
+}
