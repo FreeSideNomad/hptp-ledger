@@ -2605,6 +2605,7 @@ dependencies = [
 name = "recon"
 version = "0.1.0"
 dependencies = [
+ "archiver",
  "bytes",
  "completeness",
  "futures",

@@ -272,6 +272,8 @@ fn config(cl: &Cluster) -> Config {
         products: vec![v2().product().clone()],
         first_day: D1,
         settle_every: Duration::from_secs(1),
+        archive: None,
+        audit_after: jiff::SignedDuration::from_hours(1),
     }
 }
 

@@ -31,6 +31,11 @@ pub struct Config {
     /// No day before it is reported.
     pub first_day: Date,
     pub settle_every: Duration,
+    /// Plan 6's archive, audited daily (Task 7); `None`: no audit.
+    pub archive: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
+    /// How long after an arrival day's UTC midnight its audit runs: the archiver's last batch
+    /// of the day is written by then.
+    pub audit_after: jiff::SignedDuration,
 }
 
 /// A ready day waiting for its partition marks, then for its reads.
@@ -61,6 +66,8 @@ pub struct Runner {
     quiet_until: Option<BTreeMap<i32, i64>>,
     /// Reports and late arrivals not saved yet: (path, bytes).
     outbox: Vec<(String, String)>,
+    /// The last arrival day whose archive audit is written.
+    pub audited: Option<Date>,
     /// Repairs done, messages handled, objects written.
     pub repairs: u64,
     pub handled: u64,
@@ -87,9 +94,11 @@ impl Runner {
             .create()
             .map_err(kafka_err)?;
         let partitions = partitions(&kafka, &config.topic).await?;
+        let mut audited = None;
         let (recon, offsets, outbox, quiet) = match store.load().await? {
             Some(cp) => {
                 store.write_once(&cp.outbox).await?;
+                audited = cp.audited;
                 let r = Recon::restore(config.products.clone(), config.first_day, cp.state);
                 (r, cp.offsets, Vec::new(), false)
             }
@@ -124,6 +133,7 @@ impl Runner {
             late: BTreeSet::new(),
             quiet_until: None,
             outbox,
+            audited,
             repairs: 0,
             handled: 0,
             written: Vec::new(),
@@ -356,12 +366,27 @@ impl Runner {
         }
     }
 
-    /// Save the checkpoint with the outbox, then write the outbox once and empty it.
+    /// Audit every arrival day due (Task 7), then save the checkpoint with the outbox, then
+    /// write the outbox once and empty it. An audit is written once: after a crash it is
+    /// written again with the same bytes.
     pub async fn settle(&mut self) -> Result<(), ReconError> {
+        if let Some(archive) = &self.config.archive {
+            let now = (self.now)();
+            for d in crate::audit::due(
+                self.audited,
+                self.config.first_day,
+                now,
+                self.config.audit_after,
+            ) {
+                crate::audit::day(archive.as_ref(), &self.store, d).await?;
+                self.audited = Some(d);
+            }
+        }
         let cp = Checkpoint {
             offsets: self.offsets.clone(),
             state: self.recon.save(),
             outbox: self.outbox.clone(),
+            audited: self.audited,
         };
         self.store.save(&cp).await?;
         self.store.write_once(&self.outbox).await?;

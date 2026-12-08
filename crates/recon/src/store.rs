@@ -20,6 +20,10 @@ pub struct Checkpoint {
     pub state: Saved,
     /// Objects to write once, after this checkpoint is saved: (path, bytes as text).
     pub outbox: Vec<(String, String)>,
+    /// The last arrival day whose archive audit is written (Task 7); absent in a checkpoint
+    /// saved before the audit existed.
+    #[serde(default)]
+    pub audited: Option<Date>,
 }
 
 #[derive(Clone)]

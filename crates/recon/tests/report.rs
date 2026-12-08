@@ -305,6 +305,7 @@ fn a_checkpoint_round_trip_gives_the_same_report() {
         offsets: BTreeMap::from([(0, 7)]),
         state: r.save(),
         outbox: vec![("reports/x".into(), "{}".into())],
+        audited: Some(D0),
     };
     let text = serde_json::to_string(&cp).unwrap();
     let back: recon::store::Checkpoint = serde_json::from_str(&text).unwrap();
