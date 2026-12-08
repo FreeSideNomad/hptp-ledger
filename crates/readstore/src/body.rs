@@ -152,17 +152,38 @@ pub fn parse(event_type: &str, bytes: &[u8]) -> Result<Body, BodyError> {
     })
 }
 
-/// Whether a posting event moves the balance: the read store keeps only those postings.
+/// The posting types the read store keeps, with or without `adjustment` (contract 5): those
+/// that move the balance.
+pub const KEPT_POSTING_TYPES: [&str; 5] = [
+    "deposit",
+    "withdrawal",
+    "capitalise",
+    "withholding_tax",
+    "fee",
+];
+
+/// The posting type an event (or a `month_end_adjusted` item) is named for.
+fn posting_type(event_type: &str) -> Option<&'static str> {
+    Some(match event_type {
+        "deposited" => "deposit",
+        "withdrawn" => "withdrawal",
+        "interest_accrued" | "interest_adjusted" => "accrual",
+        "interest_capitalised" => "capitalise",
+        "tax_withheld" => "withholding_tax",
+        "fee_charged" => "fee",
+        "fee_waived" => "fee_waived",
+        _ => return None,
+    })
+}
+
+/// Whether a posting event is of a type in [`KEPT_POSTING_TYPES`]: the read store keeps only
+/// those postings.
 pub fn balance_affecting(event_type: &str, item: Option<&str>) -> bool {
-    const MOVES: [&str; 5] = [
-        "deposited",
-        "withdrawn",
-        "interest_capitalised",
-        "tax_withheld",
-        "fee_charged",
-    ];
-    match event_type {
-        "month_end_adjusted" => item.is_some_and(|i| MOVES[2..].contains(&i)),
-        t => MOVES.contains(&t),
-    }
+    let named = match event_type {
+        "month_end_adjusted" => item,
+        t => Some(t),
+    };
+    named
+        .and_then(posting_type)
+        .is_some_and(|t| KEPT_POSTING_TYPES.contains(&t))
 }

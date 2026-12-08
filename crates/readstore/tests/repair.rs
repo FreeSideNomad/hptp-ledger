@@ -463,3 +463,128 @@ async fn a_ledger_error_leaves_the_account_diverged() {
     assert!(matches!(outcome[0], Outcome::Failed { .. }), "{outcome:?}");
     assert!(doc(&env, a).await.progress.diverged.is_some());
 }
+
+/// A handler of its own that stops after storing the account diverged, before any posting
+/// changes.
+async fn paused_after_mark(env: &Env) -> (Handler, Pause) {
+    let pause = Pause {
+        reached: Arc::new(Notify::new()),
+        resume: Arc::new(Notify::new()),
+    };
+    let mut h = Handler::new(env.store.clone(), &env.repair_url, env.rt.product().clone())
+        .await
+        .unwrap();
+    h.pause_after_mark = Some(pause.clone());
+    (h, pause)
+}
+
+/// Contract 5: a repair deletes the postings from the day it read from, then inserts the
+/// snapshot's; a posting the ledger no longer has is gone.
+#[tokio::test]
+async fn a_repair_removes_a_posting_the_ledger_no_longer_has() {
+    let mut env = start().await;
+    let (a, _) = held(&mut env).await;
+    assert!(!ledger_postings(&env, a).await.iter().any(|(s, _)| *s == 43));
+    env.store
+        .put_posting(&store::PostingRow {
+            account_id: a,
+            transit_id: TRANSIT,
+            event_type: "deposited".into(),
+            item: None,
+            month: None,
+            posting_type: "deposit".into(),
+            booking_date: "2027-01-05".parse().unwrap(),
+            value_date: "2027-01-05".parse().unwrap(),
+            amount: dec!(43),
+            adjustment: false,
+            sequence: 43,
+            parent_sequence: None,
+            txn_id: None,
+            version: None,
+            event_id: None,
+            recorded_at: None,
+        })
+        .await
+        .unwrap();
+    post(&mut env, a, Kind::Deposit, dec!(7), "2027-01-05").await;
+    post(&mut env, a, Kind::Deposit, dec!(9), "2027-01-05").await;
+    let events = outbox(&env.client, a).await;
+    assert_eq!(
+        hand(&mut env.handler, a, &events[events.len() - 1..]).await,
+        [Outcome::Repaired { reads: 1 }]
+    );
+    assert_eq!(
+        amounts(&env.store.postings(a).await.unwrap()),
+        ledger_postings(&env, a).await
+    );
+}
+
+/// Contract 5: the account is stored diverged before a repair changes its postings, and the
+/// commit of the repaired progress clears it.
+#[tokio::test]
+async fn the_account_is_diverged_while_a_repair_changes_its_postings() {
+    let mut env = start().await;
+    let (a, _) = held(&mut env).await;
+    let before = env.store.postings(a).await.unwrap();
+    post(&mut env, a, Kind::Deposit, dec!(7), "2027-01-05").await;
+    post(&mut env, a, Kind::Deposit, dec!(9), "2027-01-05").await;
+    let last = outbox(&env.client, a).await.pop().unwrap();
+    let (mut h, pause) = paused_after_mark(&env).await;
+    let repair =
+        tokio::spawn(async move { h.handle(&a.to_string(), &last, t0(), t0()).await.unwrap() });
+    pause.reached.notified().await;
+    let d = doc(&env, a).await;
+    assert!(d.progress.diverged.is_some());
+    assert!(d.progress.is_done_for("2027-01-04".parse().unwrap()));
+    assert_eq!(env.store.postings(a).await.unwrap(), before);
+    pause.resume.notify_one();
+    assert_eq!(repair.await.unwrap(), Outcome::Repaired { reads: 1 });
+    assert!(doc(&env, a).await.progress.diverged.is_none());
+    assert_eq!(
+        amounts(&env.store.postings(a).await.unwrap()),
+        ledger_postings(&env, a).await
+    );
+}
+
+/// Contract 5: a repair that deleted the children of another identity and then failed stores
+/// the account diverged, with progress done for no day.
+#[tokio::test]
+async fn another_identity_that_fails_midway_holds_no_day_done() {
+    let mut env = start().await;
+    at(&env.client, "2027-01-04T10:00").await;
+    let a = open_account(&mut env).await;
+    post(&mut env, a, Kind::Deposit, dec!(100), "2027-01-04").await;
+    let events = outbox(&env.client, a).await;
+    let opened = with(&events[0], "transit_id", json!(2));
+    assert_eq!(
+        hand(&mut env.handler, a, std::slice::from_ref(&opened)).await,
+        [Outcome::Applied]
+    );
+    let next = events[1].clone();
+    let (mut h, pause) = paused_after_mark(&env).await;
+    let repair =
+        tokio::spawn(async move { h.handle(&a.to_string(), &next, t0(), t0()).await.unwrap() });
+    pause.reached.notified().await;
+    // the second read, from the first day, finds the connection gone
+    env.client
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'ledger_repair'",
+            &[],
+        )
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    assert!(matches!(repair.await.unwrap(), Outcome::Failed { .. }));
+    let d = doc(&env, a).await;
+    assert!(d.progress.diverged.is_some());
+    assert_eq!((d.progress.transit_id, d.progress.last), (None, 0));
+    assert!(!d.progress.is_done_for("2027-01-04".parse().unwrap()));
+    assert_eq!(
+        env.handler
+            .retry_due(t0() + SignedDuration::from_secs(61))
+            .await
+            .unwrap(),
+        [(a, Outcome::Repaired { reads: 1 })]
+    );
+    assert_eq!(doc(&env, a).await.progress.transit_id, Some(TRANSIT));
+}

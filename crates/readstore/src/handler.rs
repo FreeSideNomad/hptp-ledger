@@ -60,6 +60,9 @@ pub struct Handler {
     /// A test hook: after each ledger read of a repair, notify `reached` and wait for `resume`.
     #[doc(hidden)]
     pub pause_after_read: Option<Pause>,
+    /// A test hook: after a repair stores the account diverged, before it changes a posting.
+    #[doc(hidden)]
+    pub pause_after_mark: Option<Pause>,
 }
 
 /// The hook of [`Handler::pause_after_read`].
@@ -102,6 +105,7 @@ impl Handler {
             product,
             counts: Counts::default(),
             pause_after_read: None,
+            pause_after_mark: None,
         })
     }
 
@@ -294,11 +298,13 @@ impl Handler {
     }
 
     /// Repair the account from the ledger (contract 3, through `completeness::resume`).
-    /// `trigger` is the event that caused it, with its bytes; `None` on a retry.
+    /// `trigger` is the event that caused it, with its bytes; `None` on a retry. Before it
+    /// deletes or replaces a child, the repair stores the account diverged, fenced by `rev`
+    /// (contract 5); the commit of the repaired progress, after the children, clears it.
     async fn repair(
         &mut self,
-        doc: AccountDoc,
-        rev: i64,
+        mut doc: AccountDoc,
+        mut rev: i64,
         trigger: Option<(&Event, &[u8])>,
         seen: Timestamp,
         now: Timestamp,
@@ -311,6 +317,7 @@ impl Handler {
         } else {
             held.closed_through.or(held.opened_on).unwrap_or(EARLIEST)
         };
+        let mut marked = false;
         let mut another = false;
         let mut reads = 0;
         let (s, mut progress, decision) = loop {
@@ -325,6 +332,7 @@ impl Handler {
             match resume(snapshot.as_ref(), &held, t, seen) {
                 Resume::Gone => {
                     tracing::error!(account = id, "the ledger has no such account: dropped");
+                    self.mark(&mut doc, &mut rev, &mut marked, t, now).await?;
                     self.store.delete_account(id).await?;
                     return Ok(Outcome::Dropped);
                 }
@@ -340,7 +348,12 @@ impl Handler {
                 } => {
                     if identity_changed && !another {
                         tracing::error!(account = id, "the id names another account now");
+                        self.mark(&mut doc, &mut rev, &mut marked, t, now).await?;
                         self.store.delete_children(id).await?;
+                        // nothing of the old account is left: hold no day done for it
+                        let diverged = doc.progress.diverged;
+                        doc = AccountDoc::new(id);
+                        doc.progress.diverged = diverged;
                         another = true;
                         if from != EARLIEST {
                             from = EARLIEST;
@@ -354,14 +367,19 @@ impl Handler {
         };
 
         // the snapshot's data, before the record is stored (contract 4)
-        if let Err(bad) = self.bring_in(&s).await? {
-            tracing::error!(account = id, %bad, "a snapshot posting the store cannot classify");
-            return self.fail(doc, rev, t, now, reads).await;
+        let rows = match self.rows(&s) {
+            Ok(rows) => rows,
+            Err(bad) => {
+                tracing::error!(account = id, %bad, "a snapshot posting the store cannot classify");
+                return self.fail(doc, rev, t, now, reads).await;
+            }
+        };
+        self.mark(&mut doc, &mut rev, &mut marked, t, now).await?;
+        self.store.delete_postings_from(id, from).await?;
+        for row in &rows {
+            self.store.put_posting(row).await?;
         }
         let mut new = doc;
-        if another {
-            new.opened_txn_id = None;
-        }
         new.positions = store::positions_doc(
             s.positions
                 .iter()
@@ -404,40 +422,62 @@ impl Handler {
         Ok(Outcome::Repaired { reads })
     }
 
-    /// Upsert the snapshot's balance-affecting postings. A posting type the ledger's mapping
-    /// does not know is an error: the store would otherwise drop a posting.
-    async fn bring_in(&mut self, s: &AccountSnapshot) -> Result<Result<(), String>, Error> {
+    /// Store the account diverged, once per repair, before the repair changes a child. A
+    /// conflict means another writer moved the account since it was read: nothing is changed.
+    async fn mark(
+        &mut self,
+        doc: &mut AccountDoc,
+        rev: &mut i64,
+        marked: &mut bool,
+        trigger: Option<&Event>,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        if *marked {
+            return Ok(());
+        }
+        let wanted = trigger.map_or(doc.progress.last, |e| e.version);
+        doc.progress.fail_repair(now, wanted);
+        self.store.commit(doc, *rev).await?;
+        *rev += 1;
+        *marked = true;
+        if let Some(p) = &self.pause_after_mark {
+            p.reached.notify_one();
+            p.resume.notified().await;
+        }
+        Ok(())
+    }
+
+    /// The snapshot's balance-affecting postings. A posting type the ledger's mapping does not
+    /// know is an error: the store would otherwise drop a posting.
+    fn rows(&self, s: &AccountSnapshot) -> Result<Vec<PostingRow>, String> {
+        let mut rows = Vec::new();
         for p in &s.postings {
             let (event_type, item) =
-                match ledger::events::posting_event_type(&p.posting_type, p.adjustment) {
-                    Ok(t) => t,
-                    Err(e) => return Ok(Err(e.to_string())),
-                };
+                ledger::events::posting_event_type(&p.posting_type, p.adjustment)
+                    .map_err(|e| e.to_string())?;
             if !body::balance_affecting(event_type, item) {
                 continue;
             }
-            self.store
-                .put_posting(&PostingRow {
-                    account_id: s.account_id,
-                    transit_id: s.transit_id,
-                    event_type: event_type.to_string(),
-                    item: item.map(String::from),
-                    month: item.map(|_| p.value_date.strftime("%Y-%m").to_string()),
-                    posting_type: p.posting_type.clone(),
-                    booking_date: p.booking_date,
-                    value_date: p.value_date,
-                    amount: p.amount,
-                    adjustment: p.adjustment,
-                    sequence: p.sequence,
-                    parent_sequence: p.parent_sequence,
-                    txn_id: p.txn_id.map(|t| t.to_string()),
-                    version: None,
-                    event_id: None,
-                    recorded_at: None,
-                })
-                .await?;
+            rows.push(PostingRow {
+                account_id: s.account_id,
+                transit_id: s.transit_id,
+                event_type: event_type.to_string(),
+                item: item.map(String::from),
+                month: item.map(|_| p.value_date.strftime("%Y-%m").to_string()),
+                posting_type: p.posting_type.clone(),
+                booking_date: p.booking_date,
+                value_date: p.value_date,
+                amount: p.amount,
+                adjustment: p.adjustment,
+                sequence: p.sequence,
+                parent_sequence: p.parent_sequence,
+                txn_id: p.txn_id.map(|t| t.to_string()),
+                version: None,
+                event_id: None,
+                recorded_at: None,
+            });
         }
-        Ok(Ok(()))
+        Ok(rows)
     }
 
     /// A failed repair: the held record, diverged, wanting the trigger's version or the version

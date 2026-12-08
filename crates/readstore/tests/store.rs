@@ -71,6 +71,17 @@ async fn a_month_of_ledger_events_lands_in_the_store() {
     assert_eq!(doc.progress.last, ledger_version(&env.client, a).await);
     assert_eq!(doc.progress.closed_through, Some(day("2027-01-31")));
     assert_eq!(doc.rev, events.len() as i64);
+    // contract 5: `rev` is an int64 in the stored document
+    let raw = mongodb::Client::with_uri_str(&env.mongo_uri)
+        .await
+        .unwrap()
+        .database("readstore")
+        .collection::<Document>("accounts")
+        .find_one(doc! { "_id": a })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw.get("rev"), Some(&Bson::Int64(doc.rev)));
     assert!(doc.opened_txn_id.is_some());
 
     // exactly the balance-affecting postings, with the ledger's amounts
@@ -272,6 +283,11 @@ async fn the_indexes_exist_and_children_expire_after_seven_years() {
         indexes("postings")
             .await
             .contains_key("account_id,booking_date")
+    );
+    assert!(
+        indexes("postings")
+            .await
+            .contains_key("transit_id,booking_date")
     );
     let i = indexes("accounts").await;
     assert!(i.contains_key("progress.transit_id"));

@@ -215,6 +215,11 @@ impl ReadStore {
                     "account_booked",
                     doc! { "account_id": 1, "booking_date": 1 },
                 ));
+                // reconciliation's read of a transit's day (contract 5)
+                models.push(index(
+                    "transit_booked",
+                    doc! { "transit_id": 1, "booking_date": 1 },
+                ));
             }
             db.collection::<Document>(c).create_indexes(models).await?;
         }
@@ -293,6 +298,15 @@ impl ReadStore {
         for c in CHILDREN {
             self.child(c).delete_many(doc! { "account_id": id }).await?;
         }
+        Ok(())
+    }
+
+    /// Delete the account's postings booked on or after `from`: a repair's snapshot replaces
+    /// them (contract 4).
+    pub async fn delete_postings_from(&self, id: i64, from: Date) -> Result<(), Error> {
+        self.child("postings")
+            .delete_many(doc! { "account_id": id, "booking_date": { "$gte": from.to_string() } })
+            .await?;
         Ok(())
     }
 

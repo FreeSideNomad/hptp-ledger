@@ -179,6 +179,39 @@ fn a_day_closed_without_a_reportable_position_is_an_error() {
 }
 
 #[test]
+fn the_posting_types_kept_are_exactly_contract_5s() {
+    assert_eq!(
+        body::KEPT_POSTING_TYPES,
+        [
+            "deposit",
+            "withdrawal",
+            "capitalise",
+            "withholding_tax",
+            "fee"
+        ]
+    );
+    for t in [
+        "deposit",
+        "withdrawal",
+        "accrual",
+        "capitalise",
+        "withholding_tax",
+        "fee",
+        "fee_waived",
+    ] {
+        for adjustment in [false, true] {
+            if let Ok((event_type, item)) = ledger::events::posting_event_type(t, adjustment) {
+                assert_eq!(
+                    body::balance_affecting(event_type, item),
+                    body::KEPT_POSTING_TYPES.contains(&t),
+                    "{t}, adjustment {adjustment}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn balance_affecting_postings_are_those_that_move_the_balance() {
     for t in [
         "deposited",
