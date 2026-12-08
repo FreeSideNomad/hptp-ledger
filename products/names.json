@@ -1,0 +1,46 @@
+{
+  "everyday_savings.v1.json": {
+    "positions": [
+      "balance",
+      "accrued",
+      "interest_paid",
+      "tax_withheld",
+      "fees_charged",
+      "fees_waived",
+      "month_breach"
+    ],
+    "posting_types": [
+      "deposit",
+      "withdrawal",
+      "accrual",
+      "capitalise",
+      "withholding_tax",
+      "fee_waived",
+      "fee",
+      "track_breach",
+      "reset_breach"
+    ]
+  },
+  "everyday_savings.v2.json": {
+    "positions": [
+      "balance",
+      "accrued",
+      "interest_paid",
+      "tax_withheld",
+      "fees_charged",
+      "fees_waived",
+      "min_monthly_balance"
+    ],
+    "posting_types": [
+      "deposit",
+      "withdrawal",
+      "accrual",
+      "capitalise",
+      "withholding_tax",
+      "fee_waived",
+      "fee",
+      "lower_min",
+      "reset_min"
+    ]
+  }
+}
