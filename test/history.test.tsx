@@ -1,0 +1,228 @@
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { Results, RunListItem } from "../src/api/types";
+import { harness } from "../src/api/harness";
+import { createHistoryStore, historyStore } from "../src/store/history";
+import { comparableKey, intakeSeries } from "../src/ui/history/groups";
+import { fixture } from "./fixtures";
+
+const uplotCalls: Array<{ opts: any; data: any[][] }> = [];
+mock.module("uplot", () => ({
+  default: class {
+    constructor(opts: any, data: any[][]) { uplotCalls.push({ opts, data }); }
+    setData(data: any[][]) { uplotCalls.push({ opts: null, data }); }
+    setSize() {}
+    destroy() {}
+  },
+}));
+const { ScatterChart } = await import("../src/ui/history/ScatterChart");
+const { RunTable } = await import("../src/ui/history/RunTable");
+const { Overlay } = await import("../src/ui/history/Overlay");
+const { History } = await import("../src/ui/history/History");
+
+const base = (): Results => ({
+  params: { profile: "smoke", seed: 1, workers: 4, accounts: 500, commands_per_day: 20, shape: { closed: { c: 16 } } },
+  ledger_rows_end: 10_000,
+  metrics: { on: true, scrape_interval_s: 1 },
+  headline: { published_per_s_median: 800, published_per_s_p5: 400, accept_p99_ms: 14, publish_p99_ms: 130, ordinary_roll_s: 1.8 },
+  published_per_s: [[1, 5], [2, 6]],
+});
+const mk = (over: { workers?: number; accounts?: number; rows?: number; med?: number; series?: Array<[number, number]>; metricsOn?: boolean }): Results => {
+  const r = base();
+  if (over.workers) r.params.workers = over.workers;
+  if (over.accounts) r.params.accounts = over.accounts;
+  if (over.rows) r.ledger_rows_end = over.rows;
+  if (over.med) r.headline.published_per_s_median = over.med;
+  if (over.series) r.published_per_s = over.series;
+  if (over.metricsOn !== undefined) r.metrics.on = over.metricsOn;
+  return r;
+};
+const item = (id: string, state: RunListItem["state"] = "passed"): RunListItem =>
+  ({ run_id: id, profile: "smoke", state, started_at: "2026-12-08T10:00:00Z", ended_at: "2026-12-08T10:10:00Z" });
+
+beforeEach(() => { uplotCalls.length = 0; historyStore.setState({ runs: [], results: {}, selected: [], metric: "published_per_s_median", filters: {} }); });
+afterEach(() => { cleanup(); mock.restore(); });
+
+describe("comparableKey", () => {
+  test("runs differing only in workers share a key on the workers axis, not on the volume axis", () => {
+    const a = mk({ workers: 2 }), b = mk({ workers: 8 });
+    expect(comparableKey(a, "workers")).toBe(comparableKey(b, "workers"));
+    expect(comparableKey(a, "volume")).not.toBe(comparableKey(b, "volume"));
+  });
+  test("runs differing only in volume-side fields (accounts) share a key on the volume axis, not the workers axis", () => {
+    const a = mk({ accounts: 100 }), b = mk({ accounts: 900 });
+    expect(comparableKey(a, "volume")).toBe(comparableKey(b, "volume"));
+    expect(comparableKey(a, "workers")).not.toBe(comparableKey(b, "workers"));
+  });
+  test("ledger_rows_end never enters a key; metrics on/off and shape do", () => {
+    expect(comparableKey(mk({ rows: 1 }), "workers")).toBe(comparableKey(mk({ rows: 99 }), "workers"));
+    expect(comparableKey(mk({ metricsOn: false }), "workers")).not.toBe(comparableKey(mk({}), "workers"));
+    const open = base(); open.params.shape = { open: { rate: 100 } };
+    expect(comparableKey(open, "volume")).not.toBe(comparableKey(base(), "volume"));
+  });
+});
+
+describe("intakeSeries", () => {
+  const zeros = (from: number, n: number): Array<[number, number]> => Array.from({ length: n }, (_, i) => [from + i, 0]);
+  test("drops zero stretches longer than 30 s and concatenates the rest on seconds of intake", () => {
+    const s: Array<[number, number]> = [[100, 5], [101, 6], ...zeros(102, 31), [133, 7], [134, 8]];
+    expect(intakeSeries(s)).toEqual([[0, 5], [1, 6], [2, 7], [3, 8]]);
+  });
+  test("keeps a zero stretch of exactly 30 s", () => {
+    const s: Array<[number, number]> = [[1, 5], ...zeros(2, 30), [32, 6]];
+    expect(intakeSeries(s)).toHaveLength(32);
+  });
+  test("drops a leading and a trailing idle stretch; a hole in the timestamps ends a stretch", () => {
+    expect(intakeSeries([...zeros(0, 40), [40, 9], ...zeros(41, 40)])).toEqual([[0, 9]]);
+    expect(intakeSeries([[1, 5], [100, 6]])).toEqual([[0, 5], [1, 6]]);
+  });
+  test("an empty series is empty", () => expect(intakeSeries([])).toEqual([]));
+});
+
+describe("ScatterChart", () => {
+  const pts = (xs: number[], group = "g") => xs.map((x, i) => ({ id: `r${i}`, label: `run${i}`, x, y: 100 * (i + 1), group }));
+  const left = (name: RegExp) => parseFloat(screen.getByRole("button", { name }).style.left);
+  const props = { title: "t", xLabel: "workers", yLabel: "median", format: (n: number) => String(n), selected: [] as string[], onSelect: () => {} };
+
+  test("workers sit on a log2 axis: 1, 2, 4 are evenly spaced", () => {
+    render(<ScatterChart {...props} xScale="log2" points={pts([1, 2, 4])} />);
+    const [a, b, c] = [left(/run0/), left(/run1/), left(/run2/)];
+    expect(b - a).toBeCloseTo(c - b, 3);
+    expect(b).toBeGreaterThan(a);
+  });
+  test("ledger rows sit on a linear axis: 10k, 20k, 40k are proportional", () => {
+    render(<ScatterChart {...props} xScale="linear" points={pts([10_000, 20_000, 40_000])} />);
+    const [a, b, c] = [left(/run0/), left(/run1/), left(/run2/)];
+    expect(c - b).toBeCloseTo(2 * (b - a), 3);
+  });
+  test("a group of two or more has a line; a group of one has none", () => {
+    const points = [...pts([1, 2], "A"), { id: "solo", label: "solo", x: 8, y: 50, group: "B" }];
+    const { container } = render(<ScatterChart {...props} xScale="log2" points={points} />);
+    expect(container.querySelectorAll("polyline")).toHaveLength(1);
+  });
+  test("dots are buttons with aria-labels; clicking calls onSelect with the run id", () => {
+    const seen: string[] = [];
+    render(<ScatterChart {...props} xScale="log2" points={pts([1, 2])} onSelect={(id) => seen.push(id)} />);
+    fireEvent.click(screen.getByRole("button", { name: /run1/ }));
+    expect(seen).toEqual(["r1"]);
+  });
+  test("a selected dot says so", () => {
+    render(<ScatterChart {...props} xScale="log2" points={pts([1, 2])} selected={["r0"]} />);
+    expect(screen.getByRole("button", { name: /run0/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: /run1/ }).getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("RunTable and the shared selection", () => {
+  const seed = () => historyStore.setState({
+    runs: [item("run-a"), item("run-b"), item("run-old")],
+    results: { "run-a": mk({ workers: 2, med: 1234 }), "run-b": mk({ workers: 4 }), "run-old": { params: { profile: "smoke" } } as unknown as Results },
+  });
+
+  test("rows join GET /runs with cached results", () => {
+    seed();
+    render(<RunTable />);
+    const row = screen.getByText("run-a").closest("tr")!;
+    expect(within(row).getByText("2")).toBeTruthy(); // workers
+    expect(within(row).getByText("1,234/s")).toBeTruthy();
+    expect(within(row).getByText("10,000")).toBeTruthy(); // ledger rows
+  });
+  test("a run without the ask 3 fields shows em dashes", () => {
+    seed();
+    render(<RunTable />);
+    const row = screen.getByText("run-old").closest("tr")!;
+    expect(within(row).getAllByText("—").length).toBeGreaterThanOrEqual(6);
+  });
+  test("the metrics column shows on and off", () => {
+    historyStore.setState({ runs: [item("run-a"), item("run-b")], results: { "run-a": mk({ metricsOn: true }), "run-b": mk({ metricsOn: false }) } });
+    render(<RunTable />);
+    expect(within(screen.getByText("run-a").closest("tr")!).getByText("on")).toBeTruthy();
+    expect(within(screen.getByText("run-b").closest("tr")!).getByText("off")).toBeTruthy();
+  });
+  test("the checkbox toggles the shared selection", () => {
+    seed();
+    render(<RunTable />);
+    fireEvent.click(screen.getByRole("checkbox", { name: /run-a/ }));
+    expect(historyStore.getState().selected).toEqual(["run-a"]);
+  });
+  test("each result links to its run (findings)", () => {
+    seed();
+    render(<RunTable />);
+    expect(screen.getAllByRole("link", { name: /passed/ })[0]!.getAttribute("href")).toContain("run=run-a");
+  });
+});
+
+describe("History", () => {
+  test("a dot and the table checkbox are one selection; left-out runs are counted and not charted", () => {
+    historyStore.setState({
+      runs: [item("run-a"), item("run-b"), item("run-old")],
+      results: { "run-a": mk({ workers: 2 }), "run-b": mk({ workers: 4 }), "run-old": { params: { profile: "smoke" } } as unknown as Results },
+    });
+    render(<History />);
+    expect(screen.getByText("1 runs left out (no comparison fields)")).toBeTruthy();
+    const dots = screen.getAllByRole("button", { name: /^run-a/ });
+    expect(dots).toHaveLength(2); // one per chart
+    expect(screen.queryAllByRole("button", { name: /^run-old/ })).toHaveLength(0);
+    fireEvent.click(dots[0]!);
+    expect((screen.getByRole("checkbox", { name: /run-a/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("checkbox", { name: /run-b/ }));
+    expect(historyStore.getState().selected).toEqual(["run-a", "run-b"]);
+  });
+  test("the metric pills change the charted metric", () => {
+    historyStore.setState({ runs: [item("run-a")], results: { "run-a": mk({}) } });
+    render(<History />);
+    fireEvent.click(screen.getByRole("button", { name: "p99 accept (ms)" }));
+    expect(historyStore.getState().metric).toBe("accept_p99_ms");
+  });
+});
+
+describe("Overlay", () => {
+  const sel = (ids: string[], results: Record<string, Results>) =>
+    historyStore.setState({ runs: ids.map((i) => item(i)), results, selected: ids });
+  test("draws one line per selected run, from full-volume seconds only", () => {
+    const idle = Array.from({ length: 40 }, (_, i) => [10 + i, 0] as [number, number]);
+    sel(["a", "b"], { a: mk({ series: [[1, 5], ...idle, [60, 7]] }), b: mk({ series: [[1, 1], [2, 2], [3, 3]] }) });
+    render(<Overlay />);
+    const call = uplotCalls.at(-1)!;
+    expect(call.data).toHaveLength(3); // x + two runs
+    expect(call.data[1]).toEqual([5, 7, null]);
+    expect(call.data[2]).toEqual([1, 2, 3]);
+    expect(call.opts.series).toHaveLength(3);
+  });
+  test("draws at most six runs", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    historyStore.setState({ runs: ids.map((i) => item(i)), results: Object.fromEntries(ids.map((i) => [i, mk({})])), selected: ids });
+    render(<Overlay />);
+    expect(uplotCalls.at(-1)!.data).toHaveLength(7);
+  });
+  test("nothing selected says so", () => {
+    render(<Overlay />);
+    expect(screen.getByText(/select runs/i)).toBeTruthy();
+  });
+});
+
+describe("the results cache", () => {
+  test("results(id) is fetched once per id across re-renders and re-selections", async () => {
+    const r = await fixture<Results>("runs-id-results.json");
+    const spy = spyOn(harness, "results").mockResolvedValue(r);
+    spyOn(harness, "runs").mockResolvedValue([item("x"), item("y")]);
+    const store = createHistoryStore({ runs: () => harness.runs(), results: (id) => harness.results(id) });
+    await store.getState().loadResults("x");
+    await Promise.all([store.getState().loadResults("x"), store.getState().loadResults("y")]);
+    store.getState().select("x"); store.getState().select("x"); store.getState().select("x");
+    await store.getState().loadResults("x");
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+  test("History fetches each ended run's results once even when rendered again", async () => {
+    const spy = spyOn(harness, "results").mockResolvedValue(mk({}));
+    spyOn(harness, "runs").mockResolvedValue([item("x"), item("y")]);
+    const { rerender, unmount } = render(<History />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    rerender(<History />);
+    unmount();
+    render(<History />);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    fireEvent.click(await screen.findByRole("checkbox", { name: /x/ }));
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+});

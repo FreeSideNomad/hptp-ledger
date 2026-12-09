@@ -10,6 +10,7 @@ import { LiveRun } from "./ui/live/LiveRun";
 import { startLiveWiring } from "./ui/live/wiring";
 import { ControlPanel } from "./ui/control/ControlPanel";
 import { runStore } from "./store/run";
+import { History } from "./ui/history/History";
 
 type Screen = "live" | "history";
 
@@ -21,7 +22,7 @@ function App() {
   return (
     <div className="app">
       <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "History")}</nav>
-      {screen === "live" ? <LiveRun panel={<ControlPanel />} /> : <p className="mono-muted">Run history arrives with Task 7.</p>}
+      {screen === "live" ? <LiveRun panel={<ControlPanel />} /> : <History />}
     </div>
   );
 }

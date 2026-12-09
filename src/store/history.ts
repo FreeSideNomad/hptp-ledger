@@ -56,5 +56,5 @@ export function createHistoryStore(deps: HistoryDeps) {
   }));
 }
 
-export const historyStore = createHistoryStore({ runs: harness.runs, results: harness.results });
+export const historyStore = createHistoryStore({ runs: () => harness.runs(), results: (id) => harness.results(id) });
 export const useHistory = <T,>(selector: (s: HistoryState) => T): T => useStore(historyStore, selector);
