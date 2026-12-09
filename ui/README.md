@@ -1,6 +1,7 @@
-# hptp-load-ui
+# ui: the load harness web UI
 
-A web UI for the hptp load harness (`hptp-load serve`, plan 10 of the research repository).
+A web UI for the load harness in `../harness` (`hptp-load serve`). It lives in hptp-ledger as
+`ui/`; every command below runs from this directory unless it says otherwise.
 It starts and stops runs, shows a live run, reads platform counters from Prometheus, and
 compares finished runs. It decides nothing about a run: the harness's checks and criteria
 stay in the harness.
@@ -27,9 +28,10 @@ upstream needs CORS. It refuses a request whose `Host` is not `127.0.0.1:5173` o
 Towards the harness it sets `Host` to the harness's own and does not forward `Origin`.
 Server-sent events are streamed through unbuffered.
 
-1. **`bun run dev`, against a live harness.** Start `hptp-load serve --addr 127.0.0.1:8090
-   --ui-origin http://127.0.0.1:5173` (and, for platform counters, the deployed stack with the
-   `metrics` profile), then `bun run dev`. Bun's HTML import bundles the app with hot reload.
+1. **`bun run dev`, against a live harness.** From the repository root, start `hptp-load serve
+   --addr 127.0.0.1:8090 --ui-origin http://127.0.0.1:5173` (the `harness` crate) and, for
+   platform counters, the deployed stack with the `metrics` profile
+   (`../deploy/stack/METRICS.md`); then, here, `bun run dev`. Bun's HTML import bundles the app with hot reload.
 2. **`bun run dev --replay <dir>`.** Serves a recorded session in place of both proxies; no harness
    or Prometheus needed. See "Recordings".
 3. **`bun run build`, then `bun run start`.** Serves `dist/` with the same proxies.
@@ -57,4 +59,5 @@ into `<dir>`, one JSON-lines file per kind. Use the UI as normal, then stop it w
   spacing from that first row has passed since the client connected;
 - a Prometheus query the same way as a plain request, matched on the `query` parameter.
 
-Hand-written fixtures, one per route of the control API, are in `test/fixtures/`.
+Hand-written fixtures, one per route of the control API, are in `test/fixtures/`; recordings of
+real runs go beside them in `test/fixtures/<profile>-<date>/`.

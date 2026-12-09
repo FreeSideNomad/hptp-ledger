@@ -2,3 +2,4 @@ target
 .git
 .superpowers
 **/mutants.out*
+ui

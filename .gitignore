@@ -1,3 +1,6 @@
 target/
 .superpowers/
 runs/
+ui/node_modules/
+ui/dist/
+ui/*.log
