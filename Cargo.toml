@@ -36,7 +36,8 @@ axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-rdkafka = "0.40"
+# tracing: librdkafka's log lines (KAFKA_DEBUG) reach the services' tracing output
+rdkafka = { version = "0.40", features = ["tracing"] }
 sha2 = "0.11"
 object_store = { version = "0.14", features = ["aws"] }
 bytes = "1"
