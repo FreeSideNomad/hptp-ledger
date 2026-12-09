@@ -1,0 +1,1 @@
+{"run_id":"20261209T101500-smoke","profile":"smoke","seed":42,"stack":"deployed","state":"passed","day":"2026-01-05","phase":"verify","started_at":"2026-12-09T10:15:00Z","ended_at":"2026-12-09T10:27:40Z","criteria":{"correctness":"passed","liveness":"passed","performance":"not_set"}}

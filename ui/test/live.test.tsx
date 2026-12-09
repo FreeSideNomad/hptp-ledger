@@ -1,0 +1,319 @@
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { cleanup, render, within } from "@testing-library/react";
+import { runStore } from "../src/store/run";
+import { promStore } from "../src/store/prom";
+import type { Snapshot } from "../src/api/types";
+import { baseSnapshot, baseStatus, promOff, promOn } from "./liveFixtures";
+import { edgeState } from "../src/ui/live/Edge";
+import { busyShare } from "../src/ui/live/WorkerTiles";
+import { lastValue } from "../src/ui/live/format";
+import { Diagram } from "../src/ui/live/Diagram";
+import { Kpis } from "../src/ui/live/Kpis";
+import { Findings } from "../src/ui/live/Findings";
+
+const uplotCalls: Array<{ opts: any; data: any[][] }> = [];
+mock.module("uplot", () => ({
+  default: class {
+    constructor(opts: any, data: any[][]) { uplotCalls.push({ opts, data }); }
+    setData(data: any[][]) { uplotCalls.push({ opts: null, data }); }
+    setSize() {}
+    destroy() {}
+  },
+}));
+const { RecentChart, chartData } = await import("../src/ui/live/RecentChart");
+
+beforeEach(async () => {
+  uplotCalls.length = 0;
+  runStore.setState({ runId: "r1", status: await baseStatus(), snapshots: [await baseSnapshot()], findings: [], streaming: true, error: null });
+  promStore.getState().set(promOn());
+});
+afterEach(() => { cleanup(); runStore.setState({ runId: null, status: null, snapshots: [], findings: [] }); promStore.getState().clear(); });
+
+describe("edgeState", () => {
+  test("null and zero are still", () => {
+    expect(edgeState(null).animated).toBe(false);
+    expect(edgeState(0).animated).toBe(false);
+  });
+  test("10/s and 10,000/s animate, the faster rate with the shorter duration", () => {
+    const slow = edgeState(10), fast = edgeState(10_000);
+    expect(slow.animated && fast.animated).toBe(true);
+    expect(slow.durationS).toBeCloseTo(2.1, 5);
+    expect(fast.durationS).toBeCloseTo(0.6, 5);
+    expect(fast.durationS).toBeLessThan(slow.durationS);
+  });
+  test("the duration is clamped to 0.25 s and 2.2 s", () => {
+    expect(edgeState(1e12).durationS).toBe(0.25);
+    expect(edgeState(0.01).durationS).toBe(2.2);
+  });
+});
+
+describe("busyShare", () => {
+  test("null is no share and not idle", () => expect(busyShare(null)).toEqual({ share: null, idle: false }));
+  test("below 0.05 is idle", () => {
+    expect(busyShare(0.03)).toEqual({ share: 0.03, idle: true });
+    expect(busyShare(0.05).idle).toBe(false);
+    expect(busyShare(0.8)).toEqual({ share: 0.8, idle: false });
+  });
+});
+
+describe("Diagram", () => {
+  const names = [
+    "hptp-load driver", "intake API", "pgmq queue", "intake workers", "day rolls", "PostgreSQL", "Debezium",
+    "Kafka events", "archiver", "MinIO archive bucket", "GL", "GL schema + bucket", "read store", "MongoDB",
+    "reconciliation", "reports bucket", "harness observe",
+  ];
+  test("every node of the spec's table is a labelled region", () => {
+    const { getByRole } = render(<Diagram />);
+    for (const n of names) expect(getByRole("region", { name: n }), n).toBeTruthy();
+  });
+  test("nodes carry the names hptp-ledger gives them", () => {
+    const { getAllByText } = render(<Diagram />);
+    for (const t of ["ledger_commands", "ledger-outbox", "account", "ledger_entry", "command_outcome", "hptp-archiver", "hptp-gl", "hptp-readstore", "hptp-recon", "accounts", "postings", "rejections", "position_history"])
+      expect(getAllByText(t, { exact: false }).length, t).toBeGreaterThan(0);
+    expect(getAllByText("events").length).toBeGreaterThan(0);
+  });
+  test("there is no outbox row on PostgreSQL", () => {
+    const pg = within(render(<Diagram />).getByRole("region", { name: "PostgreSQL" }));
+    expect(pg.queryByText("outbox")).toBeNull();
+  });
+  test("the worker block has one tile per worker label, with commands/s, p99 and the busy bar", () => {
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    for (const n of [1, 2, 3, 4]) {
+      const tile = within(w.getByRole("group", { name: `worker ${n}` }));
+      expect(tile.getByText(`${200 + n}/s`)).toBeTruthy();
+      expect(tile.getByText(`p99 ${4 * n} ms`)).toBeTruthy();
+      expect(tile.getByRole("meter")).toBeTruthy();
+    }
+    expect(w.queryByRole("group", { name: "worker 5" })).toBeNull();
+  });
+  test("a worker tile follows the worker label, however many there are", () => {
+    const v = promOn();
+    v["workers.commands_per_s"] = [1, 2, 3, 4, 5, 6].map((n) => ({ labels: { worker: String(n) }, value: 10 }));
+    promStore.getState().set(v);
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getAllByRole("group").length).toBe(6);
+  });
+  test("a busy share below 0.05 is labelled idle in words", () => {
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(within(w.getByRole("group", { name: "worker 3" })).getByText("idle")).toBeTruthy();
+    expect(within(w.getByRole("group", { name: "worker 1" })).queryByText("idle")).toBeNull();
+  });
+  test("every edge svg is aria-hidden", () => {
+    const { container } = render(<Diagram />);
+    const svgs = container.querySelectorAll("svg");
+    expect(svgs.length).toBeGreaterThan(10);
+    for (const s of svgs) expect(s.getAttribute("aria-hidden")).toBe("true");
+  });
+  test("edges animate with the rate: still at zero, faster at a higher rate", () => {
+    const v = promOn();
+    v["kafka.in_per_s"] = [{ labels: {}, value: 0 }];
+    promStore.getState().set(v);
+    const { container } = render(<Diagram />);
+    const flows = [...container.querySelectorAll<SVGPathElement>("path.flow")];
+    expect(flows.length).toBeGreaterThan(10);
+    expect(container.querySelectorAll("path.flow.paused").length).toBeGreaterThan(0);
+    expect(container.querySelectorAll("path.flow:not(.paused)").length).toBeGreaterThan(0);
+  });
+  test("with every Prometheus value null the Prometheus-fed counters show a dash and 'metrics off'; the harness's own stay", () => {
+    promStore.getState().set(promOff());
+    const { getByRole, getAllByText } = render(<Diagram />);
+    expect(getAllByText("metrics off").length).toBeGreaterThanOrEqual(6);
+    const intake = within(getByRole("region", { name: "intake API" }));
+    expect(intake.getByText("metrics off")).toBeTruthy();
+    expect(intake.getAllByText("—").length).toBeGreaterThan(0);
+    const queue = within(getByRole("region", { name: "pgmq queue" }));
+    expect(queue.getByText("118")).toBeTruthy();
+    expect(queue.queryByText("metrics off")).toBeNull();
+    expect(within(getByRole("region", { name: "archiver" })).getByText("9")).toBeTruthy();
+    expect(within(getByRole("region", { name: "GL" })).getByText("17")).toBeTruthy();
+    expect(within(getByRole("region", { name: "read store" })).getByText("42")).toBeTruthy();
+    const recon = within(getByRole("region", { name: "reconciliation" }));
+    expect(recon.getByText("4.5 s")).toBeTruthy();
+    const obs = within(getByRole("region", { name: "harness observe" }));
+    expect(obs.getByText("1")).toBeTruthy();
+    const driver = within(getByRole("region", { name: "hptp-load driver" }));
+    expect(driver.getByText("841")).toBeTruthy();
+    expect(driver.getByText("14.2 ms")).toBeTruthy();
+  });
+  test("with metrics off the workers node reads x dash, not x 0", () => {
+    promStore.getState().set(promOff());
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("intake workers × —")).toBeTruthy();
+    expect(w.queryByText("intake workers × 0")).toBeNull();
+  });
+  test("with metrics on the workers node counts the workers", () => {
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("intake workers × 4")).toBeTruthy();
+  });
+  test("an animated edge carries the animationDuration of edgeState for its rate", async () => {
+    const snap = await baseSnapshot();
+    const rate = lastValue(snap.throughput.accepted_per_s);
+    expect(rate).not.toBeNull();
+    const { container } = render(<Diagram />);
+    const edge = container.querySelector<SVGPathElement>('path.flow[d="M210 90 L250 90"]')!;
+    expect(edge.classList.contains("paused")).toBe(false);
+    expect(edge.style.animationDuration).toBe(`${edgeState(rate).durationS.toFixed(2)}s`);
+  });
+  test("with metrics on there is no 'metrics off'", () => {
+    const { queryAllByText } = render(<Diagram />);
+    expect(queryAllByText("metrics off").length).toBe(0);
+  });
+  test("the reconciliation node shows output lag and harness observe shows findings", () => {
+    const { getByRole } = render(<Diagram />);
+    const recon = within(getByRole("region", { name: "reconciliation" }));
+    expect(recon.getByText("output lag report")).toBeTruthy();
+    const obs = within(getByRole("region", { name: "harness observe" }));
+    expect(obs.getByText("expected")).toBeTruthy();
+    expect(obs.getByText("unexpected")).toBeTruthy();
+  });
+  test("day rolls show rolls/s by catch_up and command", () => {
+    const rolls = within(render(<Diagram />).getByRole("region", { name: "day rolls" }));
+    expect(rolls.getByText("catch_up")).toBeTruthy();
+    expect(rolls.getByText("command")).toBeTruthy();
+  });
+});
+
+describe("Kpis", () => {
+  const tiles = ["published/s", "accepted/s", "p99 accept", "p99 publish", "queue depth", "max consumer lag", "day"];
+  test("seven tiles, each names its source", () => {
+    const { getByRole } = render(<Kpis />);
+    for (const t of tiles) {
+      const tile = within(getByRole("region", { name: `KPI ${t}` }));
+      expect(tile.getByText(/^source: /), t).toBeTruthy();
+    }
+  });
+  test("p99 values come from Snapshot.latency_ms", async () => {
+    const { getByRole } = render(<Kpis />);
+    expect(within(getByRole("region", { name: "KPI p99 accept" })).getByText("14.2 ms")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI p99 publish" })).getByText("130.8 ms")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI queue depth" })).getByText("118")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI max consumer lag" })).getByText("42")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI published/s" })).getByText("830")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI day" })).getByText("2026-01-02")).toBeTruthy();
+  });
+  test("no snapshot yet shows dashes", () => {
+    runStore.setState({ snapshots: [] });
+    const { getByRole } = render(<Kpis />);
+    expect(within(getByRole("region", { name: "KPI p99 accept" })).getByText("—")).toBeTruthy();
+  });
+});
+
+describe("lastValue", () => {
+  test("the last value of a series, null when empty or missing", () => {
+    expect(lastValue([[1, 5], [2, 7]])).toBe(7);
+    expect(lastValue([])).toBeNull();
+    expect(lastValue(undefined)).toBeNull();
+  });
+});
+
+describe("chartData gaps", () => {
+  const snapAt = (b: Snapshot, t: number, v: number): Snapshot => ({ ...b, at: t, throughput: { ...b.throughput, published_per_s: [[t, v]] }, queue: { depth: v, parked: 0 } });
+  test("seconds with no snapshot become a null point, so uPlot draws a gap", async () => {
+    const b = await baseSnapshot();
+    const [xs, pub, depth] = chartData([snapAt(b, 100, 1), snapAt(b, 101, 2), snapAt(b, 110, 3)]);
+    expect(xs).toEqual([100, 101, 102, 110]);
+    expect(pub).toEqual([1, 2, null, 3]);
+    expect(depth).toEqual([1, 2, null, 3]);
+  });
+  test("a gap of 2 s or less is not a gap", async () => {
+    const b = await baseSnapshot();
+    const [xs, pub] = chartData([snapAt(b, 100, 1), snapAt(b, 102, 2)]);
+    expect(xs).toEqual([100, 102]);
+    expect(pub).toEqual([1, 2]);
+  });
+});
+
+describe("RecentChart", () => {
+  test("it draws the last 300 s of published/s and queue depth", async () => {
+    const base = await baseSnapshot();
+    const snaps: Snapshot[] = Array.from({ length: 305 }, (_, i) => ({
+      ...base, at: 1000 + i,
+      throughput: { ...base.throughput, published_per_s: [[1000 + i, 10 + i]] },
+      queue: { depth: i * 2, parked: 0 },
+    }));
+    runStore.setState({ snapshots: snaps.slice(-300) });
+    render(<RecentChart />);
+    const first = uplotCalls[0]!;
+    const [xs, pub, depth] = first.data as number[][];
+    expect(xs!.length).toBe(300);
+    expect(xs![0]).toBe(1005);
+    expect(xs!.at(-1)).toBe(1304);
+    expect(pub![0]).toBe(15);
+    expect(pub!.at(-1)).toBe(314);
+    expect(depth!.at(-1)).toBe(608);
+  });
+  test("a new snapshot goes through setData, not a new chart", async () => {
+    render(<RecentChart />);
+    const n = uplotCalls.length;
+    const { act } = await import("@testing-library/react");
+    act(() => { runStore.getState().push({ ...runStore.getState().snapshots[0]!, at: 1765275400 }); });
+    expect(uplotCalls.slice(n).every((c) => c.opts === null)).toBe(true);
+    expect(uplotCalls.length).toBeGreaterThan(n);
+  });
+});
+
+describe("Findings", () => {
+  test("counts, and the unexpected ones listed", () => {
+    runStore.setState({ findings: [
+      { check: "V3", detail: "posting missing from read store", expected: false, account: 7 },
+      { check: "liveness", detail: "reader paused", expected: true },
+    ] });
+    const { getByText, queryByText } = render(<Findings />);
+    expect(getByText(/posting missing from read store/)).toBeTruthy();
+    expect(queryByText(/reader paused/)).toBeNull();
+    expect(getByText("expected 1")).toBeTruthy();
+    expect(getByText("unexpected 1")).toBeTruthy();
+  });
+});
+
+describe("Findings display of numeric transit and account", () => {
+  test("transit 0 and account 0 are shown", () => {
+    runStore.setState({ findings: [{ check: "V2", transit: 0, account: 0, detail: "off by one", expected: false }] });
+    const { getByText } = render(<Findings />);
+    expect(getByText(/V2 transit 0 account 0: off by one/)).toBeTruthy();
+  });
+});
+
+describe("Debezium events/s", () => {
+  test("the node shows the rate of events seen", () => {
+    const v = promOn();
+    v["debezium.events_per_s"] = [{ labels: {}, value: 830 }];
+    promStore.getState().set(v);
+    const deb = within(render(<Diagram />).getByRole("region", { name: "Debezium" }));
+    expect(deb.getByText("events/s")).toBeTruthy();
+    expect(deb.getByText("830/s")).toBeTruthy();
+  });
+});
+
+describe("Header when the stream is lost", () => {
+  test("shows the error with a Reconnect that follows the run again", async () => {
+    const { Header } = await import("../src/ui/live/LiveRun");
+    const follow = mock((_id: string) => {});
+    runStore.setState({ error: new Error("stream_closed"), streaming: false, follow });
+    const { getByText, getByRole } = render(<Header />);
+    expect(getByText(/stream lost: stream_closed/)).toBeTruthy();
+    const { fireEvent } = await import("@testing-library/react");
+    fireEvent.click(getByRole("button", { name: /reconnect/i }));
+    expect(follow).toHaveBeenCalledWith("r1");
+  });
+  test("no error, no banner", async () => {
+    const { Header } = await import("../src/ui/live/LiveRun");
+    const { queryByText } = render(<Header />);
+    expect(queryByText(/stream lost/)).toBeNull();
+  });
+});
+
+describe("live wiring", () => {
+  test("a findings failure does not drop the status", async () => {
+    const { harness } = await import("../src/api/harness");
+    const { startLiveWiring } = await import("../src/ui/live/wiring");
+    const st = { ...(await baseStatus()), state: "draining" as const };
+    const a = spyOn(harness, "status").mockResolvedValue(st);
+    const b = spyOn(harness, "findings").mockRejectedValue(new Error("boom"));
+    runStore.setState({ status: null });
+    const stop = startLiveWiring();
+    await new Promise((r) => setTimeout(r, 20));
+    stop(); a.mockRestore(); b.mockRestore();
+    expect(runStore.getState().status?.state).toBe("draining");
+  });
+});

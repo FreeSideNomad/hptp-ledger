@@ -1,0 +1,60 @@
+# hptp-load-ui
+
+A web UI for the hptp load harness (`hptp-load serve`, plan 10 of the research repository).
+It starts and stops runs, shows a live run, reads platform counters from Prometheus, and
+compares finished runs. It decides nothing about a run: the harness's checks and criteria
+stay in the harness.
+
+Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow plan 10's
+"The control API" at research commit 94a4845 (see `src/api/types.ts`).
+
+## Setup
+
+```sh
+bun install
+bun test            # unit tests, happy-dom
+bun run typecheck   # tsc --noEmit
+bun run build       # writes dist/
+```
+
+## Three ways to run it
+
+The UI server listens on `127.0.0.1:5173` only. It proxies `/harness/*` to the harness
+(`HARNESS_URL`, default `http://127.0.0.1:8090`, prefix stripped) and `/prom/*` to Prometheus
+(`PROM_URL`, default `http://127.0.0.1:9090`), so the browser has one origin and neither
+upstream needs CORS. It refuses a request whose `Host` is not `127.0.0.1:5173` or
+`localhost:5173` (`403 bad_host`) and a `POST` with a foreign `Origin` (`403 bad_origin`).
+Towards the harness it sets `Host` to the harness's own and does not forward `Origin`.
+Server-sent events are streamed through unbuffered.
+
+1. **`bun run dev`, against a live harness.** Start `hptp-load serve --addr 127.0.0.1:8090
+   --ui-origin http://127.0.0.1:5173` (and, for platform counters, the deployed stack with the
+   `metrics` profile), then `bun run dev`. Bun's HTML import bundles the app with hot reload.
+2. **`bun run dev --replay <dir>`.** Serves a recorded session in place of both proxies; no harness
+   or Prometheus needed. See "Recordings".
+3. **`bun run build`, then `bun run start`.** Serves `dist/` with the same proxies.
+
+## Recordings
+
+`bun run record --out <dir>` runs the server with its proxies and writes what passes through
+into `<dir>`, one JSON-lines file per kind. Use the UI as normal, then stop it with Ctrl-C.
+`t_ms` is milliseconds since the recording started.
+
+| File | One line per | Fields |
+|---|---|---|
+| `harness.jsonl` | plain (non-stream) harness answer | `{t_ms, method, path, status, body}`; `path` is the harness path with its query string, `body` the parsed JSON (or text) |
+| `stream.jsonl` | SSE event of `/runs/{id}/metrics/stream` | `{t_ms, run, event, data}`; `run` is the run id the stream belongs to, `data` the parsed JSON |
+| `prom.jsonl` | Prometheus instant query | `{t_ms, query, body}`; `body` is Prometheus's JSON answer |
+
+`--replay <dir>` answers:
+
+- a plain harness request with the **latest recorded answer for the same method and path whose
+  `t_ms` is at or before the elapsed time** (the clock starts at the first request); before the
+  first recorded answer's time, the first one. Unrecorded requests get `404 not_recorded`, so a
+  `POST` (start, stop, reset) only works if it was recorded;
+- the metrics stream of a run id by replaying only that run's rows of `stream.jsonl` (rows without
+  a `run` belong to every run), rebased to that run's first row: each is sent when its `t_ms`
+  spacing from that first row has passed since the client connected;
+- a Prometheus query the same way as a plain request, matched on the `query` parameter.
+
+Hand-written fixtures, one per route of the control API, are in `test/fixtures/`.

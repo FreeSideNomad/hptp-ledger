@@ -1,0 +1,1 @@
+{"profile":"smoke","seed":42,"overrides":{"workers":4,"accounts":500,"commands_per_day":20,"shape":{"closed":{"c":16}}}}

@@ -1,0 +1,278 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { createStore } from "zustand";
+import { HarnessError } from "../src/api/harness";
+import type { Profile, RunListItem, StackState, Status } from "../src/api/types";
+import { ControlPanel, type ControlApi } from "../src/ui/control/ControlPanel";
+import { createRunStore } from "../src/store/run";
+import { fixture } from "./fixtures";
+
+let profiles: Profile[], status: Status, stackAns: StackState;
+let api: { [K in keyof ControlApi]: ReturnType<typeof mock> };
+let store: ReturnType<typeof createRunStore>;
+let followed: string[];
+
+beforeEach(async () => {
+  profiles = await fixture<Profile[]>("profiles.json");
+  status = await fixture<Status>("runs-id.json");
+  stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null };
+  followed = [];
+  api = {
+    profiles: mock(async () => profiles),
+    runs: mock(async (): Promise<RunListItem[]> => []),
+    stack: mock(async () => stackAns),
+    resetStack: mock(async () => { stackAns = { ...stackAns, fresh: false, reset: { state: "running", step: "down -v" } }; }),
+    start: mock(async () => "run-new"),
+    stop: mock(async () => ({ ...status, state: "draining" } as Status)),
+  };
+  store = createRunStore({ stream: () => ({ close() {}, closed: false, done: Promise.resolve() }) });
+  const follow = store.getState().follow;
+  store.setState({ follow: (id: string) => { followed.push(id); follow(id); } });
+});
+afterEach(cleanup);
+
+const mount = async () => {
+  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} pollMs={20} />);
+  await waitFor(() => expect(api.profiles).toHaveBeenCalled());
+  await r.findByRole("button", { name: "smoke" });
+  return r;
+};
+const runningNow = () => store.setState({ runId: "r1", status: { ...status, state: "running" } });
+
+describe("ControlPanel start", () => {
+  test("Start sends the chosen profile and the overrides that were set, and follows the run", async () => {
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: "throughput" }));
+    fireEvent.click(within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "8" }));
+    fireEvent.click(within(r.getByRole("group", { name: "accounts" })).getByRole("button", { name: "10k" }));
+    fireEvent.click(within(r.getByRole("group", { name: "commands per account per day" })).getByRole("button", { name: "20" }));
+    fireEvent.click(r.getByRole("button", { name: "open loop" }));
+    fireEvent.click(within(r.getByRole("group", { name: "rate" })).getByRole("button", { name: "20k" }));
+    fireEvent.change(r.getByLabelText("seed"), { target: { value: "42" } });
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    expect(api.start.mock.calls[0]).toEqual(["throughput", 42, { workers: 8, accounts: 10_000, commands_per_day: 20, shape: { open: { rate: 20_000 } } }]);
+    await waitFor(() => expect(followed).toEqual(["run-new"]));
+    expect(store.getState().runId).toBe("run-new");
+  });
+  test("closed loop sends C", async () => {
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: "closed loop" }));
+    fireEvent.click(within(r.getByRole("group", { name: "C" })).getByRole("button", { name: "512" }));
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, { shape: { closed: { c: 512 } } }]);
+  });
+  test("unset overrides send nothing", async () => {
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, undefined]);
+  });
+  test("clicking a chosen pill again unsets it", async () => {
+    const r = await mount();
+    const w = within(r.getByRole("group", { name: "workers" }));
+    fireEvent.click(w.getByRole("button", { name: "4" }));
+    expect(w.getByRole("button", { name: "4" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(w.getByRole("button", { name: "4" }));
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]![2]).toBeUndefined();
+  });
+  test("the profile's accounts show on the accounts row, the rest say profile", async () => {
+    const r = await mount();
+    expect(within(r.getByRole("group", { name: "accounts" })).getByText(/profile: 200/)).toBeTruthy();
+    expect(within(r.getByRole("group", { name: "workers" })).getByText(/profile/)).toBeTruthy();
+  });
+});
+
+describe("ControlPanel errors", () => {
+  test("409 run_active says a run is going and links to it", async () => {
+    api.start = mock(async () => { throw new HarnessError("run_active", "a run is active", 409); });
+    api.runs = mock(async (): Promise<RunListItem[]> => [
+      { run_id: "old", profile: "smoke", state: "passed", started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T00:05:00Z" },
+      { run_id: "live-1", profile: "smoke", state: "running", started_at: "2026-01-01T01:00:00Z" },
+    ]);
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/a run is going/i)).toBeTruthy();
+    const link = await r.findByRole("link", { name: /live-1/ });
+    expect(link.getAttribute("href")).toBe("?run=live-1");
+    fireEvent.click(link);
+    expect(followed).toEqual(["live-1"]);
+  });
+  test("409 stack_not_fresh shows the reasons and the Reset", async () => {
+    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null };
+    api.start = mock(async () => {
+      stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 1204 rows", "topic events has 1204 records"], reset: null };
+      throw new HarnessError("stack_not_fresh", "the stack is not fresh", 409);
+    });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/ledger_entry has 1204 rows/)).toBeTruthy();
+    expect(r.getByText(/topic events has 1204 records/)).toBeTruthy();
+    expect(r.getByText(/the stack is not fresh/)).toBeTruthy();
+    expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+  test("409 stack_not_fresh in the fallback shows the command", async () => {
+    api.stack = mock(async () => { throw new HarnessError("http_404", "HTTP 404", 404); });
+    api.start = mock(async () => { throw new HarnessError("stack_not_fresh", "the stack is not fresh: 5 rows", 409); });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/the stack is not fresh: 5 rows/)).toBeTruthy();
+    expect(r.getByText(/docker compose -f deploy\/stack\/compose\.yaml down -v/)).toBeTruthy();
+    expect(r.queryByRole("button", { name: /reset stack/i })).toBeNull();
+  });
+  test("400 bad_override shows the message", async () => {
+    api.start = mock(async () => { throw new HarnessError("bad_override", "workers out of range", 400); });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/workers out of range/)).toBeTruthy();
+  });
+});
+
+describe("ControlPanel during a run", () => {
+  test("pills and seed are disabled, Stop shows instead of Start, and Stop posts the run id", async () => {
+    const r = await mount();
+    act(() => runningNow());
+    expect(r.queryByRole("button", { name: /start run/i })).toBeNull();
+    for (const b of within(r.getByRole("group", { name: "workers" })).getAllByRole("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
+    expect((r.getByRole("button", { name: "smoke" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((r.getByLabelText("seed") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(r.getByRole("button", { name: /stop/i }));
+    await waitFor(() => expect(api.stop).toHaveBeenCalledWith("r1"));
+  });
+  test("a followed run whose status never arrives locks the panel only while the stream has no error", async () => {
+    const r = await mount();
+    act(() => { store.setState({ runId: "bad", status: null, error: null }); });
+    expect(r.queryByRole("button", { name: /start run/i })).toBeNull();
+    act(() => { store.setState({ error: new Error("stream_closed") }); });
+    expect(r.getByRole("button", { name: /start run/i })).toBeTruthy();
+  });
+  test("after ended Start comes back and the pills unlock", async () => {
+    const r = await mount();
+    act(() => runningNow());
+    act(() => store.setState({ status: { ...status, state: "passed", ended_at: "2026-01-01T00:05:00Z" } }));
+    expect(r.getByRole("button", { name: /start run/i })).toBeTruthy();
+    expect(r.queryByRole("button", { name: /stop/i })).toBeNull();
+    expect((within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "4" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+  test("Reset is disabled while a run is not ended, enabled after", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null };
+    const r = await mount();
+    const btn = () => r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement;
+    await waitFor(() => expect(btn().disabled).toBe(false));
+    act(() => runningNow());
+    expect(btn().disabled).toBe(true);
+    act(() => store.setState({ status: { ...status, state: "stopped" } }));
+    expect(btn().disabled).toBe(false);
+  });
+  test("Reset posts, and its progress shows from GET /stack", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null };
+    const r = await mount();
+    await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
+    await waitFor(() => expect(api.resetStack).toHaveBeenCalled());
+    expect(await r.findByText(/down -v/)).toBeTruthy();
+    expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("ControlPanel reset polling and seed", () => {
+  test("a reset that GET /stack does not show yet is looked at once more after 1 s", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null };
+    api.resetStack = mock(async () => {});
+    const r = await mount();
+    await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
+    const before = api.stack.mock.calls.length;
+    fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
+    await waitFor(() => expect(api.stack.mock.calls.length).toBe(before + 1));
+    stackAns = { ...stackAns, reset: { state: "running", step: "down -v" } };
+    expect(await r.findByText(/down -v/, undefined, { timeout: 2000 })).toBeTruthy();
+    expect(api.stack.mock.calls.length).toBeGreaterThanOrEqual(before + 2);
+  });
+  test("polling goes on through a failed poll and stops when the reset is done", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    let n = 0;
+    api.stack = mock(async () => {
+      n++;
+      if (n === 2) throw new HarnessError("http_500", "HTTP 500", 500);
+      if (n >= 4) return { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "healthy" } } as StackState;
+      return stackAns;
+    });
+    const r = await mount();
+    expect(await r.findByText(/reset done: healthy/)).toBeTruthy();
+    const calls = api.stack.mock.calls.length;
+    expect(calls).toBeGreaterThanOrEqual(4);
+    await new Promise((res) => setTimeout(res, 100));
+    expect(api.stack.mock.calls.length).toBe(calls);
+  });
+  test("polling stops on unmount", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    const r = await mount();
+    await waitFor(() => expect(api.stack.mock.calls.length).toBeGreaterThan(2));
+    r.unmount();
+    const calls = api.stack.mock.calls.length;
+    await new Promise((res) => setTimeout(res, 100));
+    expect(api.stack.mock.calls.length).toBe(calls);
+  });
+  test("a non-404 stack failure shows its text in the stack box", async () => {
+    api.stack = mock(async () => { throw new HarnessError("http_500", "HTTP 500", 500); });
+    const r = await mount();
+    expect(await r.findByText(/stack state unavailable: HTTP 500/)).toBeTruthy();
+  });
+  test("an invalid seed shows a reason and disables Start; a valid one does not", async () => {
+    const r = await mount();
+    const start = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
+    for (const bad of ["-1", "1.5", "abc", "1e3", "9007199254740992"]) {
+      fireEvent.change(r.getByLabelText("seed"), { target: { value: bad } });
+      expect(start().disabled, bad).toBe(true);
+      expect(r.getByRole("alert").textContent).toMatch(/seed must be a whole number/);
+    }
+    fireEvent.change(r.getByLabelText("seed"), { target: { value: "9007199254740991" } });
+    expect(start().disabled).toBe(false);
+    expect(r.queryByRole("alert")).toBeNull();
+    expect(r.getByText(/larger u64 seeds are not supported/)).toBeTruthy();
+  });
+});
+
+describe("ControlPanel criteria", () => {
+  test("the three criteria of the status", async () => {
+    const r = await mount();
+    act(() => store.setState({ runId: "r1", status: { ...status, state: "verifying", criteria: { correctness: "passed", liveness: "pending", performance: "not_set" } } }));
+    const c = within(r.getByRole("group", { name: "criteria" }));
+    expect(c.getByText("correctness").parentElement!.textContent).toMatch(/passed/);
+    expect(c.getByText("liveness").parentElement!.textContent).toMatch(/pending/);
+    expect(c.getByText("performance").parentElement!.textContent).toMatch(/not set/);
+  });
+  test("no run shows them pending", async () => {
+    const r = await mount();
+    expect(within(r.getByRole("group", { name: "criteria" })).getAllByText("—").length).toBe(3);
+  });
+});
+
+describe("ControlPanel fallback (GET /stack answers 404)", () => {
+  beforeEach(() => { api.stack = mock(async () => { throw new HarnessError("http_404", "HTTP 404", 404); }); });
+  test("the pills are read-only values with the ask-1 note, and the compose command shows", async () => {
+    const r = await mount();
+    await r.findByText(/overrides need plan 10 ask 1/);
+    expect(r.queryByRole("group", { name: "workers" })).toBeNull();
+    expect(r.getByText(/200/)).toBeTruthy();
+    expect(r.getByText(/docker compose -f deploy\/stack\/compose\.yaml down -v && .*up -d/)).toBeTruthy();
+    expect(r.queryByRole("button", { name: /reset stack/i })).toBeNull();
+  });
+  test("Start sends the profile and no overrides", async () => {
+    const r = await mount();
+    await r.findByText(/overrides need plan 10 ask 1/);
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, undefined]);
+  });
+  test("a non-404 stack failure is not the fallback", async () => {
+    api.stack = mock(async () => { throw new HarnessError("http_500", "HTTP 500", 500); });
+    const r = await mount();
+    await waitFor(() => expect(api.stack).toHaveBeenCalled());
+    expect(r.queryByText(/overrides need plan 10 ask 1/)).toBeNull();
+    expect(r.getByRole("group", { name: "workers" })).toBeTruthy();
+  });
+});
