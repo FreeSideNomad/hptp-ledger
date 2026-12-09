@@ -1,7 +1,5 @@
 import { useRun } from "../../store/run";
-import { DASH, fmt, fmtMs } from "./format";
-
-export const lastValue = (s: Array<[number, number]> | undefined): number | null => s?.at(-1)?.[1] ?? null;
+import { DASH, fmt, fmtMs, lastValue } from "./format";
 
 function Tile({ label, value, color, source }: { label: string; value: string; color: string; source: string }) {
   return (

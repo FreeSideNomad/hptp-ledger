@@ -25,6 +25,9 @@ export const fmtBytes = (n: number | null | undefined): string => {
   return `${i === 0 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
 };
 
+/** The newest value of a per-second series; null when it is empty or missing. */
+export const lastValue = (s: Array<[number, number]> | undefined): number | null => s?.at(-1)?.[1] ?? null;
+
 export type Samples = Sample[] | null | undefined;
 /** The sum of a query's samples; null when the query failed or has not answered. */
 export const sum = (s: Samples): number | null => (s ? s.reduce((a, x) => a + x.value, 0) : null);

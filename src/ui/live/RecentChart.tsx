@@ -7,13 +7,21 @@ import { fmt } from "./format";
 
 const epoch = (at: number | string): number => (typeof at === "number" ? at : Date.parse(at) / 1000);
 
-/** [seconds, published/s, queue depth] for the stored snapshots, one point per second. */
-export function chartData(snaps: Snapshot[]): [number[], number[], number[]] {
-  const xs: number[] = [], pub: number[] = [], depth: number[] = [];
+/** A gap of more than this many seconds between two snapshots is drawn as a gap. */
+const GAP_S = 2;
+
+/**
+ * [seconds, published/s, queue depth] for the stored snapshots, one point per second. Where more
+ * than 2 s pass between two snapshots a null point follows the earlier one, so uPlot draws a gap.
+ */
+export function chartData(snaps: Snapshot[]): [number[], Array<number | null>, Array<number | null>] {
+  const xs: number[] = [], pub: Array<number | null> = [], depth: Array<number | null> = [];
   for (const s of snaps) {
     const p = s.throughput.published_per_s.at(-1);
     const x = p ? p[0] : epoch(s.at);
-    if (xs.length > 0 && x <= xs[xs.length - 1]!) continue; // one point per second, in order
+    const prev = xs[xs.length - 1];
+    if (prev !== undefined && x <= prev) continue; // one point per second, in order
+    if (prev !== undefined && x - prev > GAP_S) { xs.push(prev + 1); pub.push(null); depth.push(null); }
     xs.push(x); pub.push(p ? p[1] : 0); depth.push(s.queue.depth);
   }
   return [xs, pub, depth];
@@ -63,7 +71,7 @@ export function RecentChart() {
     <section className="card chart-card" aria-label="Recent throughput">
       <div className="cap"><span>published/s and queue depth (last 300 s)</span><span style={{ color: "var(--text-cyan)" }}>{last === undefined ? "—" : fmt(last)}</span></div>
       <div ref={host} role="img" aria-label="published per second and queue depth over the last 300 seconds" />
-      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Gaps are the day barriers.</div>
+      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Gaps are seconds with no snapshot.</div>
     </section>
   );
 }

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, render, within } from "@testing-library/react";
-import { QUERIES, keyOf } from "../src/prom/queries";
 import { runStore } from "../src/store/run";
 import { promStore } from "../src/store/prom";
 import type { Snapshot } from "../src/api/types";
 import { baseSnapshot, baseStatus, promOff, promOn } from "./liveFixtures";
 import { edgeState } from "../src/ui/live/Edge";
 import { busyShare } from "../src/ui/live/WorkerTiles";
+import { lastValue } from "../src/ui/live/format";
 import { Diagram } from "../src/ui/live/Diagram";
 import { Kpis } from "../src/ui/live/Kpis";
 import { Findings } from "../src/ui/live/Findings";
@@ -20,7 +20,7 @@ mock.module("uplot", () => ({
     destroy() {}
   },
 }));
-const { RecentChart } = await import("../src/ui/live/RecentChart");
+const { RecentChart, chartData } = await import("../src/ui/live/RecentChart");
 
 beforeEach(async () => {
   uplotCalls.length = 0;
@@ -115,8 +115,6 @@ describe("Diagram", () => {
     expect(container.querySelectorAll("path.flow:not(.paused)").length).toBeGreaterThan(0);
   });
   test("with every Prometheus value null the Prometheus-fed counters show a dash and 'metrics off'; the harness's own stay", () => {
-    const off: Record<string, null> = {};
-    for (const q of QUERIES) off[keyOf(q)] = null;
     promStore.getState().set(promOff());
     const { getByRole, getAllByText } = render(<Diagram />);
     expect(getAllByText("metrics off").length).toBeGreaterThanOrEqual(6);
@@ -136,7 +134,25 @@ describe("Diagram", () => {
     const driver = within(getByRole("region", { name: "hptp-load driver" }));
     expect(driver.getByText("841")).toBeTruthy();
     expect(driver.getByText("14.2 ms")).toBeTruthy();
-    expect(off).toBeTruthy();
+  });
+  test("with metrics off the workers node reads x dash, not x 0", () => {
+    promStore.getState().set(promOff());
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("intake workers × —")).toBeTruthy();
+    expect(w.queryByText("intake workers × 0")).toBeNull();
+  });
+  test("with metrics on the workers node counts the workers", () => {
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("intake workers × 4")).toBeTruthy();
+  });
+  test("an animated edge carries the animationDuration of edgeState for its rate", async () => {
+    const snap = await baseSnapshot();
+    const rate = lastValue(snap.throughput.accepted_per_s);
+    expect(rate).not.toBeNull();
+    const { container } = render(<Diagram />);
+    const edge = container.querySelector<SVGPathElement>('path.flow[d="M210 90 L250 90"]')!;
+    expect(edge.classList.contains("paused")).toBe(false);
+    expect(edge.style.animationDuration).toBe(`${edgeState(rate).durationS.toFixed(2)}s`);
   });
   test("with metrics on there is no 'metrics off'", () => {
     const { queryAllByText } = render(<Diagram />);
@@ -179,6 +195,31 @@ describe("Kpis", () => {
     runStore.setState({ snapshots: [] });
     const { getByRole } = render(<Kpis />);
     expect(within(getByRole("region", { name: "KPI p99 accept" })).getByText("—")).toBeTruthy();
+  });
+});
+
+describe("lastValue", () => {
+  test("the last value of a series, null when empty or missing", () => {
+    expect(lastValue([[1, 5], [2, 7]])).toBe(7);
+    expect(lastValue([])).toBeNull();
+    expect(lastValue(undefined)).toBeNull();
+  });
+});
+
+describe("chartData gaps", () => {
+  const snapAt = (b: Snapshot, t: number, v: number): Snapshot => ({ ...b, at: t, throughput: { ...b.throughput, published_per_s: [[t, v]] }, queue: { depth: v, parked: 0 } });
+  test("seconds with no snapshot become a null point, so uPlot draws a gap", async () => {
+    const b = await baseSnapshot();
+    const [xs, pub, depth] = chartData([snapAt(b, 100, 1), snapAt(b, 101, 2), snapAt(b, 110, 3)]);
+    expect(xs).toEqual([100, 101, 102, 110]);
+    expect(pub).toEqual([1, 2, null, 3]);
+    expect(depth).toEqual([1, 2, null, 3]);
+  });
+  test("a gap of 2 s or less is not a gap", async () => {
+    const b = await baseSnapshot();
+    const [xs, pub] = chartData([snapAt(b, 100, 1), snapAt(b, 102, 2)]);
+    expect(xs).toEqual([100, 102]);
+    expect(pub).toEqual([1, 2]);
   });
 });
 

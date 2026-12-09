@@ -5,8 +5,7 @@ import type { Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
 import { WorkerTiles, workerIds } from "./WorkerTiles";
-import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, sum, where, type Samples } from "./format";
-import { lastValue } from "./Kpis";
+import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, lastValue, sum, where, type Samples } from "./format";
 
 const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
 const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--text-magenta)", amber: "var(--text-amber)", muted: "var(--text-muted)" };
@@ -70,8 +69,6 @@ export function Diagram() {
   const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
   const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
 
-  const consumerLag = (n: number | undefined) => (n === undefined ? DASH : fmt(n));
-
   return (
     <div className="diagram-wrap">
       <div className="legend">
@@ -103,7 +100,7 @@ export function Diagram() {
           <Row k="parked (TSQ)" v={snap ? fmt(snap.queue.parked) : DASH} />
         </Node>
 
-        <Node name="intake workers" title={`intake workers × ${workers.length}`} sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
+        <Node name="intake workers" title={`intake workers × ${off("workers.commands_per_s", "workers.busy", "workers.p99_s") ? DASH : workers.length}`} sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
           off={off("workers.commands_per_s", "workers.busy", "workers.p99_s")}>
           <WorkerTiles values={v} />
         </Node>
@@ -169,13 +166,14 @@ export function Diagram() {
     </div>
   );
 
-  function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | undefined; children?: ReactNode }) {
-    const l = lag ?? null;
-    return (
-      <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: 100 }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
-        <Row k="lag" v={consumerLag(lag)} color={lagColor(l)} bold />
-        {children}
-      </Node>
-    );
-  }
+}
+
+function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | undefined; children?: ReactNode }) {
+  const l = lag ?? null;
+  return (
+    <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: 100 }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
+      <Row k="lag" v={lag === undefined ? DASH : fmt(lag)} color={lagColor(l)} bold />
+      {children}
+    </Node>
+  );
 }
