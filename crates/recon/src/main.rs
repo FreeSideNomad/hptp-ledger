@@ -33,6 +33,7 @@ async fn serve() -> Result<(), String> {
     let config = Config::from_env(|k| std::env::var(k).ok())
         .await
         .map_err(|e| e.to_string())?;
+    telemetry::install(config.metrics_addr, &[]).await?;
     tracing::info!(
         brokers = %config.runner.brokers,
         topic = %config.runner.topic,
