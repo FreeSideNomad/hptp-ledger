@@ -50,10 +50,6 @@ A shell variable of the same name overrides `.env`, for compose and for `hptp-lo
 
 The connector creates `events` with its first event, so before a run the topic is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
 
-## Why a run restarts the read store and the GL
-
-The connector creates `events` with the run's first event, so the read store and the GL, which `subscribe` to it at start, subscribe to a topic that does not exist yet. librdkafka finds it only at its next metadata refresh (`topic.metadata.refresh.interval.ms`, 5 minutes by default), and until then they read nothing: their lag, and the GL's and reconciliation's output lag, would carry that delay. So once preflight has checked the new topic, the harness runs `docker compose restart readstore gl` and waits for both to run; they then find the topic at once. The archiver and reconciliation wait for the topic before they assign its partitions, and need no restart. (`Local` starts its consumers after the topic exists.)
-
 ## Faults
 
 The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.

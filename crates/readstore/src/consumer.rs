@@ -43,6 +43,36 @@ impl From<store::Error> for Error {
     }
 }
 
+/// Wait until `topic` exists with partitions (Debezium creates `events` with the first event),
+/// as the archiver does: a consumer that subscribes before then may find the topic only at
+/// librdkafka's next metadata refresh. False if `stop` turns true (or its sender is gone) first.
+async fn topic_exists(
+    kafka: &StreamConsumer,
+    topic: &str,
+    stop: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop.borrow() {
+            return false;
+        }
+        match kafka.fetch_metadata(Some(topic), Duration::from_secs(5)) {
+            Ok(m) => match m.topics().first() {
+                Some(t) if t.error().is_none() && !t.partitions().is_empty() => return true,
+                _ => tracing::info!("waiting for the topic {topic}"),
+            },
+            Err(e) => tracing::warn!(error = %e, "Kafka metadata"),
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
 /// Read `config.topic` in `config.group_id` until `stop` turns true (or its sender is gone),
 /// handling each message with `handler`. A store error stops it, after the offsets stored so
 /// far are committed.
@@ -58,6 +88,9 @@ pub async fn run(
         .set("enable.auto.commit", "true")
         .set("enable.auto.offset.store", "false")
         .create()?;
+    if !topic_exists(&kafka, &config.topic, &mut stop).await {
+        return Ok(());
+    }
     kafka.subscribe(&[&config.topic])?;
     let retry_every = Duration::from_secs(REPAIR_RETRY.as_secs() as u64);
     let mut retried = Instant::now();

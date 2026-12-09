@@ -318,37 +318,6 @@ impl Deployed {
         Ok(())
     }
 
-    /// Waits until each of `services` runs.
-    async fn wait_running(&self, services: &[&str]) -> Result<(), String> {
-        let start = Instant::now();
-        for name in services {
-            loop {
-                let id = self.container(name).await?;
-                if self.inspect(&id, "{{.State.Status}}").await? == "running" {
-                    break;
-                }
-                if start.elapsed() > HEALTH_LIMIT {
-                    return Err(format!("{name} is not running"));
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-        Ok(())
-    }
-
-    /// `docker compose restart readstore gl`: they subscribe to `events`, and one subscribed
-    /// before the topic existed finds it only at librdkafka's next metadata refresh (up to 5
-    /// minutes), which would skew the lag figures. The archiver and reconciliation wait for
-    /// the topic before they assign its partitions.
-    async fn resubscribe(&self) -> Result<(), String> {
-        const SUBSCRIBERS: [&str; 2] = ["readstore", "gl"];
-        let mut args = vec!["restart"];
-        args.extend(SUBSCRIBERS);
-        self.compose(&args).await?;
-        self.wait_running(&SUBSCRIBERS).await?;
-        self.rebaseline(&SUBSCRIBERS).await
-    }
-
     async fn wait_healthy(&self) -> Result<(), String> {
         let url = format!("{}/health", self.intake_url());
         let http = reqwest::Client::new();
@@ -651,10 +620,6 @@ impl Stack for Deployed {
                 .collect()
         }
         .boxed()
-    }
-
-    fn topic_created(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.resubscribe().boxed()
     }
 
     fn faults(&self) -> &dyn Faults {
