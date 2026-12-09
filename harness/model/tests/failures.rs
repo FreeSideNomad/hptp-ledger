@@ -219,3 +219,46 @@ fn postings_carry_booking_and_value_dates_and_sum_to_the_positions() {
         ]
     );
 }
+
+#[test]
+fn a_flag_cleared_after_an_announcement_rolls_later_days_on_their_own_day() {
+    let mut m = Model::new();
+    let key = id(16);
+    let f = d(2027, 2, 10);
+    let f1 = d(2027, 2, 11);
+    let f2 = d(2027, 2, 12);
+    m.open(key, TRANSIT, f);
+    post_on(&mut m, key, deposit(1, dec!(1000.00), f));
+    m.flag(key, f);
+    m.announce(key, f1);
+    m.clear(key);
+    // A later command rolls F and F + 1 on their own days: the announcement ended with the flag.
+    m.post(key, deposit(2, dec!(1.00), f2), f2, f2);
+    for day in [f, f1] {
+        let closed: Vec<_> = m
+            .expected(key, day)
+            .into_keys()
+            .filter(|e| matches!(e, Expected::DayClosed { .. }))
+            .collect();
+        assert_eq!(closed.len(), 1, "{day}");
+        assert!(matches!(closed[0], Expected::DayClosed { late: false, .. }));
+    }
+    assert_eq!(
+        m.state(key),
+        AccountState {
+            open_day: f2,
+            closed_through: Some(f1),
+            failed_through: Some(f),
+            failed_day: None,
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "late if and only if")]
+fn a_late_roll_of_an_unannounced_account_is_refused() {
+    let mut m = Model::new();
+    let key = id(17);
+    m.open(key, TRANSIT, d(2027, 2, 10));
+    m.roll(key, d(2027, 2, 11), Booking::Late(d(2027, 2, 11)));
+}

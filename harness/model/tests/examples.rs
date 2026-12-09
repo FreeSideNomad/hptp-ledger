@@ -353,6 +353,7 @@ fn example_9_a_back_dated_deposit_refunds_the_fee() {
         multiset([accrual(feb1, dec!(0.0368404110))])
     );
     assert_eq!(m.balance(key), dec!(896.45));
+    assert_eq!(m.positions(key).min_monthly_balance, dec!(896.45));
 
     let events = m.post(
         key,
@@ -374,6 +375,9 @@ fn example_9_a_back_dated_deposit_refunds_the_fee() {
     assert_eq!(multiset(events), multiset(want));
     let p = m.positions(key);
     assert_eq!(p.balance, dec!(1101.48));
+    // OPEN 2: before the next roll, the minimum is February's closed day (1 February)
+    // recomputed with the deposit.
+    assert_eq!(p.min_monthly_balance, dec!(1101.48));
     assert_eq!(p.fees_charged, dec!(0.00));
     assert_eq!(p.fees_waived, dec!(5.00));
 }

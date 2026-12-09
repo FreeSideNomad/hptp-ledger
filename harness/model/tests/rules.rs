@@ -142,6 +142,14 @@ fn a_value_date_after_the_accepted_day_is_rejected_before_the_balance_is_checked
     // Accepted 19 January, processed on 20 January, value-dated 20 January: after the accepted day.
     let e = m.post(key, deposit(3, dec!(1.00), jan20), d(2027, 1, 19), jan20);
     assert_eq!(e, rejected(3, Reason::InvalidValueDate));
+    // OPEN 6: the limit applies to a withdrawal too (spec, "Rejections"; index, "Value date").
+    let e = m.post(
+        key,
+        withdrawal(4, dec!(1.00), d(2027, 1, 9)),
+        d(2027, 1, 14),
+        jan20,
+    );
+    assert_eq!(e, rejected(4, Reason::InvalidValueDate));
 }
 
 #[test]
@@ -264,6 +272,9 @@ fn a_back_valued_withdrawal_making_an_earlier_day_negative_is_accepted_with_no_i
         on_value_day(&rolled, jan5),
         multiset([accrual(jan5, dec!(0.0020547945))])
     );
+    // OPEN 1: in the opening month the minimum follows the lowest end-of-day balance below 0.
+    let (p, _) = day_closed(&rolled, jan5);
+    assert_eq!(p.min_monthly_balance, dec!(-450.00));
 }
 
 #[test]

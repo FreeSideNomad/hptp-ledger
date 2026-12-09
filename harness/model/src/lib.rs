@@ -59,7 +59,9 @@ pub struct AccountState {
     pub closed_through: Option<Date>,
     /// The last day announced failed; kept after a repair, as the ledger keeps it.
     pub failed_through: Option<Date>,
-    /// The flagged day, while the account is flagged.
+    /// The ledger's flag (`account.day_end_failed`): the open day its day-end failed on, while the
+    /// account is flagged. Not a consumer's `failed_day` (contract 4's `since` of the last
+    /// `day_end_failed` applied).
     pub failed_day: Option<Date>,
 }
 
@@ -101,7 +103,9 @@ impl Model {
 
     /// An account as the worked examples state it (deposit-product.md, "Acceptance tests"):
     /// started on `start` in an earlier month, open on `open_day` (a first of a month) with
-    /// `balance`, nothing accrued, the minimum at the sentinel. Publishes nothing.
+    /// `balance`, nothing accrued, the minimum at the sentinel. Publishes nothing. The balance is
+    /// set without a posting, so for a seeded account [`Model::postings`] do not sum to the
+    /// balance position (they sum to its change since `open_day`).
     pub fn seed(&mut self, key: Uuid, transit: i32, start: Date, open_day: Date, balance: Decimal) {
         assert!(!self.accounts.contains_key(&key), "{key} opened twice");
         self.accounts
@@ -140,8 +144,8 @@ impl Model {
         self.account(key).cancel(txn_id, booking)
     }
 
-    /// The flag is cleared before any announcement: the account's days are booked on their own
-    /// days.
+    /// The flag is cleared (by a fix before any announcement): the account's days are booked on
+    /// their own days. It also ends an announcement, so later rolls are on their own days.
     pub fn clear(&mut self, key: Uuid) {
         self.account(key).clear();
     }

@@ -132,6 +132,14 @@ impl Account {
     /// day's scheduled postings, then its `day_closed` with every position.
     pub fn roll(&mut self, to: Date, booking: Booking) -> Vec<Expected> {
         let mut out = Vec::new();
+        // Index item 6: late booking depends only on whether the failure was announced.
+        if self.open_day < to {
+            assert_eq!(
+                matches!(booking, Booking::Late(_)),
+                self.announced,
+                "a roll is booked late if and only if the account's failure was announced"
+            );
+        }
         while self.open_day < to {
             let day = self.open_day;
             let (booked_on, late) = match booking {
@@ -187,6 +195,12 @@ impl Account {
         let mut out = Vec::new();
         // Index item 5: the account rolls first if due; after an announcement, late.
         if business > self.open_day {
+            // A flagged account is announced at the midnight before any later command reaches
+            // it (index item 6), so a flagged, unannounced account is never rolled by a command.
+            assert!(
+                self.failed_day.is_none() || self.announced,
+                "a command rolls a flagged account the sweep has not announced"
+            );
             let booking = if self.announced {
                 Booking::Late(business)
             } else {
@@ -333,6 +347,7 @@ impl Account {
 
     pub fn clear(&mut self) {
         self.failed_day = None;
+        self.announced = false;
     }
 
     pub fn cancel(&mut self, txn_id: Uuid, booking: Date) -> Expected {
