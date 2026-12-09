@@ -30,6 +30,9 @@ const { ControlPanel } = await import("../src/ui/control/ControlPanel");
 const root = join(import.meta.dir, "fixtures");
 const recordings = readdirSync(root).filter((d) => statSync(join(root, d)).isDirectory());
 
+// with no recording the suites below would be generated empty and pass
+test("at least one recording", () => expect(recordings.length).toBeGreaterThan(0));
+
 interface HRow { t_ms: number; method: string; path: string; status: number; body: any }
 interface SRow { t_ms: number; run: string; event: string; data: any }
 interface PRow { t_ms: number; query: string; body: any }
