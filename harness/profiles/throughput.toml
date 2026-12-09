@@ -1,0 +1,38 @@
+# Deployed stack, run by hand: the baseline. Full volume on 1-2 January and 30 January to
+# 2 February (inclusive); no commands on the days between, each still rolls every account.
+# No thresholds yet: the first run is the baseline and the user sets them from it.
+name = "throughput"
+stack = "deployed"
+seed = 20261232
+accounts = 100000
+later_share = 0.05
+commands_per_day = 20
+first_day = "2026-12-31"
+last_day = "2027-02-03"
+faults = "consumer_restarts"
+drain_timeout_secs = 3600
+
+full_volume_days = [
+    { from = "2027-01-01", to = "2027-01-02" },
+    { from = "2027-01-30", to = "2027-02-02" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+[load]
+kind = "closed"
+c = 256

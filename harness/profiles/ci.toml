@@ -1,0 +1,23 @@
+# Local stack, run by `cargo test` (harness/tests/ci.rs): two month-ends, every fault.
+name = "ci"
+stack = "local"
+seed = 20270128
+accounts = 200
+later_share = 0.05
+commands_per_day = 10
+first_day = "2027-01-28"
+last_day = "2027-03-03"
+faults = "all"
+drain_timeout_secs = 300
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[load]
+kind = "closed"
+c = 32

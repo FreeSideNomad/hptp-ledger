@@ -1,0 +1,27 @@
+# Deployed stack, run by hand: every fault.
+name = "smoke"
+stack = "deployed"
+seed = 20261231
+accounts = 1000
+later_share = 0.05
+commands_per_day = 10
+first_day = "2026-12-31"
+last_day = "2027-03-03"
+faults = "all"
+drain_timeout_secs = 900
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[load]
+kind = "closed"
+c = 64

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
+members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
 
 [workspace.package]
 edition = "2024"
@@ -45,3 +45,5 @@ mongodb = "3.6"
 arrow-array = "59"
 arrow-schema = "59"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
+rand_chacha = "0.9"
+toml = "0.8"
