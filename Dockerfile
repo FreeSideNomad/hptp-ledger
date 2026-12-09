@@ -26,10 +26,21 @@ COPY --from=engine src /src/transaction-rules-0.2/src
 COPY . /src/hptp-ledger
 WORKDIR /src/hptp-ledger
 # the registry and target directory are build caches: a source change rebuilds only the
-# workspace's own crates
+# workspace's own crates. COPY keeps the context's file times, which can be older than the
+# artifacts in the target cache: cargo would call the copied sources fresh and ship stale
+# binaries. So touch every source cargo compiles (the workspace and the engine) first, and
+# fail the build if a binary lacks a role (a stale `hptp-ledger` has no new roles).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/hptp-ledger/target \
-    cargo build --release --locked --bins \
+    find crates harness /src/transaction-rules-0.2 \
+         \( -name '*.rs' -o -name Cargo.toml -o -name build.rs \) -exec touch {} + \
+    && cargo build --release --locked --bins \
+    && roles="$(target/release/hptp help 2>&1)" \
+    && svc="$(target/release/hptp-ledger nope 2>&1 || true)" \
+    && for r in all migrate api worker sweep; do \
+         echo "$roles" | grep -qw "$r" && echo "$svc" | grep -qw "$r" \
+           || { echo "stale build: role '$r' missing from hptp help or hptp-ledger" >&2; exit 1; }; \
+       done \
     && for b in hptp hptp-ledger hptp-archiver hptp-gl hptp-readstore hptp-recon hptp-load; do \
          cp "target/release/$b" /usr/local/bin/; \
        done
