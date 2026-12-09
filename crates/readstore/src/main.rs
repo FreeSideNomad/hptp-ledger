@@ -9,7 +9,12 @@ use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt().init();
+    // KAFKA_DEBUG turns on librdkafka's debug contexts, which it logs at debug level
+    let level = match std::env::var("KAFKA_DEBUG") {
+        Ok(d) if !d.is_empty() => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    };
+    tracing_subscriber::fmt().with_max_level(level).init();
     match serve().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
