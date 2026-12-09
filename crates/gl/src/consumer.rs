@@ -95,7 +95,12 @@ pub async fn start<L: LedgerRead>(
         .or(config.first_day);
     rules.check(&product.name, &posting_types(product), first)?;
 
-    let kafka: StreamConsumer = ClientConfig::new()
+    let mut client = ClientConfig::new();
+    // librdkafka's debug contexts, such as cgrp,topic,metadata; off unless set
+    if let Some(d) = std::env::var("KAFKA_DEBUG").ok().filter(|d| !d.is_empty()) {
+        client.set("debug", d);
+    }
+    let kafka: StreamConsumer = client
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group)
         .set("enable.auto.commit", "false")

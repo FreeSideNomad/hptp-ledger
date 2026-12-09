@@ -242,6 +242,8 @@ services:
       LEDGER_REPAIR_URL: *repair-url
       MONGODB_URI: mongodb://readstore:${READSTORE_MONGO_PASSWORD}@mongodb:27017/?authSource=readstore
       MONGODB_DATABASE: readstore
+      # librdkafka debug contexts (cgrp,topic,metadata); empty is off
+      KAFKA_DEBUG: ${KAFKA_DEBUG:-}
       PRODUCT_PATH: /app/products/everyday_savings.v2.json
 
   gl:
@@ -260,6 +262,8 @@ services:
       GL_RULES_PATH: /app/products/gl-rules.json
       GL_BUCKET: gl-days
       GL_FIRST_DAY: ${GL_FIRST_DAY}
+      # librdkafka debug contexts (cgrp,topic,metadata); empty is off
+      KAFKA_DEBUG: ${KAFKA_DEBUG:-}
       KAFKA_BROKERS: *brokers
       AWS_ENDPOINT: http://minio:9000
       AWS_ALLOW_HTTP: "true"

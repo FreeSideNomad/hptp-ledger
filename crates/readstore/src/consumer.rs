@@ -86,8 +86,12 @@ async fn topic_exists(
 const UNASSIGNED_LIMIT: Duration = Duration::from_secs(30);
 
 fn consumer(config: &Config) -> Result<StreamConsumer, KafkaError> {
-    ClientConfig::new()
-        .set("bootstrap.servers", &config.brokers)
+    let mut c = ClientConfig::new();
+    // librdkafka's debug contexts, such as cgrp,topic,metadata; off unless set
+    if let Some(d) = std::env::var("KAFKA_DEBUG").ok().filter(|d| !d.is_empty()) {
+        c.set("debug", d);
+    }
+    c.set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id)
         .set("auto.offset.reset", "earliest")
         // if the subscribe still saw the topic without its partitions, the group would get none
@@ -96,6 +100,33 @@ fn consumer(config: &Config) -> Result<StreamConsumer, KafkaError> {
         .set("enable.auto.commit", "true")
         .set("enable.auto.offset.store", "false")
         .create()
+}
+
+/// The group's state and each member's id and assignment size in bytes, as the coordinator
+/// has them, for a warning.
+fn group_state(kafka: &StreamConsumer, group: &str) -> String {
+    match kafka.fetch_group_list(Some(group), Duration::from_secs(5)) {
+        Ok(list) => list
+            .groups()
+            .iter()
+            .map(|g| {
+                let members: Vec<String> = g
+                    .members()
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{} ({} bytes)",
+                            m.id(),
+                            m.assignment().map_or(0, |a| a.len())
+                        )
+                    })
+                    .collect();
+                format!("{} {}: [{}]", g.name(), g.state(), members.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Err(e) => format!("unknown: {e}"),
+    }
 }
 
 /// Read `config.topic` in `config.group_id` until `stop` turns true (or its sender is gone),
@@ -162,6 +193,8 @@ pub async fn run(
                         // for minutes, with or without a metadata refresh; a new consumer joined
                         // and got them all, as a restart of the process did.
                         tracing::warn!(
+                            group = %group_state(&kafka, &config.group_id),
+                            subscription = ?kafka.subscription().ok().map(|s| s.count()),
                             "no partitions assigned for {UNASSIGNED_LIMIT:?}: joining again"
                         );
                         drop(kafka);
