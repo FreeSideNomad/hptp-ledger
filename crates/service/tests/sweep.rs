@@ -7,6 +7,7 @@ use rust_decimal_macros::dec;
 use service::sweep::{self, PAGE, Pass};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use support::concurrency::{chain, head};
 use support::{SIM, at, broken_v2, d, events, eventually, running, v2};
 use tokio_postgres::Client;
 use transaction_rules::AccountTypeRuntime;
@@ -349,4 +350,90 @@ async fn a_transit_with_an_unknown_time_zone_is_counted_and_skipped() {
         }
     );
     assert_eq!(closed_days(&db.client, toronto).await.len(), 1);
+}
+
+/// Spec test 9: two passes at once on two connections roll each account once. 200 accounts on
+/// day D, one of them flagged; at D + 2 each healthy account closes D and D + 1 once, and the
+/// flagged one is announced once (`day = D + 1`), with the state one pass leaves.
+#[tokio::test]
+async fn two_sweeps_do_not_double_roll() {
+    let mut db = support::start().await;
+    let broken = broken_v2();
+    at(&db.client, "2027-01-01T09:00").await;
+    let flagged = open_in(&mut db.client, &broken, 1).await;
+    let deposit = Posting {
+        txn_id: Uuid::now_v7(),
+        account_id: flagged,
+        kind: Kind::Deposit,
+        amount: dec!(950000.00),
+        value_date: d(2027, 1, 1),
+        accepted_on: None,
+    };
+    commands::post(&mut db.client, &broken, SIM, &deposit)
+        .await
+        .unwrap();
+    let mut accounts = vec![flagged];
+    for _ in 1..200 {
+        accounts.push(open_in(&mut db.client, &broken, 1).await);
+    }
+    let mut before = Vec::new();
+    for id in &accounts {
+        before.push(head(&db.client, *id).await);
+    }
+
+    at(&db.client, "2027-01-03T01:00").await;
+    let mut one = service::db::sweep(&db.url).await.unwrap();
+    let mut two = service::db::sweep(&db.url).await.unwrap();
+    let stop = running();
+    let (p1, p2) = tokio::join!(
+        sweep::pass(&mut one, &broken, SIM, PAGE, &stop),
+        sweep::pass(&mut two, &broken, SIM, PAGE, &stop)
+    );
+    let (p1, p2) = (p1.unwrap(), p2.unwrap());
+    assert_eq!(p1.announced + p2.announced, 1, "{p1:?} {p2:?}");
+    assert_eq!(p1.errors + p2.errors, 0, "{p1:?} {p2:?}");
+
+    for (id, from) in accounts.iter().zip(before) {
+        // the chain from the recorded head through the new events is unbroken, and the
+        // account's version rose by their count
+        let new = chain(&db.client, *id, from).await;
+        let kinds: Vec<(&str, &str)> = new
+            .iter()
+            .map(|e| {
+                (
+                    e["event_type"].as_str().unwrap(),
+                    e["day"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let r = db
+            .client
+            .query_one(
+                "SELECT open_day::text, day_end_failed::text, failed_through::text
+                 FROM account WHERE id = $1",
+                &[id],
+            )
+            .await
+            .unwrap();
+        let state: (String, Option<String>, Option<String>) = (r.get(0), r.get(1), r.get(2));
+        if *id == flagged {
+            assert_eq!(kinds, [("day_end_failed", "2027-01-02")], "flagged");
+            assert_eq!(
+                state,
+                (
+                    "2027-01-01".into(),
+                    Some("2027-01-01".into()),
+                    Some("2027-01-02".into())
+                ),
+                "flagged"
+            );
+        } else {
+            assert_eq!(
+                kinds,
+                [("day_closed", "2027-01-01"), ("day_closed", "2027-01-02")],
+                "account {id}"
+            );
+            assert_eq!(state, ("2027-01-03".into(), None, None), "account {id}");
+        }
+    }
 }

@@ -19,6 +19,7 @@ pub struct Db {
     _container: ContainerAsync<Postgres>,
 }
 
+pub mod concurrency;
 pub mod process;
 #[allow(unused_imports)]
 pub use process::Proc;

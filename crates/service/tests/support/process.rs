@@ -17,6 +17,8 @@ pub struct Proc {
     role: String,
     child: Child,
     addrs: Arc<Mutex<HashMap<String, SocketAddr>>>,
+    /// A `listening` line that did not parse, for [`Proc::addr`] to report.
+    unparsed: Arc<Mutex<Option<String>>>,
     stderr: Arc<Mutex<String>>,
 }
 
@@ -54,17 +56,30 @@ impl Proc {
             .spawn()
             .unwrap();
         let addrs = Arc::new(Mutex::new(HashMap::new()));
+        let unparsed = Arc::new(Mutex::new(None));
         let stderr = Arc::new(Mutex::new(String::new()));
         let out = child.stdout.take().unwrap();
         let found = addrs.clone();
+        let bad = unparsed.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines() {
                 let Ok(line) = line else { break };
                 if let Some(rest) = line.strip_prefix("hptp-ledger listening ") {
                     let mut parts = rest.split(' ');
-                    if let (Some(name), Some(addr)) = (parts.next(), parts.next()) {
-                        let addr: SocketAddr = addr.parse().expect("a socket address");
-                        found.lock().unwrap().insert(name.to_string(), addr);
+                    let parsed = match (parts.next(), parts.next()) {
+                        (Some(name), Some(addr)) => addr
+                            .parse::<SocketAddr>()
+                            .map(|a| (name.to_string(), a))
+                            .map_err(|e| format!("{line:?}: {e}")),
+                        _ => Err(format!("{line:?}: no name and address")),
+                    };
+                    match parsed {
+                        Ok((name, addr)) => {
+                            found.lock().unwrap().insert(name, addr);
+                        }
+                        Err(e) => {
+                            bad.lock().unwrap().get_or_insert(e);
+                        }
                     }
                 }
             }
@@ -86,6 +101,7 @@ impl Proc {
             role: role.to_string(),
             child,
             addrs,
+            unparsed,
             stderr,
         }
     }
@@ -97,6 +113,12 @@ impl Proc {
         loop {
             if let Some(a) = self.addrs.lock().unwrap().get(name) {
                 return *a;
+            }
+            if let Some(e) = self.unparsed.lock().unwrap().clone() {
+                panic!(
+                    "{} printed a listening line that does not parse: {e}",
+                    self.role
+                );
             }
             if let Ok(Some(status)) = self.child.try_wait() {
                 panic!(
