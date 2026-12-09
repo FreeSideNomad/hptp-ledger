@@ -31,7 +31,7 @@ export const QUERIES: readonly Query[] = [
   q("postgres", "commits_per_s", "rate(pg_stat_database_xact_commit[10s])"),
   q("postgres", "live_rows", 'pg_stat_user_tables_n_live_tup{relname=~"account|ledger_entry|command_outcome"}'),
   q("postgres", "slot_lag_bytes",
-    'pg_replication_slot_slot_current_wal_lsn{slot_name="ledger_outbox"} - pg_replication_slot_slot_confirmed_flush_lsn{slot_name="ledger_outbox"}'),
+    'pg_replication_slots_slot_current_wal_lsn{slot_name="ledger_outbox"} - pg_replication_slots_slot_confirmed_flush_lsn{slot_name="ledger_outbox"}'),
   q("debezium", "events_seen", "debezium_metrics_TotalNumberOfEventsSeen"),
   q("debezium", "behind_ms", "debezium_metrics_MilliSecondsBehindSource"),
   q("kafka", "records", 'sum(kafka_topic_partition_current_offset{topic="events"})'),

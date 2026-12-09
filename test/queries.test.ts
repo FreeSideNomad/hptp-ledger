@@ -15,6 +15,8 @@ describe("queries", () => {
       "hptp_worker_commands_total", "hptp_worker_handle_seconds_bucket",
       "hptp_intake_requests_total", "hptp_rolls_total", "kafka_topic_partition_current_offset",
       "pg_stat_user_tables_n_live_tup", "pg_stat_database_xact_commit",
+      // postgres_exporter v0.21.1 names the collector replication_slots (plural)
+      "pg_replication_slots_slot_current_wal_lsn", "pg_replication_slots_slot_confirmed_flush_lsn",
       "debezium_metrics_TotalNumberOfEventsSeen", "debezium_metrics_MilliSecondsBehindSource",
       "hptp_archiver_objects_total", "hptp_archiver_bytes_total", "hptp_gl_lines_total", "hptp_gl_manifests_total",
       "hptp_readstore_writes_total", "hptp_recon_reports_total", "hptp_recon_checks_total",
