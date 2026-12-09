@@ -15,8 +15,16 @@ for _ in $(seq 60); do
   "${dc[@]}" exec -T postgres pg_isready -U "${POSTGRES_USER:-postgres}" -q && break
   sleep 1
 done
-"${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
-  -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql
+# pg_isready proves the server, not that the ledger's database exists yet: retry the role step
+role_ok=
+for _ in $(seq 60); do
+  if "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
+       -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql 2>/dev/null; then
+    role_ok=1; break
+  fi
+  sleep 1
+done
+[ -n "$role_ok" ] || { echo "could not create the metrics role in database '$METRICS_PG_DB' within 60 s (does it exist?)" >&2; exit 1; }
 # the exporter may have started before the role existed
 "${dc[@]}" restart postgres_exporter >/dev/null
 
@@ -28,5 +36,12 @@ curl -fs http://127.0.0.1:9090/-/ready >/dev/null || { echo "Prometheus is not r
 
 sleep 3 # a few scrapes
 echo "up (every target should be 1):"
-curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up' |
-  { command -v jq >/dev/null && jq -r '.data.result[] | "\(.metric.job)\t\(.value[1])"' || cat; }
+res=$(curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up')
+if command -v jq >/dev/null; then
+  echo "$res" | jq -r '.data.result[] | "\(.metric.job)\t\(.value[1])"'
+  down=$(echo "$res" | jq '[.data.result[] | select(.value[1] != "1")] | length')
+  total=$(echo "$res" | jq '.data.result | length')
+else
+  echo "$res"; down=0; total=8
+fi
+[ "$total" -ge 8 ] && [ "$down" -eq 0 ] || { echo "$down target(s) down, $total reported (expected 8)" >&2; exit 1; }

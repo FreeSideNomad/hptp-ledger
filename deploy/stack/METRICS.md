@@ -12,7 +12,9 @@ It runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metric
 creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker compose exec postgres
 psql`), waits for Prometheus on `127.0.0.1:9090` and prints the `up` query. Settings, all optional:
 `METRICS_PG_PASSWORD` (default `hptp_metrics`), `METRICS_PG_DB` (the ledger's database, default
-`ledger`), `POSTGRES_USER` (default `postgres`).
+`ledger`), `POSTGRES_USER` (default `postgres`). The default role password is public in this
+repository: set `METRICS_PG_PASSWORD` if PostgreSQL is ever reachable beyond the compose network.
+`metrics-up` exits non-zero if fewer than eight targets report or any is down.
 
 Without metrics, leave `metrics.compose.yaml` out of the `-f` list. The service names, the
 brokers' `kafka-N:9092` listener and the PostgreSQL superuser are assumed from plan 10 Task 9;
@@ -24,10 +26,17 @@ the list is at the top of `metrics.compose.yaml`.
 but not the agent. Its `/docker-entrypoint.sh` sets `-javaagent:$KAFKA_HOME/libs/jmx_prometheus_javaagent*.jar=9404:$KAFKA_HOME/config/metrics.yaml`
 when `ENABLE_JMX_EXPORTER=true`, but the image holds neither that jar nor `config/metrics.yaml`
 (`/kafka/libs` has only `jolokia-jvm-1.7.2.jar`). So `connect.Dockerfile` adds
-`jmx_prometheus_javaagent-1.0.1.jar` (SHA-1 verified: Maven Central publishes no SHA-256) and the
+`jmx_prometheus_javaagent-1.0.1.jar` (SHA-256 verified, computed from the Maven Central download; its published SHA-1 matches) and the
 override sets `ENABLE_JMX_EXPORTER=true` and mounts `connect-jmx.yml` as `config/metrics.yaml`.
 The rules keep only the connector's streaming `TotalNumberOfEventsSeen` and
 `MilliSecondsBehindSource` (and three companions), named `debezium_metrics_<Attribute>`.
+
+## Metric names the UI relies on
+
+postgres_exporter v0.21.1 (`replication_slots` collector): `pg_replication_slots_slot_current_wal_lsn`
+and `pg_replication_slots_slot_confirmed_flush_lsn`, labels `slot_name`, `slot_type`.
+`stat_database` gives `pg_stat_database_xact_commit`, `stat_user_tables` gives
+`pg_stat_user_tables_n_live_tup`; kafka_exporter gives `kafka_topic_partition_current_offset`.
 
 ## Check by hand
 

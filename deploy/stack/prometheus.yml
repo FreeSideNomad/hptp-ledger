@@ -2,7 +2,7 @@
 # the load UI rates over 10 s windows. Service names are plan 10 Task 9's.
 global:
   scrape_interval: 1s
-  scrape_timeout: 1s
+  scrape_timeout: 900ms
 
 scrape_configs:
   - job_name: ledger
