@@ -12,6 +12,8 @@ services:
       retries: 30
   ledger:
     image: hptp-ledger
+    # the image's entry point is `hptp <role>`; `all` is the ledger service
+    command: ["all"]
     # the process exits when it cannot go on (a lost API connection, a failed start): restart it
     restart: unless-stopped
     depends_on:
@@ -20,6 +22,11 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/postgres
       OPERATOR_TOKEN: ${OPERATOR_TOKEN:?set OPERATOR_TOKEN}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:8081:8081"

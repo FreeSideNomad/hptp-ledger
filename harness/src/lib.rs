@@ -1,10 +1,15 @@
 //! The load harness: profiles, the seeded workload generator, the stacks, the driver, the
-//! observer and the checks; (in later tasks) the consumers, faults and measurements.
+//! observer and the checks, the faults, the measurements and the control API.
 
+pub mod api;
+pub mod control;
 pub mod drive;
 pub mod faults;
 pub mod generate;
+pub mod measure;
 pub mod observe;
+pub mod outputs;
+pub mod preflight;
 pub mod profile;
 pub mod stack;
 pub mod verify;

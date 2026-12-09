@@ -2,4 +2,6 @@ target
 .git
 .superpowers
 **/mutants.out*
-ui
+runs
+ui/node_modules
+ui/dist

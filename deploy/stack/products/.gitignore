@@ -1,0 +1,4 @@
+# The harness writes the products a run restarts the ledger with here (the poisoned one);
+# mounted read-only at /app/stack-products in every platform container. Never committed.
+*
+!.gitignore

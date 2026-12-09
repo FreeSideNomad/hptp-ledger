@@ -165,6 +165,12 @@ impl Model {
         self.get(key).postings().to_vec()
     }
 
+    /// The account's transit and `opened_on` (for the totals per transit and day, V6 to V8).
+    pub fn opened(&self, key: Uuid) -> (i32, Date) {
+        let a = self.get(key);
+        (a.transit, a.opened_on)
+    }
+
     pub fn state(&self, key: Uuid) -> AccountState {
         self.get(key).state()
     }

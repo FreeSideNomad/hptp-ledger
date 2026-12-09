@@ -1,0 +1,1656 @@
+//! The run's control (design, "The control API"): one run at a time on a stack, its live
+//! state, its stop, and its results files. [`RunControl`] is shared by `hptp-load run`, which
+//! prints the snapshots, and `hptp-load serve` ([`crate::api`]).
+//!
+//! A [`Run`] is one run's live state, fed by the driver and the sampler. A [`Backend`] is what
+//! runs a profile on a stack: [`LocalBackend`] starts a new `Local` stack per run;
+//! [`DeployedBackend`] runs on the deployed stack, which [`RunControl::reset`] recreates.
+//!
+//! Each run writes `runs/<UTC start>-<profile>/` (the run's id): `config.json` at its start,
+//! then `results.json`, `findings.json` and `latency.hlog` once it ends.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use harness_model::Model;
+use jiff::Timestamp;
+use jiff::civil::Date;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::drive::Driver;
+use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
+use crate::observe::Observer;
+use crate::profile::{Load, Profile, StackKind, Thresholds};
+use crate::stack::Stack;
+use crate::stack::deployed::Deployed;
+use crate::stack::local::{self, Local};
+use crate::verify::{Check, Finding};
+
+/// Where a run is (`Status.state`). The last three are ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Preparing,
+    Running,
+    Draining,
+    Verifying,
+    Passed,
+    Failed,
+    Stopped,
+}
+
+impl RunState {
+    pub fn ended(self) -> bool {
+        matches!(
+            self,
+            RunState::Passed | RunState::Failed | RunState::Stopped
+        )
+    }
+}
+
+/// What a running run is doing (`Status.phase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Setup,
+    Opening,
+    Intake,
+    Barrier,
+    Fault,
+    LastDay,
+    Drain,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Criteria {
+    pub correctness: Criterion,
+    pub liveness: Criterion,
+    pub performance: Criterion,
+}
+
+/// The control API's `Status`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub run_id: String,
+    pub profile: String,
+    pub seed: u64,
+    pub stack: StackKind,
+    pub state: RunState,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub day: Option<Date>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub phase: Option<Phase>,
+    pub started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ended_at: Option<Timestamp>,
+    pub criteria: Criteria,
+}
+
+/// The load shape (`params.shape`, and the `shape` override): `{"closed": {"c": 32}}` or
+/// `{"open": {"rate": 500.0}}`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Shape {
+    Closed { c: u32 },
+    Open { rate: f64 },
+}
+
+impl From<Load> for Shape {
+    fn from(l: Load) -> Shape {
+        match l {
+            Load::Closed { c } => Shape::Closed { c },
+            Load::Open { rate } => Shape::Open { rate },
+        }
+    }
+}
+
+impl From<Shape> for Load {
+    fn from(s: Shape) -> Load {
+        match s {
+            Shape::Closed { c } => Load::Closed { c },
+            Shape::Open { rate } => Load::Open { rate },
+        }
+    }
+}
+
+/// `POST /runs`' `overrides`. A new override is a field here, a rule in
+/// [`Overrides::validate`] (which sees the whole set, for rules across fields) and a line in
+/// [`Overrides::apply`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Overrides {
+    pub workers: Option<u32>,
+    pub accounts: Option<u32>,
+    pub commands_per_day: Option<u32>,
+    pub shape: Option<Shape>,
+}
+
+impl Overrides {
+    /// Each override within its range (design, "The control API"): workers 1–64, accounts
+    /// 1–1,000,000, commands_per_day 1–1,000, c ≥ 1, rate > 0.
+    pub fn validate(&self) -> Result<(), String> {
+        let range = |name: &str, v: Option<u32>, lo: u32, hi: u32| match v {
+            Some(v) if !(lo..=hi).contains(&v) => {
+                Err(format!("{name} {v} is out of range {lo}–{hi}"))
+            }
+            _ => Ok(()),
+        };
+        range("workers", self.workers, 1, 64)?;
+        range("accounts", self.accounts, 1, 1_000_000)?;
+        range("commands_per_day", self.commands_per_day, 1, 1_000)?;
+        match self.shape {
+            Some(Shape::Closed { c: 0 }) => Err("shape closed: c must be 1 at least".into()),
+            Some(Shape::Open { rate }) if !(rate.is_finite() && rate > 0.0) => {
+                Err(format!("shape open: rate {rate} must be above 0"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The effective parameters: the overrides over the profile (and the stack's default
+    /// workers), and the profile to run.
+    pub fn apply(
+        &self,
+        mut profile: Profile,
+        seed: Option<u64>,
+        workers: u32,
+    ) -> (Profile, Params) {
+        if let Some(s) = seed {
+            profile.seed = s;
+        }
+        if let Some(a) = self.accounts {
+            profile.accounts = a;
+        }
+        if let Some(c) = self.commands_per_day {
+            profile.commands_per_day = c;
+        }
+        if let Some(s) = self.shape {
+            profile.load = s.into();
+        }
+        let params = Params {
+            profile: profile.name.clone(),
+            seed: profile.seed,
+            workers: self.workers.unwrap_or(workers),
+            accounts: profile.accounts,
+            commands_per_day: profile.commands_per_day,
+            shape: profile.load.into(),
+        };
+        (profile, params)
+    }
+}
+
+/// `results.json`'s `params`: the effective values, overrides applied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Params {
+    pub profile: String,
+    pub seed: u64,
+    pub workers: u32,
+    pub accounts: u32,
+    pub commands_per_day: u32,
+    pub shape: Shape,
+}
+
+/// One run's live state: fed by the driver and the sampler, read by the control API.
+pub struct Run {
+    status: Mutex<Status>,
+    /// Started by [`RunControl`]: an ended state the driver sets shows only once the results
+    /// are written ([`Run::end`]), so an ended run always has them.
+    managed: bool,
+    stop: AtomicBool,
+    measure: Arc<Measure>,
+    snapshot: Mutex<Option<Snapshot>>,
+    findings: Mutex<Vec<Finding>>,
+    results: Mutex<Option<Value>>,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Run::new()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn live_criteria(thresholds: &Thresholds) -> Criteria {
+    let (performance, _) = measure::judge(thresholds, &measure::Judged::default());
+    Criteria {
+        correctness: Criterion::Pending,
+        liveness: Criterion::Pending,
+        performance: if performance == Criterion::NotSet {
+            Criterion::NotSet
+        } else {
+            Criterion::Pending
+        },
+    }
+}
+
+impl Run {
+    /// A run outside [`RunControl`] (the tests' driver runs).
+    pub fn new() -> Run {
+        Run::start(
+            "test".into(),
+            "test".into(),
+            0,
+            StackKind::Local,
+            &Thresholds::default(),
+            Arc::new(Measure::default()),
+            false,
+        )
+    }
+
+    /// A run [`RunControl`] manages, with its own measurements.
+    pub fn managed(
+        run_id: String,
+        profile: &Profile,
+        stack: StackKind,
+        measure: Arc<Measure>,
+    ) -> Run {
+        Run::start(
+            run_id,
+            profile.name.clone(),
+            profile.seed,
+            stack,
+            &profile.thresholds,
+            measure,
+            true,
+        )
+    }
+
+    fn start(
+        run_id: String,
+        profile: String,
+        seed: u64,
+        stack: StackKind,
+        thresholds: &Thresholds,
+        measure: Arc<Measure>,
+        managed: bool,
+    ) -> Run {
+        Run {
+            status: Mutex::new(Status {
+                run_id,
+                profile,
+                seed,
+                stack,
+                state: RunState::Preparing,
+                day: None,
+                phase: Some(Phase::Setup),
+                started_at: Timestamp::now(),
+                ended_at: None,
+                criteria: live_criteria(thresholds),
+            }),
+            managed,
+            stop: AtomicBool::new(false),
+            measure,
+            snapshot: Mutex::new(None),
+            findings: Mutex::new(Vec::new()),
+            results: Mutex::new(None),
+        }
+    }
+
+    pub fn id(&self) -> String {
+        lock(&self.status).run_id.clone()
+    }
+
+    pub fn status(&self) -> Status {
+        lock(&self.status).clone()
+    }
+
+    pub fn state(&self) -> RunState {
+        lock(&self.status).state
+    }
+
+    pub fn day(&self) -> Option<Date> {
+        lock(&self.status).day
+    }
+
+    pub fn phase(&self) -> Option<Phase> {
+        lock(&self.status).phase
+    }
+
+    /// Ends the run after its current step, as `stopped`.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// The state; for a managed run an ended one waits for [`Run::end`].
+    pub fn set(&self, state: RunState) {
+        let mut s = lock(&self.status);
+        if self.managed && state.ended() {
+            s.state = RunState::Verifying;
+            s.phase = Some(Phase::Verify);
+            return;
+        }
+        s.state = state;
+        s.phase = match state {
+            RunState::Preparing => Some(Phase::Setup),
+            RunState::Draining => Some(Phase::LastDay),
+            RunState::Verifying => Some(Phase::Verify),
+            s if s.ended() => None,
+            RunState::Running => s.phase.filter(|p| *p != Phase::Setup),
+            _ => s.phase,
+        };
+    }
+
+    pub fn set_day(&self, day: Date) {
+        lock(&self.status).day = Some(day);
+    }
+
+    pub fn set_phase(&self, phase: Phase) {
+        lock(&self.status).phase = Some(phase);
+    }
+
+    pub fn measure(&self) -> Arc<Measure> {
+        self.measure.clone()
+    }
+
+    /// Findings found so far (marked with what is known to be allowed so far).
+    pub fn add_findings(&self, found: &[Finding]) {
+        lock(&self.findings).extend_from_slice(found);
+    }
+
+    /// The run's findings, as finally marked.
+    pub fn set_findings(&self, found: Vec<Finding>) {
+        *lock(&self.findings) = found;
+    }
+
+    pub fn findings(&self) -> Vec<Finding> {
+        lock(&self.findings).clone()
+    }
+
+    pub fn finding_counts(&self) -> FindingCounts {
+        let f = lock(&self.findings);
+        let expected = f.iter().filter(|f| f.expected).count() as u64;
+        FindingCounts {
+            expected,
+            unexpected: f.len() as u64 - expected,
+        }
+    }
+
+    /// The snapshot now, from the measurements, kept as the latest.
+    pub fn refresh_snapshot(&self) -> Snapshot {
+        let s = self.measure.snapshot(
+            Timestamp::now(),
+            self.day(),
+            self.phase(),
+            self.finding_counts(),
+        );
+        *lock(&self.snapshot) = Some(s.clone());
+        s
+    }
+
+    /// The latest snapshot (taken now if none was).
+    pub fn snapshot(&self) -> Snapshot {
+        let kept = lock(&self.snapshot).clone();
+        kept.unwrap_or_else(|| self.refresh_snapshot())
+    }
+
+    pub fn set_snapshot(&self, s: Snapshot) {
+        *lock(&self.snapshot) = Some(s);
+    }
+
+    /// `results.json`, once ended.
+    pub fn results(&self) -> Option<Value> {
+        lock(&self.results).clone()
+    }
+
+    /// Ends the run: its results, then its state and criteria.
+    pub fn end(&self, state: RunState, criteria: Criteria, results: Value) {
+        *lock(&self.results) = Some(results);
+        let mut s = lock(&self.status);
+        s.state = state;
+        s.phase = None;
+        s.criteria = criteria;
+        s.ended_at.get_or_insert_with(Timestamp::now);
+    }
+
+    fn ended_at_now(&self) -> Timestamp {
+        *lock(&self.status)
+            .ended_at
+            .get_or_insert_with(Timestamp::now)
+    }
+}
+
+/// What a backend's run returns.
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    /// `Passed`, `Failed` or `Stopped`, as the checks (correctness and liveness) decide.
+    pub state: Option<RunState>,
+    /// Every finding, marked.
+    pub findings: Vec<Finding>,
+    /// Whether the run reached its drain (liveness was judged).
+    pub drained: bool,
+    pub sent: u64,
+    pub accepted: u64,
+    pub faults: Vec<String>,
+    /// Rows of `ledger_entry` at the end.
+    pub ledger_rows_end: Option<i64>,
+}
+
+/// A stack reset's progress (`GET /stack`'s `reset`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetState {
+    pub state: ResetPhase,
+    pub step: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetPhase {
+    Running,
+    Done,
+    Failed,
+}
+
+/// Where a reset reports its steps.
+#[derive(Clone, Default)]
+pub struct ResetProgress(Arc<Mutex<Option<ResetState>>>);
+
+impl ResetProgress {
+    pub fn step(&self, step: impl Into<String>) {
+        *lock(&self.0) = Some(ResetState {
+            state: ResetPhase::Running,
+            step: step.into(),
+            detail: None,
+        });
+    }
+
+    fn end(&self, r: Result<(), String>) {
+        let mut s = lock(&self.0);
+        let step = s.as_ref().map(|s| s.step.clone()).unwrap_or_default();
+        *s = Some(match r {
+            Ok(()) => ResetState {
+                state: ResetPhase::Done,
+                step,
+                detail: None,
+            },
+            Err(e) => ResetState {
+                state: ResetPhase::Failed,
+                step,
+                detail: Some(e),
+            },
+        });
+    }
+
+    pub fn get(&self) -> Option<ResetState> {
+        lock(&self.0).clone()
+    }
+
+    fn running(&self) -> bool {
+        self.get().is_some_and(|s| s.state == ResetPhase::Running)
+    }
+}
+
+/// `GET /stack`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StackStatus {
+    pub stack: StackKind,
+    pub fresh: bool,
+    pub reasons: Vec<String>,
+    pub reset: Option<ResetState>,
+    /// The run not ended, if any.
+    pub current_run: Option<String>,
+}
+
+/// What runs a profile on a stack.
+pub trait Backend: Send + Sync + 'static {
+    fn kind(&self) -> StackKind;
+    /// The service's intake workers when no override sets them.
+    fn default_workers(&self) -> u32;
+    /// The stack's container limits, as recorded with a run (`"none"` in `Local`).
+    fn limits(&self) -> Value;
+    /// Why the stack the next run would use is not fresh ([`crate::drive::freshness`]); empty
+    /// when it is.
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>>;
+    /// Runs `profile` with `workers`, feeding `run`; the driver checks freshness again.
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>>;
+    /// Recreates the stack, reporting each step; `None` where the stack cannot be reset
+    /// (`Local`: a new stack per run). The deployed reset is Task 9's.
+    fn reset(
+        self: Arc<Self>,
+        progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>>;
+    /// The image the ledger runs, as Docker names it (its image ID); `None` where there is no
+    /// container (`Local`) or Docker does not say.
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Why the control refused (the control API's error codes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// The id of the run not ended.
+    RunActive(String),
+    /// The profile is for another stack than the one served.
+    StackMismatch {
+        profile: StackKind,
+        stack: StackKind,
+    },
+    StackNotFresh(Vec<String>),
+    NoProfile(String),
+    BadOverride(String),
+    BadRequest(String),
+    NoRun(String),
+    Ended,
+    NotEnded,
+    ResetActive,
+    NotDeployed,
+    Internal(String),
+}
+
+impl ControlError {
+    /// The HTTP status and the error code.
+    pub fn code(&self) -> (u16, &'static str) {
+        match self {
+            ControlError::RunActive(_) => (409, "run_active"),
+            ControlError::StackMismatch { .. } => (409, "stack_mismatch"),
+            ControlError::StackNotFresh(_) => (409, "stack_not_fresh"),
+            ControlError::NoProfile(_) => (404, "no_profile"),
+            ControlError::BadOverride(_) => (400, "bad_override"),
+            ControlError::BadRequest(_) => (400, "bad_request"),
+            ControlError::NoRun(_) => (404, "no_run"),
+            ControlError::Ended => (409, "ended"),
+            ControlError::NotEnded => (409, "not_ended"),
+            ControlError::ResetActive => (409, "reset_active"),
+            ControlError::NotDeployed => (409, "not_deployed"),
+            ControlError::Internal(_) => (500, "internal"),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            ControlError::RunActive(id) => format!("run {id} is not ended"),
+            ControlError::StackMismatch { profile, stack } => format!(
+                "the profile is for the {} stack; this serves the {} stack",
+                kind_name(*profile),
+                kind_name(*stack)
+            ),
+            ControlError::StackNotFresh(r) => format!("the stack is not fresh: {}", r.join("; ")),
+            ControlError::NoProfile(p) => format!("no profile {p}"),
+            ControlError::BadOverride(e) => e.clone(),
+            ControlError::BadRequest(e) => e.clone(),
+            ControlError::NoRun(id) => format!("no run {id}"),
+            ControlError::Ended => "the run has ended".into(),
+            ControlError::NotEnded => "the run has not ended".into(),
+            ControlError::ResetActive => "a stack reset is running".into(),
+            ControlError::NotDeployed => "only the deployed stack can be reset".into(),
+            ControlError::Internal(e) => e.clone(),
+        }
+    }
+}
+
+fn kind_name(k: StackKind) -> &'static str {
+    match k {
+        StackKind::Local => "local",
+        StackKind::Deployed => "deployed",
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code().1, self.message())
+    }
+}
+
+/// `GET /profiles`' entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub path: String,
+    pub stack: StackKind,
+    pub accounts: u32,
+    pub first_day: Date,
+    pub last_day: Date,
+}
+
+/// `GET /runs`' entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run_id: String,
+    pub profile: String,
+    pub state: RunState,
+    pub started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ended_at: Option<Timestamp>,
+}
+
+impl From<&Status> for RunSummary {
+    fn from(s: &Status) -> RunSummary {
+        RunSummary {
+            run_id: s.run_id.clone(),
+            profile: s.profile.clone(),
+            state: s.state,
+            started_at: s.started_at,
+            ended_at: s.ended_at,
+        }
+    }
+}
+
+/// A run, live or past.
+pub enum Found {
+    Live(Arc<Run>),
+    Past(Value),
+}
+
+/// The default Prometheus address (`PROMETHEUS_URL`).
+pub const PROMETHEUS_URL: &str = "http://127.0.0.1:9090";
+
+/// One run at a time, on one backend; the runs' files under `runs`.
+#[derive(Clone)]
+pub struct RunControl {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    backend: Arc<dyn Backend>,
+    profiles: PathBuf,
+    runs: PathBuf,
+    current: Mutex<Option<Arc<Run>>>,
+    /// Held while a run starts, so two starts cannot both pass the checks.
+    starting: tokio::sync::Mutex<()>,
+    reset: ResetProgress,
+    prometheus: String,
+}
+
+impl RunControl {
+    pub fn new(backend: Arc<dyn Backend>, profiles: PathBuf, runs: PathBuf) -> RunControl {
+        RunControl {
+            inner: Arc::new(Inner {
+                backend,
+                profiles,
+                runs,
+                current: Mutex::new(None),
+                starting: tokio::sync::Mutex::new(()),
+                reset: ResetProgress::default(),
+                prometheus: std::env::var("PROMETHEUS_URL")
+                    .unwrap_or_else(|_| PROMETHEUS_URL.into()),
+            }),
+        }
+    }
+
+    /// Where Prometheus is asked whether it is ready (tests).
+    pub fn with_prometheus(self, url: impl Into<String>) -> RunControl {
+        let inner = Arc::try_unwrap(self.inner)
+            .ok()
+            .expect("with_prometheus before the control is shared");
+        RunControl {
+            inner: Arc::new(Inner {
+                prometheus: url.into(),
+                ..inner
+            }),
+        }
+    }
+
+    pub fn kind(&self) -> StackKind {
+        self.inner.backend.kind()
+    }
+
+    pub fn runs_dir(&self) -> &Path {
+        &self.inner.runs
+    }
+
+    /// The profiles under the profiles directory, by name.
+    pub fn profiles(&self) -> Result<Vec<(ProfileInfo, Profile)>, String> {
+        let dir = &self.inner.profiles;
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            match Profile::load(&path) {
+                Ok(p) => out.push((
+                    ProfileInfo {
+                        name: p.name.clone(),
+                        path: path.display().to_string(),
+                        stack: p.stack,
+                        accounts: p.accounts,
+                        first_day: p.first_day,
+                        last_day: p.last_day,
+                    },
+                    p,
+                )),
+                Err(e) => tracing::warn!("{}: {e}", path.display()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The current run, if any (ended or not).
+    pub fn current(&self) -> Option<Arc<Run>> {
+        lock(&self.inner.current).clone()
+    }
+
+    /// The id of the run not ended, if any.
+    pub fn active(&self) -> Option<String> {
+        self.current()
+            .filter(|r| !r.state().ended())
+            .map(|r| r.id())
+    }
+
+    /// Starts the profile named `name` (`POST /runs`).
+    pub async fn start(
+        &self,
+        name: &str,
+        seed: Option<u64>,
+        overrides: Overrides,
+    ) -> Result<Arc<Run>, ControlError> {
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
+        }
+        let profile = self
+            .profiles()
+            .map_err(ControlError::Internal)?
+            .into_iter()
+            .find(|(i, _)| i.name == name)
+            .map(|(_, p)| p)
+            .ok_or_else(|| ControlError::NoProfile(name.to_string()))?;
+        self.start_profile(profile, seed, overrides).await
+    }
+
+    /// Starts `profile` (`hptp-load run`, and [`RunControl::start`]): one run at a time, on a
+    /// fresh stack.
+    pub async fn start_profile(
+        &self,
+        profile: Profile,
+        seed: Option<u64>,
+        overrides: Overrides,
+    ) -> Result<Arc<Run>, ControlError> {
+        let _starting = self.inner.starting.lock().await;
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
+        }
+        let backend = self.inner.backend.clone();
+        if profile.stack != backend.kind() {
+            return Err(ControlError::StackMismatch {
+                profile: profile.stack,
+                stack: backend.kind(),
+            });
+        }
+        overrides.validate().map_err(ControlError::BadOverride)?;
+        if self.inner.reset.running() {
+            return Err(ControlError::ResetActive);
+        }
+        let reasons = backend
+            .freshness()
+            .await
+            .map_err(|e| ControlError::StackNotFresh(vec![e]))?;
+        if !reasons.is_empty() {
+            return Err(ControlError::StackNotFresh(reasons));
+        }
+        let (profile, params) = overrides.apply(profile, seed, backend.default_workers());
+        if let Some(a) = overrides.accounts {
+            // the fault schedule must still find its cohorts among the accounts
+            // (generating the plans is CPU work: off the runtime's threads)
+            let p = profile.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::faults::Schedule::from(&p, &crate::generate::Generator::new(&p)).map(|_| ())
+            })
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))?
+            .map_err(|e| ControlError::BadOverride(format!("accounts {a}: {e}")))?;
+        }
+        let started = Timestamp::now();
+        let run_id = self.new_id(started, &profile.name);
+        let dir = self.inner.runs.join(&run_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ControlError::Internal(format!("{}: {e}", dir.display())))?;
+        let transits = profile.transits.iter().map(|(t, _)| *t).collect();
+        let measure = Arc::new(Measure::new(transits));
+        let run = Arc::new(Run::managed(run_id, &profile, backend.kind(), measure));
+        let metrics = metrics_status(&self.inner.prometheus).await;
+        let mut commits = commits();
+        commits["ledger_image_id"] = json!(backend.ledger_image().await);
+        if let Some(w) = commit_mismatch(&commits) {
+            tracing::warn!("{w}");
+            eprintln!("hptp-load: WARNING: {w}");
+        }
+        let config = json!({
+            "run_id": run.id(),
+            "params": params,
+            "profile": profile_json(&profile),
+            "overrides": overrides,
+            "stack": { "kind": backend.kind(), "limits": backend.limits() },
+            "commits": commits,
+            "metrics": metrics,
+        });
+        write_json(&dir.join("config.json"), &config).map_err(ControlError::Internal)?;
+        *lock(&self.inner.current) = Some(run.clone());
+
+        let control = self.clone();
+        let r = run.clone();
+        tokio::spawn(async move {
+            let task = tokio::spawn(backend.execute(profile.clone(), params.workers, r.clone()));
+            let outcome = match task.await {
+                Ok(o) => o,
+                Err(e) => Err(format!("the run's task: {e}")),
+            };
+            control.finish(&r, &profile, config, outcome);
+        });
+        Ok(run)
+    }
+
+    /// `<UTC start>-<profile>`, unique under the runs directory.
+    fn new_id(&self, started: Timestamp, profile: &str) -> String {
+        let base = format!("{}-{profile}", started.strftime("%Y%m%dT%H%M%SZ"));
+        let mut id = base.clone();
+        let mut n = 1;
+        while self.inner.runs.join(&id).exists() {
+            n += 1;
+            id = format!("{base}-{n}");
+        }
+        id
+    }
+
+    /// The run's results: criteria, figures and files; then it shows as ended.
+    fn finish(
+        &self,
+        run: &Run,
+        profile: &Profile,
+        config: Value,
+        outcome: Result<Summary, String>,
+    ) {
+        let (summary, error) = match outcome {
+            Ok(s) => (s, None),
+            Err(e) => {
+                let s = Summary {
+                    findings: run.findings(),
+                    ..Summary::default()
+                };
+                (s, Some(e))
+            }
+        };
+        let findings = summary.findings.clone();
+        run.set_findings(findings.clone());
+        let snapshot = run.refresh_snapshot();
+        let figures = run.measure().figures();
+        let (state, criteria, judgements) = verdict(
+            &summary,
+            error.is_some(),
+            &profile.thresholds,
+            &figures.judged,
+        );
+        let ended_at = run.ended_at_now();
+        let mut status = run.status();
+        status.state = state;
+        status.phase = None;
+        status.criteria = criteria;
+        status.ended_at = Some(ended_at);
+
+        let mut figures_json = serde_json::to_value(&figures).unwrap_or(Value::Null);
+        let headline = figures_json
+            .as_object_mut()
+            .and_then(|m| m.remove("headline"))
+            .unwrap_or(Value::Null);
+        let series = figures_json
+            .as_object_mut()
+            .and_then(|m| m.remove("published_per_s"))
+            .unwrap_or(Value::Null);
+        let counts = run.finding_counts();
+        let mut notes = vec![
+            "submit-to-published latency is the broker's LogAppendTime minus the driver's send \
+             time: two clocks"
+                .to_string(),
+        ];
+        notes.push(
+            "in a closed loop the publish latency of a command answered 202 includes the queue's \
+             backlog ahead of it"
+                .into(),
+        );
+        notes.push(
+            "the headline pools every full-volume day's 1-second buckets, each day windowed by \
+             its first and last publication (broker time) and trimmed by 5% at each end"
+                .into(),
+        );
+        notes.extend(figures.notes.iter().cloned());
+        notes.extend(commit_mismatch(&config["commits"]));
+        if cfg!(target_os = "macos") {
+            notes.push(
+                "macOS: the brokers run in Docker Desktop's VM, whose clock can drift from the \
+                 host's, so submit-to-published latency carries that error"
+                    .into(),
+            );
+        }
+        let results = json!({
+            "run_id": status.run_id,
+            "status": status,
+            "params": config["params"],
+            "profile": config["profile"],
+            "stack": config["stack"],
+            "commits": config["commits"],
+            "metrics": config["metrics"],
+            "criteria": criteria,
+            "performance": judgements,
+            "headline": headline,
+            "published_per_s": series,
+            "figures": figures_json,
+            "ledger_rows_end": summary.ledger_rows_end,
+            "sent": summary.sent,
+            "accepted": summary.accepted,
+            "faults": summary.faults,
+            "findings": { "expected": counts.expected, "unexpected": counts.unexpected },
+            "error": error,
+            "snapshot": snapshot,
+            "notes": notes,
+        });
+        let dir = self.inner.runs.join(&status.run_id);
+        // each file on its own: results.json first, and a failure of one leaves the others
+        let written = [
+            (
+                "results.json",
+                write_json(&dir.join("results.json"), &results),
+            ),
+            (
+                "findings.json",
+                write_json(&dir.join("findings.json"), &json!(findings)),
+            ),
+            (
+                "latency.hlog",
+                run.measure().hdr_log(status.started_at).and_then(|log| {
+                    std::fs::write(dir.join("latency.hlog"), log).map_err(|e| e.to_string())
+                }),
+            ),
+        ];
+        for (file, r) in written {
+            if let Err(e) = r {
+                tracing::error!("run {}: writing {file}: {e}", status.run_id);
+            }
+        }
+        run.end(state, criteria, results);
+    }
+
+    /// A run by id: the current one, or a past one from its `results.json`.
+    pub fn find(&self, id: &str) -> Result<Found, ControlError> {
+        if let Some(r) = self.current().filter(|r| r.id() == id) {
+            return Ok(Found::Live(r));
+        }
+        let safe = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            && !id.starts_with('.');
+        let path = self.inner.runs.join(id).join("results.json");
+        if !safe || !path.is_file() {
+            return Err(ControlError::NoRun(id.to_string()));
+        }
+        read_json(&path)
+            .map(Found::Past)
+            .map_err(ControlError::Internal)
+    }
+
+    pub fn status(&self, id: &str) -> Result<Status, ControlError> {
+        match self.find(id)? {
+            Found::Live(r) => Ok(r.status()),
+            Found::Past(v) => serde_json::from_value(v["status"].clone())
+                .map_err(|e| ControlError::Internal(format!("{id}'s results.json: {e}"))),
+        }
+    }
+
+    /// `POST /runs/{id}/stop`: the status at once; the run ends after its current step.
+    pub fn stop(&self, id: &str) -> Result<Status, ControlError> {
+        match self.find(id)? {
+            Found::Live(r) if !r.state().ended() => {
+                r.stop();
+                Ok(r.status())
+            }
+            _ => Err(ControlError::Ended),
+        }
+    }
+
+    pub fn snapshot(&self, id: &str) -> Result<Value, ControlError> {
+        match self.find(id)? {
+            Found::Live(r) => Ok(json!(r.snapshot())),
+            Found::Past(v) => Ok(v["snapshot"].clone()),
+        }
+    }
+
+    pub fn findings(&self, id: &str) -> Result<Vec<Finding>, ControlError> {
+        match self.find(id)? {
+            Found::Live(r) => Ok(r.findings()),
+            Found::Past(_) => {
+                let path = self.inner.runs.join(id).join("findings.json");
+                let v = read_json(&path).map_err(ControlError::Internal)?;
+                serde_json::from_value(v).map_err(|e| ControlError::Internal(e.to_string()))
+            }
+        }
+    }
+
+    pub fn results(&self, id: &str) -> Result<Value, ControlError> {
+        match self.find(id)? {
+            Found::Live(r) => r.results().ok_or(ControlError::NotEnded),
+            Found::Past(v) => Ok(v),
+        }
+    }
+
+    /// The current run and the past runs under `runs/`, newest first.
+    pub fn runs(&self) -> Vec<RunSummary> {
+        let mut out: BTreeMap<String, RunSummary> = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&self.inner.runs) {
+            for e in entries.flatten() {
+                let path = e.path().join("results.json");
+                let status = read_json(&path)
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Status>(v["status"].clone()).ok());
+                if let Some(s) = status {
+                    out.insert(s.run_id.clone(), RunSummary::from(&s));
+                }
+            }
+        }
+        if let Some(r) = self.current() {
+            let s = r.status();
+            out.insert(s.run_id.clone(), RunSummary::from(&s));
+        }
+        let mut list: Vec<RunSummary> = out.into_values().collect();
+        list.sort_by_key(|r| std::cmp::Reverse(r.started_at));
+        list
+    }
+
+    /// `GET /stack`.
+    pub async fn stack(&self) -> StackStatus {
+        let (fresh, reasons) = match self.inner.backend.freshness().await {
+            Ok(r) => (r.is_empty(), r),
+            Err(e) => (false, vec![e]),
+        };
+        StackStatus {
+            stack: self.kind(),
+            fresh,
+            reasons,
+            reset: self.inner.reset.get(),
+            current_run: self.active(),
+        }
+    }
+
+    /// `POST /stack/reset`: starts the reset and returns at once.
+    pub fn reset(&self) -> Result<(), ControlError> {
+        if self.kind() != StackKind::Deployed {
+            return Err(ControlError::NotDeployed);
+        }
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
+        }
+        if self.inner.reset.running() {
+            return Err(ControlError::ResetActive);
+        }
+        let progress = self.inner.reset.clone();
+        progress.step("starting");
+        let Some(work) = self.inner.backend.clone().reset(progress.clone()) else {
+            *lock(&progress.0) = None;
+            return Err(ControlError::NotDeployed);
+        };
+        tokio::spawn(async move {
+            let r = work.await;
+            progress.end(r);
+        });
+        Ok(())
+    }
+}
+
+/// The run's state and criteria from what it found (spec, "Pass criteria").
+fn verdict(
+    s: &Summary,
+    error: bool,
+    thresholds: &Thresholds,
+    judged: &measure::Judged,
+) -> (RunState, Criteria, Vec<measure::Judgement>) {
+    let unexpected = |liveness: bool| {
+        s.findings
+            .iter()
+            .any(|f| !f.expected && (f.check == Check::Liveness) == liveness)
+    };
+    let stopped = s.state == Some(RunState::Stopped);
+    let complete = !error && !stopped;
+    let correctness = if unexpected(false) {
+        Criterion::Failed
+    } else if complete {
+        Criterion::Passed
+    } else {
+        Criterion::Pending
+    };
+    let liveness = if unexpected(true) || error {
+        Criterion::Failed
+    } else if complete && s.drained {
+        Criterion::Passed
+    } else {
+        Criterion::Pending
+    };
+    let (judged_c, judgements) = measure::judge(thresholds, judged);
+    let performance = match judged_c {
+        Criterion::NotSet => Criterion::NotSet,
+        c if complete => c,
+        _ => Criterion::Pending,
+    };
+    let state = if stopped {
+        RunState::Stopped
+    } else if complete
+        && correctness == Criterion::Passed
+        && liveness == Criterion::Passed
+        && performance != Criterion::Failed
+    {
+        RunState::Passed
+    } else {
+        RunState::Failed
+    };
+    (
+        state,
+        Criteria {
+            correctness,
+            liveness,
+            performance,
+        },
+        judgements,
+    )
+}
+
+fn profile_json(p: &Profile) -> Value {
+    json!({
+        "name": p.name,
+        "stack": p.stack,
+        "seed": p.seed,
+        "transits": p.transits.iter().map(|(t, z)| json!({"id": t, "zone": z})).collect::<Vec<_>>(),
+        "accounts": p.accounts,
+        "later_share": p.later_share,
+        "commands_per_day": p.commands_per_day,
+        "full_volume_days": p.full_volume_days.as_ref().map(|r| r
+            .iter()
+            .map(|r| json!({"from": r.start, "until": r.end}))
+            .collect::<Vec<_>>()),
+        "first_day": p.first_day,
+        "last_day": p.last_day,
+        "shape": Shape::from(p.load),
+        "faults": {
+            "day_end_failure": p.faults.day_end_failure,
+            "service_kill": p.faults.service_kill,
+            "connect_kill": p.faults.connect_kill,
+            "consumer_kills": p.faults.consumer_kills,
+            "rewritten_event": p.faults.rewritten_event,
+        },
+        "drain_timeout_s": p.drain_timeout.as_secs(),
+        "thresholds": p.thresholds,
+    })
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `git -C dir args`: its output, or `None` when git is missing (the image has none), the
+/// directory is not a clone, or git fails. `safe.directory=*`: a clone mounted into a container
+/// belongs to another user.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-c", "safe.directory=*", "-C"])
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The git commits of hptp-ledger (`HPTP_REPO_DIR`, else the tree built from), transaction-rules
+/// (beside it) and the harness's own tree; null where not found, git missing (the image) included.
+/// Also `image`, the commit the image was built from (`HPTP_IMAGE_COMMIT`, baked into it), and
+/// `clone`, the commit of the clone it runs against (`HPTP_CLONE_COMMIT`, which make and
+/// run-local.sh pass): null when unset.
+pub fn commits() -> Value {
+    let mut c = commits_at(&crate::stack::repo_dir());
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+    c["image"] = json!(var("HPTP_IMAGE_COMMIT"));
+    c["clone"] = json!(var("HPTP_CLONE_COMMIT"));
+    c
+}
+
+/// A note when the image was built from another commit than the clone's (its profiles,
+/// products and compose file): the results then describe the image's code, run with the
+/// clone's settings. Nothing when either is unknown.
+pub fn commit_mismatch(commits: &Value) -> Option<String> {
+    let known = |k: &str| {
+        commits[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "unknown")
+    };
+    let (image, clone) = (known("image")?, known("clone")?);
+    (image != clone).then(|| {
+        format!(
+            "the image was built from commit {image}, the clone is at {clone}: the code run is \
+             the image's, the profiles, products and stack settings the clone's"
+        )
+    })
+}
+
+/// [`commits`] of the repository at `repo`.
+pub fn commits_at(repo: &Path) -> Value {
+    let rules = repo.join("../transaction-rules-0.2");
+    json!({
+        "hptp_ledger": git(repo, &["rev-parse", "HEAD"]),
+        "hptp_ledger_dirty": git(repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+        "transaction_rules": git(&rules, &["rev-parse", "HEAD"]),
+        "harness_tree": git(repo, &["rev-parse", "HEAD:harness"]),
+    })
+}
+
+/// `metrics: {on, scrape_interval_s}`: Prometheus asked `GET /-/ready` at `url`; not ready is
+/// off. The scrape interval is read from its configuration, null if not found.
+pub async fn metrics_status(url: &str) -> Value {
+    let http = reqwest::Client::new();
+    let base = url.trim_end_matches('/');
+    let ready = http
+        .get(format!("{base}/-/ready"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+    if !ready {
+        return json!({ "on": false, "scrape_interval_s": null });
+    }
+    let interval = match http
+        .get(format!("{base}/api/v1/status/config"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        Ok(r) => r
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v["data"]["yaml"].as_str().and_then(scrape_interval)),
+        Err(_) => None,
+    };
+    json!({ "on": true, "scrape_interval_s": interval })
+}
+
+/// The global `scrape_interval` of a Prometheus configuration, in seconds.
+pub fn scrape_interval(yaml: &str) -> Option<f64> {
+    let value = yaml
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("scrape_interval:"))?
+        .trim();
+    let (n, unit) = value.split_at(value.find(|c: char| c.is_ascii_alphabetic())?);
+    let n: f64 = n.parse().ok()?;
+    Some(match unit {
+        "ms" => n / 1000.0,
+        "s" => n,
+        "m" => n * 60.0,
+        "h" => n * 3600.0,
+        _ => return None,
+    })
+}
+
+/// Runs each profile on a new `Local` stack (testcontainers; the components in-process),
+/// dropped when the run ends.
+pub struct LocalBackend;
+
+impl Backend for LocalBackend {
+    fn kind(&self) -> StackKind {
+        StackKind::Local
+    }
+
+    fn default_workers(&self) -> u32 {
+        local::WORKERS as u32
+    }
+
+    fn limits(&self) -> Value {
+        json!("none")
+    }
+
+    /// Always fresh: each run starts a stack of its own (the driver checks it again).
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>> {
+        // `Local::start` is not `Send` (testcontainers' exec): the run gets a thread and a
+        // runtime of its own, which the stack does not outlive
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("hptp-load-local".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .build();
+                let r = match rt {
+                    Ok(rt) => rt.block_on(async move {
+                        run.set_phase(Phase::Setup);
+                        let stack =
+                            Arc::new(Local::start_with_workers(&profile, workers as usize).await);
+                        let observer = Arc::new(Observer::start(&stack.brokers()).await?);
+                        let driver =
+                            Driver::new(profile, stack.clone(), observer.clone(), Model::new());
+                        drive_sampled(&driver, run, stack, observer).await
+                    }),
+                    Err(e) => Err(format!("the run's runtime: {e}")),
+                };
+                let _ = tx.send(r);
+            });
+        Box::pin(async move {
+            thread.map_err(|e| format!("the run's thread: {e}"))?;
+            rx.await
+                .unwrap_or_else(|_| Err("the run's thread ended without a result (a panic)".into()))
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        _progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>> {
+        None
+    }
+}
+
+/// Runs each profile on the deployed stack (`deploy/stack/compose.yaml`), which must be fresh:
+/// `make up`, or `POST /stack/reset` (`docker compose down -v`, `up -d`).
+pub struct DeployedBackend {
+    stack: Arc<Deployed>,
+}
+
+impl DeployedBackend {
+    pub fn new(stack: Deployed) -> DeployedBackend {
+        DeployedBackend {
+            stack: Arc::new(stack),
+        }
+    }
+}
+
+impl Backend for DeployedBackend {
+    fn kind(&self) -> StackKind {
+        StackKind::Deployed
+    }
+
+    fn default_workers(&self) -> u32 {
+        self.stack.workers()
+    }
+
+    /// The compose file sets no container limits: each container may use the host's.
+    fn limits(&self) -> Value {
+        json!("none")
+    }
+
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move { crate::drive::freshness(self.stack.as_ref()).await })
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>> {
+        // as `LocalBackend`: the driver runs on a thread and a runtime of its own
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stack = self.stack.clone();
+        let thread = std::thread::Builder::new()
+            .name("hptp-load-deployed".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .build();
+                let r = match rt {
+                    Ok(rt) => rt.block_on(async move {
+                        run.set_phase(Phase::Setup);
+                        stack.check_first_day(profile.first_day).await?;
+                        stack.ensure_workers(workers).await?;
+                        stack.begin_run().await?;
+                        let observer = Arc::new(Observer::start(&stack.brokers()).await?);
+                        let stack: Arc<dyn Stack> = stack;
+                        let driver =
+                            Driver::new(profile, stack.clone(), observer.clone(), Model::new());
+                        drive_sampled(&driver, run, stack, observer).await
+                    }),
+                    Err(e) => Err(format!("the run's runtime: {e}")),
+                };
+                let _ = tx.send(r);
+            });
+        Box::pin(async move {
+            thread.map_err(|e| format!("the run's thread: {e}"))?;
+            rx.await
+                .unwrap_or_else(|_| Err("the run's thread ended without a result (a panic)".into()))
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>> {
+        let stack = self.stack.clone();
+        Some(Box::pin(async move { stack.reset(&progress).await }))
+    }
+
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move { self.stack.image_id("ledger").await.ok() })
+    }
+}
+
+/// The deployed stack's backend, as `deploy/stack/.env` describes it.
+pub fn deployed_backend() -> Result<DeployedBackend, String> {
+    Deployed::open().map(DeployedBackend::new)
+}
+
+/// Runs `driver` with the sampler beside it, a sample a second, and one last sample after.
+pub async fn drive_sampled(
+    driver: &Driver,
+    run: Arc<Run>,
+    stack: Arc<dyn Stack>,
+    observer: Arc<Observer>,
+) -> Result<Summary, String> {
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let sampler = {
+        let (run, stack, observer) = (run.clone(), stack.clone(), observer.clone());
+        tokio::spawn(async move {
+            let mut admin = None;
+            loop {
+                if admin.is_none() {
+                    admin = ledger::db::connect(&stack.admin_db_url()).await.ok();
+                }
+                if let Some(c) = &admin {
+                    measure::sample(&run.measure(), stack.as_ref(), &observer, c).await;
+                    if c.is_closed() {
+                        admin = None;
+                    }
+                }
+                run.refresh_snapshot();
+                let last = *stopped.borrow();
+                if last {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = stopped.changed() => {}
+                }
+            }
+        })
+    };
+    let r = driver.run(&run).await;
+    let _ = stop.send(true);
+    let _ = sampler.await;
+    let o = r.map_err(|e| e.to_string())?;
+    Ok(Summary {
+        state: Some(o.state),
+        findings: o.findings,
+        drained: o.last_closed,
+        sent: o.sent,
+        accepted: o.accepted,
+        faults: o.faults,
+        ledger_rows_end: o.ledger_rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_built_from_another_commit_than_the_clone_is_noted() {
+        let c = |image: Value, clone: Value| json!({ "image": image, "clone": clone });
+        assert_eq!(commit_mismatch(&c(json!("abc"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("unknown"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(Value::Null, json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("abc"), Value::Null)), None);
+        let note = commit_mismatch(&c(json!("abc"), json!("def"))).unwrap();
+        assert!(note.contains("abc") && note.contains("def"), "{note}");
+    }
+
+    #[test]
+    fn the_commits_are_null_outside_a_clone() {
+        let dir = std::env::temp_dir().join(format!("commits-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = commits_at(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for k in ["hptp_ledger", "hptp_ledger_dirty", "harness_tree"] {
+            assert!(c[k].is_null(), "{k}: {c}");
+        }
+        // a directory that does not exist: null too, never an error
+        assert!(commits_at(Path::new("/nonexistent/hptp-ledger"))["hptp_ledger"].is_null());
+    }
+
+    #[test]
+    fn the_commits_of_this_clone_are_found() {
+        let c = commits_at(&crate::stack::repo_dir_from(None));
+        assert!(
+            c["hptp_ledger"].as_str().is_some_and(|h| h.len() == 40),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn the_scrape_interval_is_read_from_the_configuration() {
+        let yaml = "global:\n  scrape_interval: 15s\n  evaluation_interval: 1m\n";
+        assert_eq!(scrape_interval(yaml), Some(15.0));
+        assert_eq!(scrape_interval("  scrape_interval: 500ms"), Some(0.5));
+        assert_eq!(scrape_interval("  scrape_interval: 2m"), Some(120.0));
+        assert_eq!(scrape_interval("global: {}"), None);
+    }
+
+    #[test]
+    fn overrides_out_of_range_are_refused_and_the_rest_applied() {
+        let bad = [
+            Overrides {
+                workers: Some(0),
+                ..Overrides::default()
+            },
+            Overrides {
+                workers: Some(65),
+                ..Overrides::default()
+            },
+            Overrides {
+                accounts: Some(1_000_001),
+                ..Overrides::default()
+            },
+            Overrides {
+                commands_per_day: Some(0),
+                ..Overrides::default()
+            },
+            Overrides {
+                shape: Some(Shape::Closed { c: 0 }),
+                ..Overrides::default()
+            },
+            Overrides {
+                shape: Some(Shape::Open { rate: 0.0 }),
+                ..Overrides::default()
+            },
+        ];
+        for o in bad {
+            assert!(o.validate().is_err(), "{o:?}");
+        }
+        let ok = Overrides {
+            workers: Some(64),
+            accounts: Some(1_000_000),
+            commands_per_day: Some(1_000),
+            shape: Some(Shape::Open { rate: 0.5 }),
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    fn finding(check: Check, expected: bool) -> Finding {
+        let mut f = Finding::new(check, "x");
+        f.expected = expected;
+        f
+    }
+
+    #[test]
+    fn the_verdict_follows_the_pass_criteria() {
+        let t = Thresholds::default();
+        let j = measure::Judged::default();
+        let passed = Summary {
+            state: Some(RunState::Passed),
+            drained: true,
+            findings: vec![finding(Check::V7, true)],
+            ..Summary::default()
+        };
+        let (s, c, _) = verdict(&passed, false, &t, &j);
+        assert_eq!(s, RunState::Passed);
+        assert_eq!(
+            (c.correctness, c.liveness, c.performance),
+            (Criterion::Passed, Criterion::Passed, Criterion::NotSet)
+        );
+        let late = Summary {
+            findings: vec![finding(Check::Liveness, false)],
+            ..passed.clone()
+        };
+        let (s, c, _) = verdict(&late, false, &t, &j);
+        assert_eq!(
+            (s, c.correctness, c.liveness),
+            (RunState::Failed, Criterion::Passed, Criterion::Failed)
+        );
+        let stopped = Summary {
+            state: Some(RunState::Stopped),
+            drained: false,
+            ..passed.clone()
+        };
+        let (s, c, _) = verdict(&stopped, false, &t, &j);
+        assert_eq!(
+            (s, c.correctness, c.liveness),
+            (RunState::Stopped, Criterion::Pending, Criterion::Pending)
+        );
+        // a threshold that fails turns a passing run into a failed one
+        let strict = Thresholds {
+            max_p99_accept_ms: Some(1.0),
+            ..t
+        };
+        let slow = measure::Judged {
+            p99_accept_ms: Some(5.0),
+            ..j
+        };
+        let (s, c, _) = verdict(&passed, false, &strict, &slow);
+        assert_eq!((s, c.performance), (RunState::Failed, Criterion::Failed));
+        let (s, _, _) = verdict(&passed, true, &t, &j);
+        assert_eq!(s, RunState::Failed);
+    }
+}

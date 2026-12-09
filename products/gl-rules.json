@@ -1,0 +1,11 @@
+{
+  "rules": [
+    { "product": "everyday_savings", "posting_type": "deposit", "effective_from": "2026-01-01", "debit": "cash", "credit": "customer_deposits" },
+    { "product": "everyday_savings", "posting_type": "withdrawal", "effective_from": "2026-01-01", "debit": "customer_deposits", "credit": "cash" },
+    { "product": "everyday_savings", "posting_type": "accrual", "effective_from": "2026-01-01", "debit": "interest_expense", "credit": "interest_payable" },
+    { "product": "everyday_savings", "posting_type": "capitalise", "effective_from": "2026-01-01", "debit": "interest_payable", "credit": "customer_deposits" },
+    { "product": "everyday_savings", "posting_type": "withholding_tax", "effective_from": "2026-01-01", "debit": "customer_deposits", "credit": "tax_payable" },
+    { "product": "everyday_savings", "posting_type": "fee", "effective_from": "2026-01-01", "debit": "customer_deposits", "credit": "fee_income" },
+    { "product": "everyday_savings", "posting_type": "fee_waived", "effective_from": "2026-01-01", "debit": "fee_waived_memo", "credit": "fee_waived_contra" }
+  ]
+}

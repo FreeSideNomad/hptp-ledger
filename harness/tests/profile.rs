@@ -37,12 +37,22 @@ fn the_three_profiles_load() {
     assert_eq!(ci.faults, FaultSet::all());
     assert!(ci.full_volume_days.is_none());
     assert!(matches!(ci.load, Load::Closed { .. }));
+    // V4's postings: every account but in `throughput`
+    assert_eq!(ci.postings_sample, 1.0);
 
     let smoke = Profile::load(profile_path("smoke")).unwrap();
     assert_eq!(smoke.stack, StackKind::Deployed);
-    assert_eq!(smoke.transits.len(), 3);
-    assert_eq!(smoke.accounts, 1000);
+    assert_eq!(smoke.transits.len(), 2);
+    assert_eq!(smoke.accounts, 100);
     assert_eq!(smoke.first_day, date(2026, 12, 31));
+    assert_eq!(smoke.faults, FaultSet::none());
+
+    let soak = Profile::load(profile_path("soak")).unwrap();
+    assert_eq!(soak.stack, StackKind::Deployed);
+    assert_eq!(soak.transits.len(), 3);
+    assert_eq!(soak.accounts, 1000);
+    assert_eq!(soak.first_day, date(2026, 12, 31));
+    assert_eq!(soak.faults, FaultSet::all());
 
     let t = Profile::load(profile_path("throughput")).unwrap();
     assert_eq!(t.transits.len(), 4);
@@ -57,6 +67,8 @@ fn the_three_profiles_load() {
     // No profile sets a threshold yet.
     assert_eq!(t.thresholds, Default::default());
     assert_eq!(t.drain_timeout.as_secs(), 3600);
+    assert_eq!(t.postings_sample, 0.01);
+    assert_eq!(smoke.postings_sample, 1.0);
 }
 
 #[test]

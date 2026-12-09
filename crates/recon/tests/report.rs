@@ -4,7 +4,7 @@ mod support;
 use jiff::civil::{Date, date};
 use ledger::repair::AccountSnapshot;
 use recon::report::{DayReport, LedgerBreakKind};
-use recon::state::Recon;
+use recon::state::{LedgerRead, Recon};
 use rust_decimal_macros::dec;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -15,12 +15,7 @@ const D1: Date = date(2027, 2, 2);
 const D2: Date = date(2027, 2, 3);
 
 /// The ledger's read of every counted account, with postings from `day`.
-fn reads(
-    r: &Recon,
-    chains: &[&Chain],
-    t: i32,
-    day: Date,
-) -> BTreeMap<i64, Option<AccountSnapshot>> {
+fn reads(r: &Recon, chains: &[&Chain], t: i32, day: Date) -> BTreeMap<i64, LedgerRead> {
     r.counted(t, day)
         .into_iter()
         .map(|id| {
@@ -28,9 +23,20 @@ fn reads(
                 .iter()
                 .find(|c| c.events.rows[0].account_id == id)
                 .unwrap();
-            (id, Some(c.snapshot(day, day.tomorrow().unwrap())))
+            (
+                id,
+                sent_now(r, id, Some(c.snapshot(day, day.tomorrow().unwrap()))),
+            )
         })
         .collect()
+}
+
+/// A read of `id` sent now, answering `snapshot`.
+fn sent_now(r: &Recon, id: i64, snapshot: Option<AccountSnapshot>) -> LedgerRead {
+    LedgerRead {
+        sent: r.applied(id),
+        snapshot,
+    }
 }
 
 fn json(r: &DayReport) -> Value {
@@ -171,7 +177,8 @@ fn one_account_ledger_break(edit: impl FnOnce(&mut AccountSnapshot), kind: Ledge
     feed(&mut r, &a);
     let mut s = a.snapshot(D1, D2);
     edit(&mut s);
-    let report = r.report(T1, D1, &BTreeMap::from([(1, Some(s))])).unwrap();
+    let read = sent_now(&r, 1, Some(s));
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
     assert_eq!(report.ledger_breaks.len(), 1, "{kind:?}");
     assert_eq!(report.ledger_breaks[0].kind, kind);
     assert!(!report.balanced);
@@ -208,7 +215,8 @@ fn a_missing_account_is_an_account_break_and_a_ledger_ahead_is_none() {
     let mut r = recon();
     let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
     feed(&mut r, &a);
-    let report = r.report(T1, D1, &BTreeMap::from([(1, None)])).unwrap();
+    let read = sent_now(&r, 1, None);
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
     assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Account);
 
     let mut r = recon();
@@ -218,9 +226,8 @@ fn a_missing_account_is_an_account_break_and_a_ledger_ahead_is_none() {
         .deposit(dec!(5), D1)
         .close(D1)
         .deposit(dec!(1), D2);
-    let report = r
-        .report(T1, D1, &BTreeMap::from([(1, Some(ahead.snapshot(D1, D2)))]))
-        .unwrap();
+    let read = sent_now(&r, 1, Some(ahead.snapshot(D1, D2)));
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
     assert!(report.ledger_breaks.is_empty());
     assert!(report.balanced);
 }
@@ -268,7 +275,7 @@ fn a_late_opening_leaves_the_report_and_is_written_once_done() {
     let late = late.close(D1);
     feed(&mut r, &late);
     assert_eq!(r.late_due(), vec![(T1, D1, 2)]);
-    let arrival = r.late(T1, D1, 2, Some(&late.snapshot(D1, D2)));
+    let arrival = r.late(T1, D1, 2, &sent_now(&r, 2, Some(late.snapshot(D1, D2))));
     let v: Value = serde_json::from_slice(&arrival.to_bytes()).unwrap();
     assert_eq!(v["account_id"], 2);
     assert_eq!(v["lines"][0]["amount"], "9");
@@ -329,4 +336,130 @@ fn a_report_path_parses_back() {
         recon::store::parse_report_path("reports/dt=2027-02-02/transit=12/late/5.json"),
         None
     );
+}
+
+/// An event applied while the day's read is in flight: the ledger answered at the version
+/// applied when the read was sent, which is no break and forces no repair.
+#[test]
+fn an_event_applied_while_the_days_read_is_in_flight_is_no_break() {
+    let mut r = recon();
+    let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+    feed(&mut r, &a);
+    let sent = r.applied(1);
+    assert_eq!(sent, a.version());
+    let snapshot = Some(a.snapshot(D1, D2));
+    let a = a.deposit(dec!(1), D2);
+    feed(&mut r, &a);
+    assert_eq!(r.applied(1), sent + 1);
+    let read = LedgerRead { sent, snapshot };
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+    assert!(
+        report.ledger_breaks.is_empty(),
+        "{:?}",
+        report.ledger_breaks
+    );
+    assert!(report.balanced);
+    assert!(report.accounts.repaired.is_empty());
+    assert!(r.repairs_due(seen()).is_empty());
+}
+
+/// A ledger behind the version applied when the read was sent lost a version: still a break,
+/// with an event applied in flight or not.
+#[test]
+fn a_ledger_behind_the_version_applied_when_the_read_was_sent_is_a_break() {
+    let mut r = recon();
+    let before = Chain::new(1, T1).open(D1).deposit(dec!(5), D1);
+    let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+    feed(&mut r, &a);
+    let sent = r.applied(1);
+    let a = a.deposit(dec!(1), D2);
+    feed(&mut r, &a);
+    let read = LedgerRead {
+        sent,
+        snapshot: Some(before.snapshot(D1, D2)),
+    };
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+    assert_eq!(report.ledger_breaks.len(), 1, "{:?}", report.ledger_breaks);
+    assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Version);
+    assert!(!report.balanced);
+    assert_eq!(r.repairs_due(seen()), vec![1]);
+}
+
+/// A late arrival's read is checked the same way.
+#[test]
+fn a_late_arrivals_read_is_checked_against_the_version_applied_when_it_was_sent() {
+    let mut r = recon();
+    let a = Chain::new(1, T1).open(D1).close(D1);
+    feed(&mut r, &a);
+    r.report(T1, D1, &reads(&r, &[&a], T1, D1)).unwrap();
+    let late = Chain::new(2, T1).open(D1).deposit(dec!(9), D1).close(D1);
+    feed(&mut r, &late);
+    let sent = r.applied(2);
+    let snapshot = Some(late.snapshot(D1, D2));
+    let late = late.deposit(dec!(1), D2);
+    feed(&mut r, &late);
+    let arrival = r.late(T1, D1, 2, &LedgerRead { sent, snapshot });
+    assert!(
+        arrival.ledger_breaks.is_empty(),
+        "{:?}",
+        arrival.ledger_breaks
+    );
+    assert!(r.repairs_due(seen()).is_empty());
+}
+
+/// The ledger answers the version applied when the read was sent with a wrong hash while a
+/// later version has since been applied: the hash is checked at the answered version.
+#[test]
+fn a_wrong_hash_at_the_version_applied_when_the_read_was_sent_is_a_break() {
+    let mut r = recon();
+    let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+    feed(&mut r, &a);
+    let sent = r.applied(1);
+    let mut snapshot = a.snapshot(D1, D2);
+    snapshot.last_hash = Some("wrong".into());
+    let a = a.deposit(dec!(1), D2);
+    feed(&mut r, &a);
+    assert_eq!(r.applied(1), sent + 1);
+    let read = LedgerRead {
+        sent,
+        snapshot: Some(snapshot),
+    };
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+    assert_eq!(report.ledger_breaks.len(), 1, "{:?}", report.ledger_breaks);
+    assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Hash);
+    assert!(!report.balanced);
+}
+
+/// The ledger answers the in-flight version (`sent + 1`): its hash is checked too.
+#[test]
+fn the_in_flight_version_is_hash_checked() {
+    for wrong in [false, true] {
+        let mut r = recon();
+        let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+        feed(&mut r, &a);
+        let sent = r.applied(1);
+        let a = a.deposit(dec!(1), D2);
+        feed(&mut r, &a);
+        assert_eq!(r.applied(1), sent + 1);
+        let mut snapshot = a.snapshot(D1, D2);
+        assert_eq!(snapshot.version, sent + 1);
+        if wrong {
+            snapshot.last_hash = Some("wrong".into());
+        }
+        let read = LedgerRead {
+            sent,
+            snapshot: Some(snapshot),
+        };
+        let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+        if wrong {
+            assert_eq!(report.ledger_breaks.len(), 1, "{:?}", report.ledger_breaks);
+            assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Hash);
+        } else {
+            assert!(
+                report.ledger_breaks.is_empty(),
+                "{:?}",
+                report.ledger_breaks
+            );
+        }
+    }
 }

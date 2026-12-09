@@ -1,0 +1,357 @@
+# The deployed stack for the load harness (plan 10 spec, "The two stacks"): three KRaft
+# brokers, Kafka Connect, PostgreSQL with pgmq, MinIO, MongoDB, a one-shot init, and the ledger
+# service and its four consumers from one image (`hptp <role>`), and in the profile `load` the
+# load harness's control API from that image too. Every port is on 127.0.0.1.
+#
+#   make up                      # the stack and `load` (or: HPTP_REPO_DIR=$PWD docker compose
+#                                #   -f deploy/stack/compose.yaml --profile load up -d)
+#   make preflight smoke         # hptp-load in the image, on the stack's network
+#   make down                    # ... --profile load down -v: the next run needs a new stack
+#
+# Settings shared by the containers are in .env beside this file; `GL_FIRST_DAY` there is the
+# profile's first day. `PRODUCT_PATH` (the ledger's) and `WORKERS` come from the environment:
+# the harness sets them on every compose call. See README.md.
+name: hptp-stack
+
+# The consumers use the image the ledger's service pulls or builds (`up --build` builds once).
+x-platform: &platform
+  image: ghcr.io/freesidenomad/hptp-ledger:latest
+  pull_policy: never
+  restart: on-failure
+  volumes:
+    - ../../products:/app/products:ro
+    - ./products:/app/stack-products:ro
+
+x-kafka: &kafka
+  image: apache/kafka-native:3.8.0
+  env_file: ../kafka/broker.env
+  healthcheck:
+    test: ["CMD", "nc", "-z", "127.0.0.1", "9092"]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: aHB0cC1zdGFjay1rYWZrYQ
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENERS: DOCKER://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,HOST://0.0.0.0:9094
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+
+x-brokers: &brokers kafka-1:9092,kafka-2:9092,kafka-3:9092
+
+x-repair-url: &repair-url postgres://ledger_repair:${LEDGER_REPAIR_PASSWORD}@postgres:5432/ledger
+
+x-after-init: &after-init
+  init:
+    condition: service_completed_successfully
+
+services:
+  kafka-1:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "1"
+      KAFKA_ADVERTISED_LISTENERS: DOCKER://kafka-1:9092,HOST://127.0.0.1:${KAFKA_1_PORT}
+    ports: ["127.0.0.1:${KAFKA_1_PORT}:9094"]
+
+  kafka-2:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "2"
+      KAFKA_ADVERTISED_LISTENERS: DOCKER://kafka-2:9092,HOST://127.0.0.1:${KAFKA_2_PORT}
+    ports: ["127.0.0.1:${KAFKA_2_PORT}:9094"]
+
+  kafka-3:
+    <<: *kafka
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "3"
+      KAFKA_ADVERTISED_LISTENERS: DOCKER://kafka-3:9092,HOST://127.0.0.1:${KAFKA_3_PORT}
+    ports: ["127.0.0.1:${KAFKA_3_PORT}:9094"]
+
+  postgres:
+    image: ghcr.io/pgmq/pg17-pgmq:v1.13.2
+    # logical decoding for Debezium; 300 connections (plan 11's worker containers); the rest
+    # sized for one host
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_connections=300
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+    shm_size: 1gb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ledger
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/gl.sql:/docker-entrypoint-initdb.d/gl.sql:ro
+    ports: ["127.0.0.1:${POSTGRES_PORT}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d ledger"]
+      interval: 2s
+      retries: 60
+
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    restart: on-failure
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: *brokers
+      GROUP_ID: ledger-outbox
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "3"
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      # deploy/debezium/ledger-outbox.json reads these
+      LEDGER_DB_HOST: postgres
+      LEDGER_DB_PORT: "5432"
+      LEDGER_DB_USER: ${POSTGRES_USER:-postgres}
+      LEDGER_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      LEDGER_DB_NAME: ledger
+      LEDGER_EVENTS_PARTITIONS: "12"
+      LEDGER_EVENTS_REPLICATION: "3"
+      LEDGER_EVENTS_MIN_ISR: "2"
+    ports: ["127.0.0.1:${CONNECT_PORT}:8083"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8083/"]
+      interval: 3s
+      retries: 100
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    # the server, and the buckets created once it answers: the archiver's, the GL's, and
+    # reconciliation's reports
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        minio server /tmp/data --address :9000 &
+        export HOME=/tmp
+        until mc alias set local http://127.0.0.1:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; do sleep 1; done
+        mc mb -p local/archive local/gl-days local/recon
+        wait
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
+    ports: ["127.0.0.1:${MINIO_PORT}:9000"]
+    healthcheck:
+      test: ["CMD-SHELL", "HOME=/tmp mc ls local/recon >/dev/null"]
+      interval: 2s
+      retries: 60
+
+  mongodb:
+    image: mongo:7.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      READSTORE_MONGO_PASSWORD: ${READSTORE_MONGO_PASSWORD}
+      RECON_MONGO_PASSWORD: ${RECON_MONGO_PASSWORD}
+    volumes:
+      - ./mongodb/users.js:/docker-entrypoint-initdb.d/users.js:ro
+    ports: ["127.0.0.1:${MONGODB_PORT}:27017"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 2s
+      retries: 60
+
+  ledger:
+    <<: *platform
+    pull_policy: missing
+    build:
+      context: ../..
+      additional_contexts:
+        engine: ../../../transaction-rules-0.2
+      # the commit built (HPTP_IMAGE_COMMIT in the image): `make up`/`make build` pass HEAD
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
+    command: ["all"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    stop_grace_period: 30s
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/ledger
+      PRODUCT_PATH: ${PRODUCT_PATH:-/app/products/everyday_savings.v2.json}
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN}
+      CLOCK: simulated
+      SWEEP_INTERVAL_SECS: "1"
+      WORKERS: ${WORKERS:-4}
+    ports:
+      - "127.0.0.1:${LEDGER_PORT}:8080"
+      - "127.0.0.1:${OPERATOR_PORT}:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 150
+
+  init:
+    image: ghcr.io/pgmq/pg17-pgmq:v1.13.2
+    entrypoint: ["bash", "/init/init.sh"]
+    restart: "no"
+    depends_on:
+      ledger: { condition: service_healthy }
+      connect: { condition: service_healthy }
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      LEDGER_REPAIR_PASSWORD: ${LEDGER_REPAIR_PASSWORD}
+    volumes:
+      - ./init/init.sh:/init/init.sh:ro
+      - ../debezium/ledger-outbox.json:/init/ledger-outbox.json:ro
+
+  readstore:
+    <<: *platform
+    command: ["readstore"]
+    depends_on:
+      <<: *after-init
+      mongodb: { condition: service_healthy }
+    environment:
+      KAFKA_BROKERS: *brokers
+      LEDGER_REPAIR_URL: *repair-url
+      MONGODB_URI: mongodb://readstore:${READSTORE_MONGO_PASSWORD}@mongodb:27017/?authSource=readstore
+      MONGODB_DATABASE: readstore
+      PRODUCT_PATH: /app/products/everyday_savings.v2.json
+
+  gl:
+    <<: *platform
+    command: ["gl"]
+    # hptp-gl stops on Ctrl-C (SIGINT), and may take a while to write its open day
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    depends_on:
+      <<: *after-init
+      minio: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/gl
+      LEDGER_REPAIR_URL: *repair-url
+      PRODUCT_PATH: /app/products/everyday_savings.v2.json
+      GL_RULES_PATH: /app/products/gl-rules.json
+      GL_BUCKET: gl-days
+      GL_FIRST_DAY: ${GL_FIRST_DAY}
+      KAFKA_BROKERS: *brokers
+      AWS_ENDPOINT: http://minio:9000
+      AWS_ALLOW_HTTP: "true"
+      AWS_ACCESS_KEY_ID: ${MINIO_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
+      AWS_REGION: us-east-1
+
+  archiver:
+    <<: *platform
+    command: ["archiver"]
+    depends_on:
+      <<: *after-init
+      minio: { condition: service_healthy }
+    environment:
+      KAFKA_BROKERS: *brokers
+      S3_BUCKET: archive
+      S3_ENDPOINT: http://minio:9000
+      # the last batch is written within the drain
+      ARCHIVE_MAX_AGE_SECS: "2"
+      AWS_ACCESS_KEY_ID: ${MINIO_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
+      AWS_REGION: us-east-1
+
+  recon:
+    <<: *platform
+    command: ["recon"]
+    depends_on:
+      <<: *after-init
+      minio: { condition: service_healthy }
+      mongodb: { condition: service_healthy }
+    environment:
+      KAFKA_BROKERS: *brokers
+      LEDGER_REPAIR_URL: *repair-url
+      PRODUCT_PATHS: /app/products/everyday_savings.v2.json
+      GL_FIRST_DAY: ${GL_FIRST_DAY}
+      S3_ENDPOINT: http://minio:9000
+      RECON_BUCKET: recon
+      GL_BUCKET: gl-days
+      # ARCHIVE_BUCKET unset: reconciliation's audit off (the harness audits the archive)
+      MONGODB_URI: mongodb://recon:${RECON_MONGO_PASSWORD}@mongodb:27017/?authSource=readstore
+      MONGODB_DATABASE: readstore
+      SETTLE_EVERY_SECS: "1"
+      AWS_ACCESS_KEY_ID: ${MINIO_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
+      AWS_REGION: us-east-1
+
+  # The load harness's control API, `hptp-load serve --stack deployed`, from the same image, in
+  # the compose profile `load`: `make up` starts it (`--profile load`); a plain `up`/`down`
+  # leaves it alone, so the harness's own `POST /stack/reset` (`down -v`, `up -d`, run from
+  # inside this container) recreates the stack without stopping itself. `make down` removes it.
+  #
+  # It drives the stack with `docker compose` through the host's Docker socket: FULL CONTROL OF
+  # THE HOST'S DOCKER, acceptable for a local test stack only. It runs as root because the
+  # socket is root's (`root:root 660` on Docker Desktop, `root:docker` on Linux).
+  #
+  # The clone is mounted at its own host path (HPTP_REPO_DIR, which `make up` sets): compose,
+  # run in here, hands the stack's relative bind mounts to the Docker host as host paths. Runs
+  # are written to the clone's runs/. Inside the network the harness reaches kafka-N:9092,
+  # postgres:5432, ledger:8080/8081, connect:8083, minio:9000, mongodb:27017
+  # (HPTP_STACK_NETWORK=1). It listens on 0.0.0.0 in here (--allow-remote), published on
+  # 127.0.0.1 only, on the same port inside and out (its Host check names the port).
+  load:
+    image: ghcr.io/freesidenomad/hptp-ledger:latest
+    pull_policy: never
+    profiles: ["load"]
+    command:
+      - load
+      - --stack
+      - deployed
+      - --addr
+      - 0.0.0.0:${LOAD_PORT:-8090}
+      - --allow-remote
+    user: root
+    restart: "no"
+    depends_on:
+      <<: *after-init
+    working_dir: ${HPTP_REPO_DIR:-/hptp-repo-dir-unset}
+    environment:
+      HPTP_REPO_DIR: ${HPTP_REPO_DIR:-}
+      HPTP_STACK_NETWORK: "1"
+      # the clone's HEAD, recorded with each run beside the image's own commit
+      HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../..:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}
+    ports: ["127.0.0.1:${LOAD_PORT:-8090}:${LOAD_PORT:-8090}"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'curl -fsS -H "Host: 127.0.0.1:${LOAD_PORT:-8090}" http://127.0.0.1:${LOAD_PORT:-8090}/profiles >/dev/null'
+      interval: 2s
+      retries: 30
+
+volumes:
+  pgdata:

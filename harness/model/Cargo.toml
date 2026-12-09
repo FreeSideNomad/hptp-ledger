@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # The reference model's independence is enforced here: nothing but these three crates, and no
 # hptp-ledger crate. A test in `harness` (tests/model_independence.rs) fails if this list grows.

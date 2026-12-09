@@ -217,7 +217,7 @@ fn back_valued_dates_are_truncated_at_opening() {
 #[test]
 fn no_ordinary_account_can_reach_the_poison_threshold() {
     let poison = Decimal::new(5_000_000_000 * 100, 2);
-    for name in ["ci", "smoke", "throughput"] {
+    for name in ["ci", "smoke", "soak", "throughput"] {
         let p = load(name);
         let g = Generator::new(&p);
         let bound = g.max_ordinary_balance();
@@ -269,7 +269,7 @@ fn month_ends(p: &Profile) -> Vec<Date> {
 
 #[test]
 fn each_directed_case_lands_on_its_day() {
-    for name in ["ci", "smoke", "throughput"] {
+    for name in ["ci", "smoke", "soak", "throughput"] {
         let p = load(name);
         let g = Generator::new(&p);
         let plans = g.accounts();
@@ -322,7 +322,7 @@ fn each_directed_case_lands_on_its_day() {
 
 #[test]
 fn directed_cases_are_placed_after_each_month_end_and_before_it() {
-    for name in ["ci", "smoke", "throughput"] {
+    for name in ["ci", "smoke", "soak", "throughput"] {
         let p = load(name);
         let g = Generator::new(&p);
         for m in month_ends(&p) {
@@ -357,7 +357,7 @@ fn directed_cases_are_placed_after_each_month_end_and_before_it() {
 
 #[test]
 fn the_negative_day_case_crosses_a_month_end_in_each_profile() {
-    for name in ["ci", "smoke", "throughput"] {
+    for name in ["ci", "smoke", "soak", "throughput"] {
         let p = load(name);
         let g = Generator::new(&p);
         let crossing = days(&p).into_iter().any(|d| {

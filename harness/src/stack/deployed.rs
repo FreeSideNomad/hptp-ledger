@@ -1,0 +1,881 @@
+//! The deployed stack (spec, "The two stacks"): `deploy/stack/compose.yaml`, started by hand
+//! (`make up`) or by [`Deployed::reset`], and reached on its 127.0.0.1 ports. Faults are
+//! `docker compose kill` and `up -d`.
+//!
+//! The settings are those of `deploy/stack/.env`, each overridden by the environment of the
+//! same name, as compose reads them. The ledger's `PRODUCT_PATH` and `WORKERS` are this
+//! harness's: every compose call passes both, so a restart keeps them, and the harness checks
+//! `WORKERS` in the ledger container's environment after each restart.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use jiff::civil::Date;
+use object_store::ObjectStore;
+use object_store::aws::AmazonS3Builder;
+use rdkafka::ClientConfig;
+use rdkafka::producer::{FutureProducer, FutureRecord};
+
+use super::{CONSUMERS, Faults, MongoUris, READSTORE_DB, Stack};
+use crate::control::ResetProgress;
+use crate::observe::TOPIC;
+use crate::profile::StackKind;
+
+/// The ledger's product inside its container unless a fault says otherwise.
+pub const DEFAULT_PRODUCT: &str = "/app/products/everyday_savings.v2.json";
+/// Where the repository's `products/` and the stack's `products/` are mounted.
+const PRODUCTS_MOUNT: &str = "/app/products";
+const STACK_PRODUCTS_MOUNT: &str = "/app/stack-products";
+/// The ledger's intake workers when neither the environment nor `.env` sets them.
+pub const WORKERS: u32 = 4;
+/// A restart that takes longer than this is a failure.
+const HEALTH_LIMIT: Duration = Duration::from_secs(180);
+/// A consumer restarted by Docker this many times during a run has stopped (a crash loop).
+const RESTART_LOOP: i64 = 5;
+
+/// Each address the harness reaches: its `.env` setting (the port on 127.0.0.1, from the host),
+/// and the service and port inside the stack's network (compose.yaml's container ports; Kafka's
+/// listener `DOCKER`).
+pub const ADDRESSES: [(&str, &str, u16); 9] = [
+    ("LEDGER_PORT", "ledger", 8080),
+    ("OPERATOR_PORT", "ledger", 8081),
+    ("POSTGRES_PORT", "postgres", 5432),
+    ("KAFKA_1_PORT", "kafka-1", 9092),
+    ("KAFKA_2_PORT", "kafka-2", 9092),
+    ("KAFKA_3_PORT", "kafka-3", 9092),
+    ("CONNECT_PORT", "connect", 8083),
+    ("MINIO_PORT", "minio", 9000),
+    ("MONGODB_PORT", "mongodb", 27017),
+];
+
+/// How the harness reaches the stack: from the host on its 127.0.0.1 ports (the default), or
+/// from a container on the stack's network (`HPTP_STACK_NETWORK=1`: the `load` service).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Host,
+    Network,
+}
+
+impl Reach {
+    /// `HPTP_STACK_NETWORK`: `1` or `true` is [`Reach::Network`]; unset, empty or `0` the host.
+    pub fn from_var(var: Option<&str>) -> Result<Reach, String> {
+        match var.map(str::trim) {
+            None | Some("" | "0" | "false") => Ok(Reach::Host),
+            Some("1" | "true") => Ok(Reach::Network),
+            Some(v) => Err(format!("HPTP_STACK_NETWORK={v}: 1 or 0")),
+        }
+    }
+
+    fn from_env() -> Result<Reach, String> {
+        Reach::from_var(std::env::var("HPTP_STACK_NETWORK").ok().as_deref())
+    }
+}
+
+/// The address of `setting` (one of [`ADDRESSES`]): `127.0.0.1:<its .env port>` from the host,
+/// `<service>:<port>` on the stack's network.
+pub fn address(reach: Reach, settings: &BTreeMap<String, String>, setting: &str) -> String {
+    match reach {
+        Reach::Host => format!(
+            "127.0.0.1:{}",
+            settings.get(setting).map_or("", |p| p.as_str())
+        ),
+        Reach::Network => ADDRESSES
+            .iter()
+            .find(|(s, ..)| *s == setting)
+            .map(|(_, service, port)| format!("{service}:{port}"))
+            .unwrap_or_else(|| panic!("{setting} is not an address")),
+    }
+}
+
+/// The stack's directory: `HPTP_STACK_DIR`, or the repository's `deploy/stack` (see
+/// [`super::repo_dir`]).
+pub fn stack_dir() -> PathBuf {
+    std::env::var_os("HPTP_STACK_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| super::repo_dir().join("deploy/stack"), PathBuf::from)
+}
+
+/// `KEY=VALUE` lines; `#` comments and blank lines skipped, quotes around a value removed.
+pub fn parse_env(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(v);
+            (k.trim().to_string(), v.to_string())
+        })
+        .collect()
+}
+
+/// The value of `NAME=value` in a container's environment.
+pub fn env_value<'a>(env: &'a [String], name: &str) -> Option<&'a str> {
+    env.iter().find_map(|e| {
+        e.split_once('=')
+            .filter(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    })
+}
+
+/// A consumer's container as `docker inspect` gives it: why it counts as stopped, if it does.
+/// `baseline` is its restart count when the run began.
+pub fn stopped_why(status: &str, exit: i64, restarts: i64, baseline: i64) -> Option<String> {
+    match status {
+        "exited" | "dead" => Some(format!("its container {status} with code {exit}")),
+        _ if restarts - baseline >= RESTART_LOOP => Some(format!(
+            "restarted {} times by Docker during the run (last exit code {exit})",
+            restarts - baseline
+        )),
+        _ => None,
+    }
+}
+
+/// The product's path inside the containers: a file of the repository's `products/` or of the
+/// stack's `products/` (what [`Stack::products_dir`] gives).
+pub fn container_path(
+    path: &Path,
+    repo_products: &Path,
+    stack_products: &Path,
+) -> Result<String, String> {
+    let canon = |p: &Path| {
+        p.canonicalize()
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let file = canon(path)?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{}: no file name", path.display()))?;
+    let parent = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    if parent == canon(repo_products)? {
+        Ok(format!("{PRODUCTS_MOUNT}/{name}"))
+    } else if parent == canon(stack_products)? {
+        Ok(format!("{STACK_PRODUCTS_MOUNT}/{name}"))
+    } else {
+        Err(format!(
+            "{}: not in {} or {}, the directories mounted into the containers",
+            path.display(),
+            repo_products.display(),
+            stack_products.display()
+        ))
+    }
+}
+
+/// What the ledger runs: its compose settings.
+#[derive(Clone, Debug)]
+struct LedgerSettings {
+    product: String,
+    workers: u32,
+}
+
+pub struct Deployed {
+    dir: PathBuf,
+    reach: Reach,
+    settings: BTreeMap<String, String>,
+    ledger: Mutex<LedgerSettings>,
+    /// Each consumer's Docker restart count when the run began.
+    baseline: Mutex<BTreeMap<String, i64>>,
+}
+
+impl Deployed {
+    /// The stack of [`stack_dir`], as its `.env` describes it, reached as `HPTP_STACK_NETWORK`
+    /// says. Nothing is started.
+    pub fn open() -> Result<Deployed, String> {
+        let reach = Reach::from_env()?;
+        if reach == Reach::Network && std::env::var_os("HPTP_REPO_DIR").is_none_or(|d| d.is_empty())
+        {
+            // compose resolves the stack's bind mounts on the Docker host: the clone must be
+            // mounted at its host path, and HPTP_REPO_DIR must name it
+            return Err(
+                "HPTP_STACK_NETWORK=1 needs HPTP_REPO_DIR: the clone's path on the \
+                        Docker host, mounted at the same path in this container"
+                    .into(),
+            );
+        }
+        Deployed::at(stack_dir(), reach)
+    }
+
+    pub fn at(dir: PathBuf, reach: Reach) -> Result<Deployed, String> {
+        let env = dir.join(".env");
+        let text = std::fs::read_to_string(&env).map_err(|e| format!("{}: {e}", env.display()))?;
+        let mut settings = parse_env(&text);
+        for (k, v) in settings.iter_mut() {
+            if let Ok(over) = std::env::var(k) {
+                *v = over;
+            }
+        }
+        let workers = match settings.get("WORKERS") {
+            Some(w) => w.parse().map_err(|e| format!("WORKERS {w}: {e}"))?,
+            None => WORKERS,
+        };
+        Ok(Deployed {
+            dir,
+            reach,
+            settings,
+            ledger: Mutex::new(LedgerSettings {
+                product: DEFAULT_PRODUCT.into(),
+                workers,
+            }),
+            baseline: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn setting(&self, name: &str) -> Result<&str, String> {
+        self.settings
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| format!("{name} is not set in {}", self.dir.join(".env").display()))
+    }
+
+    /// Where one of [`ADDRESSES`] is, from where the harness runs.
+    fn local(&self, setting: &str) -> String {
+        address(self.reach, &self.settings, setting)
+    }
+
+    /// The ledger's intake workers as the next compose call sets them.
+    pub fn workers(&self) -> u32 {
+        self.ledger_settings().workers
+    }
+
+    fn ledger_settings(&self) -> LedgerSettings {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn compose_command(&self) -> tokio::process::Command {
+        let s = self.ledger_settings();
+        let mut c = tokio::process::Command::new("docker");
+        c.arg("compose")
+            .arg("-f")
+            .arg(self.dir.join("compose.yaml"))
+            .arg("--project-directory")
+            .arg(&self.dir)
+            .env("PRODUCT_PATH", &s.product)
+            .env("WORKERS", s.workers.to_string())
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// `docker compose <args>`: its standard output, or its standard error as the error.
+    pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
+        let out = self
+            .compose_command()
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| format!("docker compose: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!(
+                "docker compose {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// A service's container id, stopped ones included.
+    async fn container(&self, service: &str) -> Result<String, String> {
+        let id = self.compose(&["ps", "-a", "-q", service]).await?;
+        id.lines()
+            .next()
+            .map(str::to_string)
+            .ok_or_else(|| format!("no container for {service}"))
+    }
+
+    async fn inspect(&self, id: &str, format: &str) -> Result<String, String> {
+        let out = tokio::process::Command::new("docker")
+            .args(["inspect", "--format", format, id])
+            .output()
+            .await
+            .map_err(|e| format!("docker inspect: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(format!(
+                "docker inspect {id}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// The image ID a service's container runs.
+    pub async fn image_id(&self, service: &str) -> Result<String, String> {
+        let id = self.container(service).await?;
+        self.inspect(&id, "{{.Image}}").await
+    }
+
+    /// A service's container environment.
+    pub async fn container_env(&self, service: &str) -> Result<Vec<String>, String> {
+        let id = self.container(service).await?;
+        let json = self.inspect(&id, "{{json .Config.Env}}").await?;
+        serde_json::from_str(&json).map_err(|e| format!("{service}'s environment: {e}"))
+    }
+
+    /// The setting `name` in `service`'s container is `want`, or an error naming both.
+    async fn check_env(&self, service: &str, name: &str, want: &str) -> Result<(), String> {
+        let env = self.container_env(service).await?;
+        match env_value(&env, name) {
+            Some(v) if v == want => Ok(()),
+            found => Err(format!(
+                "{service} runs with {name}={}, not {want}",
+                found.unwrap_or("(unset)")
+            )),
+        }
+    }
+
+    /// The GL and reconciliation start on the profile's first day (`GL_FIRST_DAY` in `.env`).
+    pub async fn check_first_day(&self, first: Date) -> Result<(), String> {
+        for service in ["gl", "recon"] {
+            self.check_env(service, "GL_FIRST_DAY", &first.to_string())
+                .await
+                .map_err(|e| {
+                    format!("{e}: set GL_FIRST_DAY in .env to the profile's first day and reset")
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Runs the ledger with `workers` intake workers: recreated if it runs with others.
+    pub async fn ensure_workers(&self, workers: u32) -> Result<(), String> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workers = workers;
+        let env = self.container_env("ledger").await?;
+        if env_value(&env, "WORKERS") == Some(workers.to_string().as_str()) {
+            return Ok(());
+        }
+        self.compose(&["up", "-d", "--no-deps", "ledger"]).await?;
+        self.wait_healthy().await?;
+        self.check_env("ledger", "WORKERS", &workers.to_string())
+            .await
+    }
+
+    /// Notes each consumer's Docker restart count: a run counts its own restarts.
+    pub async fn begin_run(&self) -> Result<(), String> {
+        self.rebaseline(&CONSUMERS).await
+    }
+
+    /// Notes `services`' Docker restart counts now: at the run's start, and after a start by
+    /// hand, which resets the count.
+    async fn rebaseline(&self, services: &[&str]) -> Result<(), String> {
+        for name in services {
+            let id = self.container(name).await?;
+            let n: i64 = self
+                .inspect(&id, "{{.RestartCount}}")
+                .await?
+                .parse()
+                .unwrap_or(0);
+            self.baseline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name.to_string(), n);
+        }
+        Ok(())
+    }
+
+    async fn wait_healthy(&self) -> Result<(), String> {
+        let url = format!("{}/health", self.intake_url());
+        let http = reqwest::Client::new();
+        let start = Instant::now();
+        loop {
+            if let Ok(r) = http.get(&url).timeout(Duration::from_secs(3)).send().await {
+                if r.status() == 200 {
+                    return Ok(());
+                }
+            }
+            if start.elapsed() > HEALTH_LIMIT {
+                return Err(format!("the ledger is not healthy at {url}"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The connector and its task run and the replication slot is active.
+    async fn wait_connector(&self) -> Result<(), String> {
+        let url = format!(
+            "http://{}/connectors/ledger-outbox/status",
+            self.local("CONNECT_PORT")
+        );
+        let start = Instant::now();
+        loop {
+            let running = match reqwest::get(&url).await {
+                Ok(r) => r.json::<serde_json::Value>().await.is_ok_and(|s| {
+                    s["connector"]["state"] == "RUNNING" && s["tasks"][0]["state"] == "RUNNING"
+                }),
+                Err(_) => false,
+            };
+            if running {
+                if let Ok(c) = ledger::db::connect(&self.admin_db_url()).await {
+                    let active = c
+                        .query_opt(
+                            "SELECT 1 FROM pg_replication_slots WHERE slot_name = 'ledger_outbox' AND active",
+                            &[],
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if active {
+                        return Ok(());
+                    }
+                }
+            }
+            if start.elapsed() > HEALTH_LIMIT {
+                return Err("the connector did not run again".into());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// `docker compose down -v` and `up -d`, then the ledger healthy and `init` exited 0
+    /// (`POST /stack/reset`). The products the harness wrote are removed.
+    pub async fn reset(&self, progress: &ResetProgress) -> Result<(), String> {
+        progress.step("docker compose down -v");
+        self.compose(&["down", "-v", "--remove-orphans"]).await?;
+        self.clear_products()?;
+        {
+            let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            l.product = DEFAULT_PRODUCT.into();
+        }
+        progress.step("docker compose up -d");
+        self.compose(&["up", "-d"]).await?;
+        progress.step("waiting for the ledger's health and init's exit");
+        self.wait_ready().await
+    }
+
+    /// The ledger healthy and `init` exited 0.
+    pub async fn wait_ready(&self) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            if let Ok(id) = self.container("init").await {
+                let s = self
+                    .inspect(&id, "{{.State.Status}} {{.State.ExitCode}}")
+                    .await?;
+                match s.split_once(' ') {
+                    Some(("exited", "0")) => break,
+                    Some(("exited", code)) => {
+                        return Err(format!(
+                            "init exited with code {code}: see `docker compose logs init`"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if start.elapsed() > HEALTH_LIMIT {
+                return Err("init did not finish".into());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.wait_healthy().await
+    }
+
+    fn clear_products(&self) -> Result<(), String> {
+        let dir = self.products_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(());
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.file_name().is_some_and(|n| n != ".gitignore") {
+                std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn restart_ledger_container(
+        &self,
+        product: Option<&Path>,
+        graceful: bool,
+    ) -> Result<(), String> {
+        if let Some(p) = product {
+            let repo_products = super::repo_products();
+            let path = container_path(p, &repo_products, &self.products_dir())?;
+            self.ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .product = path;
+        }
+        if graceful {
+            self.compose(&["stop", "-t", "30", "ledger"]).await?;
+        } else {
+            self.compose(&["kill", "ledger"]).await?;
+        }
+        self.compose(&["up", "-d", "--no-deps", "ledger"]).await?;
+        self.wait_healthy().await?;
+        let s = self.ledger_settings();
+        self.check_env("ledger", "PRODUCT_PATH", &s.product).await?;
+        // the run's workers, checked after each restart (a difference stops the run)
+        self.check_env("ledger", "WORKERS", &s.workers.to_string())
+            .await
+    }
+
+    async fn restart_service(&self, name: &str) -> Result<(), String> {
+        self.compose(&["kill", name]).await?;
+        self.compose(&["up", "-d", "--no-deps", name]).await?;
+        Ok(())
+    }
+
+    async fn produce(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", self.brokers())
+            .create()
+            .map_err(|e| e.to_string())?;
+        producer
+            .send(
+                FutureRecord::to(TOPIC).key(key).payload(value),
+                Duration::from_secs(30),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|(e, _)| e.to_string())
+    }
+
+    /// Each consumer's container: status, exit code, restart count. A failing docker call is
+    /// an error, never "no consumer stopped".
+    async fn consumer_states(&self) -> Result<Vec<(String, String, i64, i64)>, String> {
+        let mut args = vec!["ps", "-a", "--format", "{{.Service}} {{.ID}}"];
+        args.extend(CONSUMERS);
+        let listed = self.compose(&args).await?;
+        let mut states = Vec::new();
+        for line in listed.lines() {
+            let Some((service, id)) = line.split_once(' ') else {
+                continue;
+            };
+            let text = self
+                .inspect(
+                    id,
+                    "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}",
+                )
+                .await?;
+            let mut f = text.split_whitespace();
+            let (Some(status), Some(exit), Some(restarts)) = (f.next(), f.next(), f.next()) else {
+                return Err(format!("docker inspect {service}: {text:?}"));
+            };
+            states.push((
+                service.to_string(),
+                status.to_string(),
+                exit.parse().unwrap_or(0),
+                restarts.parse().unwrap_or(0),
+            ));
+        }
+        let missing: Vec<&str> = CONSUMERS
+            .iter()
+            .copied()
+            .filter(|c| !states.iter().any(|(s, ..)| s == c))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("no container for {}", missing.join(", ")));
+        }
+        Ok(states)
+    }
+}
+
+impl Stack for Deployed {
+    fn kind(&self) -> StackKind {
+        StackKind::Deployed
+    }
+
+    fn intake_url(&self) -> String {
+        format!("http://{}", self.local("LEDGER_PORT"))
+    }
+
+    fn operator_url(&self) -> String {
+        format!("http://{}", self.local("OPERATOR_PORT"))
+    }
+
+    fn operator_token(&self) -> String {
+        self.setting("OPERATOR_TOKEN").unwrap_or_default().into()
+    }
+
+    fn admin_db_url(&self) -> String {
+        format!(
+            "postgres://{}:{}@{}/ledger",
+            self.setting("POSTGRES_USER").unwrap_or("postgres"),
+            self.setting("POSTGRES_PASSWORD").unwrap_or_default(),
+            self.local("POSTGRES_PORT")
+        )
+    }
+
+    fn repair_db_url(&self) -> String {
+        format!(
+            "postgres://ledger_repair:{}@{}/ledger",
+            self.setting("LEDGER_REPAIR_PASSWORD").unwrap_or_default(),
+            self.local("POSTGRES_PORT")
+        )
+    }
+
+    fn gl_db_url(&self) -> String {
+        format!(
+            "postgres://{}:{}@{}/gl",
+            self.setting("POSTGRES_USER").unwrap_or("postgres"),
+            self.setting("POSTGRES_PASSWORD").unwrap_or_default(),
+            self.local("POSTGRES_PORT")
+        )
+    }
+
+    fn brokers(&self) -> String {
+        ["KAFKA_1_PORT", "KAFKA_2_PORT", "KAFKA_3_PORT"]
+            .iter()
+            .map(|p| self.local(p))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn objects(&self, bucket: &str) -> Arc<dyn ObjectStore> {
+        Arc::new(
+            AmazonS3Builder::new()
+                .with_endpoint(format!("http://{}", self.local("MINIO_PORT")))
+                .with_bucket_name(bucket)
+                .with_access_key_id(self.setting("MINIO_USER").unwrap_or_default())
+                .with_secret_access_key(self.setting("MINIO_PASSWORD").unwrap_or_default())
+                .with_region("us-east-1")
+                .with_allow_http(true)
+                .build()
+                .expect("an S3 client"),
+        )
+    }
+
+    fn products_dir(&self) -> PathBuf {
+        self.dir.join("products")
+    }
+
+    fn mongo(&self) -> MongoUris {
+        let at = self.local("MONGODB_PORT");
+        MongoUris {
+            uri: format!(
+                "mongodb://readstore:{}@{at}/?authSource={READSTORE_DB}",
+                self.setting("READSTORE_MONGO_PASSWORD").unwrap_or_default()
+            ),
+            reader_uri: format!(
+                "mongodb://recon:{}@{at}/?authSource={READSTORE_DB}",
+                self.setting("RECON_MONGO_PASSWORD").unwrap_or_default()
+            ),
+            database: READSTORE_DB.into(),
+        }
+    }
+
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>> {
+        async move {
+            let states = match self.consumer_states().await {
+                Ok(s) => s,
+                Err(e) => return vec![format!("the consumers' containers: {e}")],
+            };
+            let base = self
+                .baseline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            states
+                .into_iter()
+                .filter_map(|(service, status, exit, restarts)| {
+                    let b = base.get(&service).copied().unwrap_or(restarts);
+                    stopped_why(&status, exit, restarts, b).map(|why| format!("{service}: {why}"))
+                })
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn faults(&self) -> &dyn Faults {
+        self
+    }
+}
+
+impl Faults for Deployed {
+    fn restart_ledger<'a>(
+        &'a self,
+        product: Option<&'a Path>,
+        graceful: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.restart_ledger_container(product, graceful).boxed()
+    }
+
+    fn restart_connect(&self) -> BoxFuture<'_, Result<(), String>> {
+        async move {
+            self.restart_service("connect").await?;
+            self.wait_connector().await
+        }
+        .boxed()
+    }
+
+    fn restart_consumer<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        async move {
+            if !CONSUMERS.contains(&name) {
+                return Err(format!("no consumer {name}"));
+            }
+            self.restart_service(name).await?;
+            // a start by hand resets Docker's restart count
+            self.rebaseline(&[name]).await
+        }
+        .boxed()
+    }
+
+    fn produce_raw<'a>(
+        &'a self,
+        key: &'a [u8],
+        value: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.produce(key, value).boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_env_file_is_read_as_compose_reads_it() {
+        let m = parse_env("# c\n\nA=1\nB = two \nC=\"q v\"\nD='s'\nnot a line\nE=x=y\n");
+        assert_eq!(m["A"], "1");
+        assert_eq!(m["B"], "two");
+        assert_eq!(m["C"], "q v");
+        assert_eq!(m["D"], "s");
+        assert_eq!(m["E"], "x=y");
+        assert_eq!(m.len(), 5);
+    }
+
+    #[test]
+    fn the_stacks_env_file_sets_what_the_harness_reads() {
+        let d = Deployed::at(stack_dir(), Reach::Host).expect("deploy/stack/.env");
+        for name in [
+            "GL_FIRST_DAY",
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "LEDGER_REPAIR_PASSWORD",
+            "OPERATOR_TOKEN",
+            "MINIO_USER",
+            "MINIO_PASSWORD",
+            "READSTORE_MONGO_PASSWORD",
+            "RECON_MONGO_PASSWORD",
+            "LEDGER_PORT",
+            "OPERATOR_PORT",
+            "POSTGRES_PORT",
+            "KAFKA_1_PORT",
+            "KAFKA_2_PORT",
+            "KAFKA_3_PORT",
+            "CONNECT_PORT",
+            "MINIO_PORT",
+            "MONGODB_PORT",
+        ] {
+            assert!(d.setting(name).is_ok(), "{name}");
+        }
+        assert_eq!(d.brokers().split(',').count(), 3);
+        assert!(d.intake_url().starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn the_stack_is_reached_on_its_host_ports_or_on_its_network() {
+        assert_eq!(Reach::from_var(None), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("")), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("0")), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("1")), Ok(Reach::Network));
+        assert_eq!(Reach::from_var(Some("true")), Ok(Reach::Network));
+        assert!(Reach::from_var(Some("yes")).is_err());
+
+        let host = Deployed::at(stack_dir(), Reach::Host).unwrap();
+        let net = Deployed::at(stack_dir(), Reach::Network).unwrap();
+        assert_eq!(
+            host.brokers(),
+            "127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094"
+        );
+        assert_eq!(net.brokers(), "kafka-1:9092,kafka-2:9092,kafka-3:9092");
+        assert_eq!(net.intake_url(), "http://ledger:8080");
+        assert_eq!(net.operator_url(), "http://ledger:8081");
+        assert_eq!(host.intake_url(), "http://127.0.0.1:18080");
+        assert_eq!(
+            net.admin_db_url(),
+            "postgres://postgres:postgres@postgres:5432/ledger"
+        );
+        assert_eq!(
+            net.repair_db_url(),
+            "postgres://ledger_repair:repair@postgres:5432/ledger"
+        );
+        assert_eq!(
+            net.gl_db_url(),
+            "postgres://postgres:postgres@postgres:5432/gl"
+        );
+        assert!(net.mongo().uri.contains("@mongodb:27017/"));
+        assert!(net.mongo().reader_uri.contains("@mongodb:27017/"));
+        assert_eq!(net.local("CONNECT_PORT"), "connect:8083");
+        assert_eq!(net.local("MINIO_PORT"), "minio:9000");
+        // the products are the same files either way
+        assert_eq!(net.products_dir(), host.products_dir());
+    }
+
+    #[test]
+    fn the_network_addresses_are_compose_yamls_container_ports() {
+        let compose = std::fs::read_to_string(stack_dir().join("compose.yaml")).unwrap();
+        for (setting, service, port) in ADDRESSES {
+            if let Some(n) = service.strip_prefix("kafka-") {
+                // the brokers' listener for the stack's network, advertised as kafka-N:9092
+                assert!(
+                    compose.contains(&format!("DOCKER://kafka-{n}:{port}")),
+                    "{service}:{port}"
+                );
+                assert!(
+                    compose.contains(&format!("${{{setting}}}:9094")),
+                    "{setting}"
+                );
+            } else {
+                assert!(
+                    compose.contains(&format!("\"127.0.0.1:${{{setting}}}:{port}\"")),
+                    "{setting} -> {service}:{port}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_containers_setting_is_found_by_name() {
+        let env = vec!["WORKERS=8".to_string(), "PRODUCT_PATH=/a=b".to_string()];
+        assert_eq!(env_value(&env, "WORKERS"), Some("8"));
+        assert_eq!(env_value(&env, "PRODUCT_PATH"), Some("/a=b"));
+        assert_eq!(env_value(&env, "WORK"), None);
+    }
+
+    #[test]
+    fn a_consumer_has_stopped_when_exited_or_in_a_restart_loop() {
+        assert_eq!(stopped_why("running", 0, 3, 3), None);
+        assert_eq!(stopped_why("restarting", 1, 7, 3), None);
+        assert!(stopped_why("restarting", 1, 8, 3).is_some());
+        assert!(stopped_why("exited", 0, 0, 0).unwrap().contains("code 0"));
+        assert!(stopped_why("dead", 137, 0, 0).is_some());
+    }
+
+    #[test]
+    fn a_product_is_mapped_into_the_containers() {
+        let base = std::env::temp_dir().join(format!("deployed-paths-{}", std::process::id()));
+        let (repo, stack) = (base.join("products"), base.join("stack"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&stack).unwrap();
+        std::fs::write(repo.join("p.json"), "{}").unwrap();
+        std::fs::write(stack.join("poisoned.json"), "{}").unwrap();
+        std::fs::write(base.join("elsewhere.json"), "{}").unwrap();
+        assert_eq!(
+            container_path(&repo.join("p.json"), &repo, &stack).unwrap(),
+            "/app/products/p.json"
+        );
+        assert_eq!(
+            container_path(&stack.join("../stack/poisoned.json"), &repo, &stack).unwrap(),
+            "/app/stack-products/poisoned.json"
+        );
+        assert!(container_path(&base.join("elsewhere.json"), &repo, &stack).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

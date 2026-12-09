@@ -31,6 +31,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use support::{Cluster, TIME_ZONE};
 use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
@@ -370,7 +371,14 @@ impl Run {
     }
 
     async fn start(&mut self) -> Result<Gl, GlError> {
-        consumer::start(&self.config, &mut self.io, &product(2)).await
+        consumer::start(
+            &self.config,
+            &mut self.io,
+            &product(2),
+            &AtomicBool::new(false),
+        )
+        .await
+        .map(|gl| gl.expect("not stopped"))
     }
 
     /// Turn `gl` until `done` holds after a turn; panics after 120 s.

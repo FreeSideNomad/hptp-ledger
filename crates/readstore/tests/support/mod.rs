@@ -172,3 +172,87 @@ pub fn with(event: &[u8], field: &str, value: serde_json::Value) -> Vec<u8> {
     v[field] = value;
     v.to_string().into_bytes()
 }
+
+/// Kafka in KRaft mode on a free host port, with `auto.create.topics.enable` false as the
+/// deployment has it: a topic exists only once created. The container and its brokers.
+pub async fn kafka() -> (ContainerAsync<testcontainers::GenericImage>, String) {
+    use testcontainers::core::{IntoContainerPort, WaitFor};
+    // the host port is chosen before Kafka starts (it must advertise it), so another process
+    // can take it in between: try again with another
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = testcontainers::GenericImage::new("apache/kafka-native", "3.8.0")
+            .with_wait_for(WaitFor::message_on_stdout("Kafka Server started"))
+            .with_env_var("KAFKA_NODE_ID", "1")
+            .with_env_var("KAFKA_PROCESS_ROLES", "broker,controller")
+            .with_env_var(
+                "KAFKA_LISTENERS",
+                "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093",
+            )
+            .with_env_var(
+                "KAFKA_ADVERTISED_LISTENERS",
+                format!("PLAINTEXT://127.0.0.1:{port}"),
+            )
+            .with_env_var(
+                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
+                "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
+            )
+            .with_env_var("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER")
+            .with_env_var("KAFKA_INTER_BROKER_LISTENER_NAME", "PLAINTEXT")
+            .with_env_var("KAFKA_CONTROLLER_QUORUM_VOTERS", "1@localhost:9093")
+            .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
+            .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
+            .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
+            .with_mapped_port(port, 9092.tcp())
+            .start()
+            .await;
+        match started {
+            Ok(k) => return (k, format!("127.0.0.1:{port}")),
+            Err(e) if attempt < 3 => eprintln!("Kafka did not start ({e}); trying again"),
+            Err(e) => panic!("Kafka did not start: {e}"),
+        }
+    }
+}
+
+/// Create `topic` with three partitions; panics if it exists already.
+pub async fn create_topic(brokers: &str, topic: &str) {
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::client::DefaultClientContext;
+    let admin: AdminClient<DefaultClientContext> = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    let created = admin
+        .create_topics(
+            &[NewTopic::new(topic, 3, TopicReplication::Fixed(1))],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap();
+    for r in created {
+        r.unwrap_or_else(|(t, e)| panic!("creating {t}: {e}"));
+    }
+}
+
+/// Write one message to `topic`.
+pub async fn produce(brokers: &str, topic: &str, key: &str, value: &[u8]) {
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+    let producer: FutureProducer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    producer
+        .send(
+            FutureRecord::to(topic).key(key).payload(value),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|(e, _)| e)
+        .unwrap();
+}

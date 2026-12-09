@@ -6,19 +6,18 @@
 //! events and its model log; none starts a second run. They are steps of one test because a
 //! stack shared between `#[tokio::test]`s would outlive their runtimes and leak its containers.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use harness::drive::{
-    self, AnswerHook, DriveError, Driver, ModelOp, RunControl, RunOutcome, RunState,
-};
+use harness::drive::{self, AnswerHook, DriveError, Driver, ModelOp, Run, RunOutcome, RunState};
 use harness::generate::{AccountPlan, Generator};
 use harness::observe::Observer;
 use harness::profile::Profile;
 use harness::stack::Stack;
 use harness::stack::local::Local;
-use harness::verify::{self, Check, Finding};
+use harness::verify::{self, Allowed, Check, Finding};
 use harness_model::{Kind, Model};
 use jiff::ToSpan;
 use jiff::civil::Date;
@@ -87,27 +86,15 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 /// it did, so the model never holds it.
 struct Ghost<'a> {
     plan: &'a AccountPlan,
-    id: i64,
+    allowed: Allowed,
+    ids: BTreeMap<Uuid, i64>,
 }
 
 impl Ghost<'_> {
-    /// The findings the ghost must cause, and only these: its opening never answered, and its
-    /// one outcome event; its commands not sent; the ledger's events for it unknown to the model.
+    /// The findings the ghost must cause, and only these: what the driver's allowed list for an
+    /// unanswered opening marks expected ([`Allowed::unanswered_opening`]).
     fn caused(&self, f: &Finding) -> bool {
-        let txn = self.plan.opening_txn.to_string();
-        match f.check {
-            Check::V3 => {
-                f.detail.starts_with(&txn)
-                    || f.detail
-                        .contains(&format!("for account number {} not sent", self.plan.number))
-            }
-            Check::V2 => {
-                f.account == Some(self.id)
-                    && f.detail
-                        .starts_with("events for an account the model never opened")
-            }
-            _ => false,
-        }
+        self.allowed.allows(f, &self.ids)
     }
 }
 
@@ -153,16 +140,21 @@ async fn the_local_stack_runs_a_short_profile() {
         ghost: ghost_plan.opening_txn,
         done: AtomicBool::new(false),
     }))
+    .allow(Allowed::unanswered_opening(
+        ghost_plan.number,
+        ghost_plan.opening_txn,
+    ))
     .with_resend_limit(RESEND_LIMIT)
     .keep_events()
     .keep_log();
-    let control = RunControl::new();
+    let control = Run::new();
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!("run took {:?}", ran.elapsed());
     let ghost = Ghost {
         plan: ghost_plan,
-        id: outcome.ids[&ghost_plan.opening_txn],
+        allowed: Allowed::unanswered_opening(ghost_plan.number, ghost_plan.opening_txn),
+        ids: outcome.ids.clone(),
     };
 
     a_short_run_matches_the_model(&profile, &control, &outcome, lost);
@@ -180,16 +172,22 @@ async fn the_local_stack_runs_a_short_profile() {
 /// twice and has one outcome event.
 fn a_short_run_matches_the_model(
     profile: &Profile,
-    control: &RunControl,
+    control: &Run,
     outcome: &RunOutcome,
     lost: Uuid,
 ) {
     for f in &outcome.findings {
         eprintln!("finding: {f}");
     }
-    // the ghost's findings make the run fail
-    assert_eq!(outcome.state, RunState::Failed);
-    assert_eq!(control.state(), RunState::Failed);
+    // the ghost's findings are the only ones, each on the allowed list: the run passes
+    assert!(!outcome.findings.is_empty());
+    assert!(
+        outcome.findings.iter().all(|f| f.expected),
+        "{:#?}",
+        outcome.unexpected()
+    );
+    assert_eq!(outcome.state, RunState::Passed);
+    assert_eq!(control.state(), RunState::Passed);
     let days: Vec<Date> = profile.first_day.series(1.day()).take(5).collect();
     assert_eq!(outcome.barriers, days);
     assert_eq!(*days.last().unwrap(), profile.last_day);
@@ -282,6 +280,7 @@ fn an_unanswered_opening_is_a_finding_and_the_run_goes_on(
         .take_while(|d| *d <= profile.last_day)
         .collect();
     assert_eq!(v2_days, want);
+    // and nothing else
     let other: Vec<&Finding> = outcome
         .findings
         .iter()
@@ -298,7 +297,7 @@ async fn a_second_run_is_refused(profile: &Profile, stack: &Arc<Local>, observer
         observer.clone(),
         Model::new(),
     );
-    let control = RunControl::new();
+    let control = Run::new();
     match again.run(&control).await {
         Err(DriveError::StackNotFresh(reasons)) => {
             assert!(reasons.iter().any(|r| r.contains("clock")), "{reasons:?}");

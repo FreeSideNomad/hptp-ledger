@@ -1,0 +1,754 @@
+//! The control API (plan 10, Task 8; design, "The control API"): every route's status codes
+//! and JSON over the real `RunControl` with a fake backend (a scripted run, a fake stack, a
+//! fake reset). No containers.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use futures::future::BoxFuture;
+use harness::api::{self, Access};
+use harness::control::{Backend, Phase, ResetProgress, Run, RunControl, RunState, Summary};
+use harness::measure::now_ms;
+use harness::profile::{Profile, StackKind};
+use harness::verify::{Check, Finding};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const PORT: u16 = 8090;
+const UI: &str = "http://localhost:5173";
+
+/// A scripted run: running on its first day, one expected finding and one `202`, until it is
+/// stopped (`stopped`) or released (`passed`, drained).
+struct Fake {
+    kind: StackKind,
+    not_fresh: Mutex<Vec<String>>,
+    release: AtomicBool,
+    /// The profile and workers the last run was given.
+    given: Mutex<Option<(Profile, u32)>>,
+    reset_gate: AtomicBool,
+}
+
+impl Fake {
+    fn new(kind: StackKind) -> Arc<Fake> {
+        Arc::new(Fake {
+            kind,
+            not_fresh: Mutex::new(vec![]),
+            release: AtomicBool::new(false),
+            given: Mutex::new(None),
+            reset_gate: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Backend for Fake {
+    fn kind(&self) -> StackKind {
+        self.kind
+    }
+
+    fn default_workers(&self) -> u32 {
+        4
+    }
+
+    fn limits(&self) -> Value {
+        json!("none")
+    }
+
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        let r = self.not_fresh.lock().unwrap().clone();
+        Box::pin(async move { Ok(r) })
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>> {
+        *self.given.lock().unwrap() = Some((profile.clone(), workers));
+        Box::pin(async move {
+            run.set(RunState::Running);
+            run.set_day(profile.first_day);
+            run.set_phase(Phase::Intake);
+            run.measure().accepted(now_ms(), Duration::from_millis(4));
+            let mut f = Finding::new(Check::V7, "in accounts_failed");
+            f.expected = true;
+            run.add_findings(&[f.clone()]);
+            loop {
+                run.refresh_snapshot();
+                if run.stopped() {
+                    run.set(RunState::Stopped);
+                    return Ok(Summary {
+                        state: Some(RunState::Stopped),
+                        findings: vec![f],
+                        ..Summary::default()
+                    });
+                }
+                if self.release.load(Ordering::SeqCst) {
+                    run.set(RunState::Passed);
+                    return Ok(Summary {
+                        state: Some(RunState::Passed),
+                        findings: vec![f],
+                        drained: true,
+                        sent: 1,
+                        accepted: 1,
+                        ledger_rows_end: Some(42),
+                        ..Summary::default()
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>> {
+        if self.kind != StackKind::Deployed {
+            return None;
+        }
+        Some(Box::pin(async move {
+            progress.step("docker compose down -v");
+            while !self.reset_gate.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            progress.step("waiting for health");
+            Ok(())
+        }))
+    }
+}
+
+struct Api {
+    fake: Arc<Fake>,
+    control: RunControl,
+    app: Router,
+    runs: PathBuf,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.runs);
+    }
+}
+
+fn profiles() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles")
+}
+
+fn api(kind: StackKind) -> Api {
+    let runs = std::env::temp_dir().join(format!("hptp-api-{}", uuid::Uuid::now_v7()));
+    api_over(kind, runs)
+}
+
+fn api_over(kind: StackKind, runs: PathBuf) -> Api {
+    let fake = Fake::new(kind);
+    // nothing listens on port 9: Prometheus is off
+    let control = RunControl::new(fake.clone(), profiles(), runs.clone())
+        .with_prometheus("http://127.0.0.1:9");
+    let app = api::router(
+        control.clone(),
+        Access {
+            port: PORT,
+            ui_origin: Some(UI.into()),
+        },
+    );
+    Api {
+        fake,
+        control,
+        app,
+        runs,
+    }
+}
+
+impl Api {
+    async fn call(&self, req: Request<Body>) -> (StatusCode, Value) {
+        let r = self.app.clone().oneshot(req).await.unwrap();
+        let status = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        let v = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        (status, v)
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        self.call(
+            Request::get(path)
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.call(
+            Request::post(path)
+                .header(header::HOST, format!("localhost:{PORT}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn start(&self) -> String {
+        let (s, v) = self.post("/runs", json!({ "profile": "ci" })).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        v["run_id"].as_str().unwrap().to_string()
+    }
+
+    /// Polls until the run's state is `want`.
+    async fn until(&self, id: &str, want: &str) -> Value {
+        for _ in 0..500 {
+            let (_, v) = self.get(&format!("/runs/{id}")).await;
+            if v["state"] == want {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("run {id} never {want}");
+    }
+}
+
+fn code(v: &Value) -> &str {
+    v["error"].as_str().unwrap_or("")
+}
+
+#[tokio::test]
+async fn profiles_are_listed() {
+    let a = api(StackKind::Local);
+    let (s, v) = a.get("/profiles").await;
+    assert_eq!(s, StatusCode::OK);
+    let ci = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "ci")
+        .expect("the ci profile");
+    assert_eq!(ci["stack"], "local");
+    assert_eq!(ci["accounts"], 200);
+    assert_eq!(ci["first_day"], "2027-01-28");
+    assert_eq!(ci["last_day"], "2027-03-03");
+    assert!(ci["path"].as_str().unwrap().ends_with("ci.toml"));
+}
+
+#[tokio::test]
+async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
+    let a = api(StackKind::Local);
+    let id = a.start().await;
+    assert!(id.ends_with("-ci"), "{id}");
+    // one run at a time; the refusal names the run, and so does GET /stack
+    let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
+    assert_eq!(a.get("/stack").await.1["current_run"], id.as_str());
+
+    let st = a.until(&id, "running").await;
+    assert_eq!(st["run_id"], id.as_str());
+    assert_eq!(st["profile"], "ci");
+    assert_eq!(st["seed"], 20270128);
+    assert_eq!(st["stack"], "local");
+    assert_eq!(st["day"], "2027-01-28");
+    assert_eq!(st["phase"], "intake");
+    assert!(st["started_at"].is_string());
+    assert!(st.get("ended_at").is_none());
+    assert_eq!(
+        st["criteria"],
+        json!({"correctness": "pending", "liveness": "pending", "performance": "not_set"})
+    );
+
+    let (s, list) = a.get("/runs").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list[0]["run_id"], id.as_str());
+    assert_eq!(list[0]["state"], "running");
+
+    let (s, snap) = a.get(&format!("/runs/{id}/metrics")).await;
+    assert_eq!(s, StatusCode::OK);
+    for k in [
+        "at",
+        "day",
+        "phase",
+        "throughput",
+        "latency_ms",
+        "queue",
+        "lag",
+        "output_lag_s",
+        "roll_s",
+        "findings",
+    ] {
+        assert!(snap.get(k).is_some(), "{k} in {snap}");
+    }
+    assert_eq!(snap["latency_ms"]["accept"]["count"], 1);
+    assert_eq!(snap["findings"], json!({"expected": 1, "unexpected": 0}));
+    assert_eq!(
+        snap["throughput"]["accepted_per_s"]
+            .as_array()
+            .unwrap()
+            .len(),
+        300
+    );
+    assert!(snap["throughput"]["by_outcome"].get("rejected").is_some());
+    assert!(snap["queue"].get("parked").is_some());
+    assert!(snap["lag"].get("archiver").is_some());
+    assert!(snap["output_lag_s"].get("recon_checks").is_some());
+
+    let (s, f) = a.get(&format!("/runs/{id}/findings")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(f[0]["check"], "V7");
+    assert_eq!(f[0]["expected"], true);
+    assert!(f[0].get("account").is_none());
+
+    let (s, v) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "not_ended"));
+
+    // stop: 202 with the status, then `stopped`
+    let (s, v) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(v["run_id"], id.as_str());
+    let st = a.until(&id, "stopped").await;
+    assert!(st["ended_at"].is_string());
+    assert!(st.get("phase").is_none());
+    let (s, v) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "ended"));
+    assert_eq!(a.get("/stack").await.1["current_run"], Value::Null);
+
+    let (s, r) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["status"]["state"], "stopped");
+
+    // a past run, served from its files by another control over the same directory
+    let b = api_over(StackKind::Local, a.runs.clone());
+    let (_, list) = b.get("/runs").await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["run_id"], id.as_str());
+    assert_eq!(list[0]["state"], "stopped");
+    let (s, st) = b.get(&format!("/runs/{id}")).await;
+    assert_eq!((s, &st["state"]), (StatusCode::OK, &json!("stopped")));
+    let (s, f) = b.get(&format!("/runs/{id}/findings")).await;
+    assert_eq!((s, f[0]["check"].clone()), (StatusCode::OK, json!("V7")));
+    let (s, snap) = b.get(&format!("/runs/{id}/metrics")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(snap["latency_ms"]["accept"]["count"], 1);
+    let (s, r2) = b.get(&format!("/runs/{id}/results")).await;
+    assert_eq!((s, r2), (StatusCode::OK, r));
+    let (s, v) = b.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "ended"));
+    for f in [
+        "config.json",
+        "results.json",
+        "findings.json",
+        "latency.hlog",
+    ] {
+        assert!(a.runs.join(&id).join(f).is_file(), "{f}");
+    }
+    std::mem::forget(b); // the same directory: `a` removes it
+}
+
+#[tokio::test]
+async fn a_passed_runs_results_hold_the_contracts_fields() {
+    let a = api(StackKind::Local);
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({
+                "profile": "ci",
+                "seed": 7,
+                "overrides": {
+                    "workers": 8, "accounts": 50, "commands_per_day": 3,
+                    "shape": { "open": { "rate": 250.0 } }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.until(&id, "running").await;
+    // the overrides reach the run's effective parameters
+    let (profile, workers) = a.fake.given.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            profile.seed,
+            profile.accounts,
+            profile.commands_per_day,
+            workers
+        ),
+        (7, 50, 3, 8)
+    );
+    a.fake.release.store(true, Ordering::SeqCst);
+    let st = a.until(&id, "passed").await;
+    assert_eq!(
+        st["criteria"],
+        json!({"correctness": "passed", "liveness": "passed", "performance": "not_set"})
+    );
+    let (s, r) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        r["params"],
+        json!({
+            "profile": "ci", "seed": 7, "workers": 8, "accounts": 50, "commands_per_day": 3,
+            "shape": { "open": { "rate": 250.0 } }
+        })
+    );
+    assert_eq!(r["ledger_rows_end"], 42);
+    assert_eq!(
+        r["metrics"],
+        json!({ "on": false, "scrape_interval_s": null })
+    );
+    for k in [
+        "published_per_s_median",
+        "published_per_s_p5",
+        "accept_p99_ms",
+        "publish_p99_ms",
+        "ordinary_roll_s",
+    ] {
+        assert!(r["headline"].get(k).is_some(), "{k}");
+    }
+    assert!(r["published_per_s"].is_array());
+    assert_eq!(r["status"]["state"], "passed");
+    assert_eq!(r["stack"]["limits"], "none");
+    assert!(r["commits"].get("hptp_ledger").is_some());
+    assert!(r["commits"].get("transaction_rules").is_some());
+    assert!(r["commits"].get("harness_tree").is_some());
+    assert!(r["performance"].is_array());
+    // a new run may start once this one ended
+    a.fake.release.store(false, Ordering::SeqCst);
+    let again = a.start().await;
+    assert_ne!(again, id);
+    a.control.stop(&again).unwrap();
+    a.until(&again, "stopped").await;
+}
+
+#[tokio::test]
+async fn a_start_is_refused_with_the_contracts_codes() {
+    let a = api(StackKind::Local);
+    let (s, v) = a.post("/runs", json!({ "profile": "nope" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_profile"));
+    for o in [
+        json!({ "workers": 0 }),
+        json!({ "workers": 65 }),
+        json!({ "accounts": 0 }),
+        json!({ "accounts": 1_000_001 }),
+        json!({ "commands_per_day": 0 }),
+        json!({ "commands_per_day": 1_001 }),
+        json!({ "shape": { "closed": { "c": 0 } } }),
+        json!({ "shape": { "open": { "rate": 0.0 } } }),
+        json!({ "shape": { "open": { "rate": -1.0 } } }),
+        json!({ "workers": -1 }),
+        json!({ "colour": "blue" }),
+    ] {
+        let (s, v) = a
+            .post("/runs", json!({ "profile": "ci", "overrides": o }))
+            .await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_override"),
+            "{o}"
+        );
+        assert!(v["message"].is_string());
+    }
+    let (s, v) = a.post("/runs", json!({ "seed": 1 })).await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_request"));
+    // too few accounts for the fault schedule's cohorts: named at the start
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "accounts": 4 } }),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_override"));
+    assert!(v["message"].as_str().unwrap().contains("accounts 4"), "{v}");
+    // a deployed profile on the local stack
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "stack_mismatch"));
+    assert!(v["message"].is_string());
+
+    *a.fake.not_fresh.lock().unwrap() = vec!["2 transits exist".into()];
+    let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "stack_not_fresh"));
+    assert!(v["message"].as_str().unwrap().contains("2 transits exist"));
+    let (s, v) = a.get("/stack").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({
+            "stack": "local", "fresh": false, "reasons": ["2 transits exist"], "reset": null,
+            "current_run": null
+        })
+    );
+    assert!(a.get("/runs").await.1.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_run_is_no_run_on_every_route() {
+    let a = api(StackKind::Local);
+    for path in [
+        "/runs/x",
+        "/runs/x/metrics",
+        "/runs/x/metrics/stream",
+        "/runs/x/findings",
+        "/runs/x/results",
+        "/runs/..%2Fetc",
+    ] {
+        let (s, v) = a.get(path).await;
+        assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_run"), "{path}");
+    }
+    let (s, v) = a.post("/runs/x/stop", json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_run"));
+}
+
+#[tokio::test]
+async fn the_local_stack_is_fresh_and_cannot_be_reset() {
+    let a = api(StackKind::Local);
+    let (s, v) = a.get("/stack").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({
+            "stack": "local", "fresh": true, "reasons": [], "reset": null, "current_run": null
+        })
+    );
+    let (s, v) = a.post("/stack/reset", json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "not_deployed"));
+}
+
+#[tokio::test]
+async fn a_deployed_reset_reports_its_progress() {
+    let a = api(StackKind::Deployed);
+    let (s, _) = a.post("/stack/reset", json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (_, v) = a.get("/stack").await;
+    assert_eq!(v["stack"], "deployed");
+    assert_eq!(v["reset"]["state"], "running");
+    let (s, v) = a.post("/stack/reset", json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "reset_active"));
+    a.fake.reset_gate.store(true, Ordering::SeqCst);
+    let mut done = Value::Null;
+    for _ in 0..500 {
+        done = a.get("/stack").await.1;
+        if done["reset"]["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(done["reset"]["state"], "done", "{done}");
+    assert_eq!(done["reset"]["step"], "waiting for health");
+
+    // no reset while a run is not ended (a deployed profile, on the deployed stack)
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    let (s, v) = a.post("/stack/reset", json!({})).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+}
+
+#[tokio::test]
+async fn host_content_type_and_origin_are_checked() {
+    let a = api(StackKind::Local);
+    let req = |host: &str| {
+        Request::get("/profiles")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for host in ["evil.example:8090", "127.0.0.1:9999", "localhost"] {
+        let (s, v) = a.call(req(host)).await;
+        assert_eq!((s, code(&v)), (StatusCode::FORBIDDEN, "bad_host"), "{host}");
+    }
+    let (s, v) = a
+        .call(Request::get("/profiles").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::FORBIDDEN, "bad_host"));
+
+    // a POST without the JSON content type: a form post
+    let (s, v) = a
+        .call(
+            Request::post("/runs")
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("profile=ci"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "bad_content_type")
+    );
+    let (s, v) = a
+        .call(
+            Request::post("/runs/x/stop")
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::UNSUPPORTED_MEDIA_TYPE, "bad_content_type")
+    );
+
+    let post_from = |origin: &str| {
+        Request::post("/runs")
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(header::ORIGIN, origin)
+            .body(Body::from(json!({ "profile": "nope" }).to_string()))
+            .unwrap()
+    };
+    let (s, v) = a.call(post_from("http://evil.example")).await;
+    assert_eq!((s, code(&v)), (StatusCode::FORBIDDEN, "bad_origin"));
+    // its own origin and the UI's are accepted (here: on to the profile's 404)
+    let (s, v) = a.call(post_from(&format!("http://127.0.0.1:{PORT}"))).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_profile"));
+    let r = a.app.clone().oneshot(post_from(UI)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(r.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], UI);
+    // the UI's preflight
+    let r = a
+        .app
+        .clone()
+        .oneshot(
+            Request::options("/runs")
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .header(header::ORIGIN, UI)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(r.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], UI);
+    assert!(
+        r.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .contains("content-type")
+    );
+}
+
+/// The SSE events of a response, (event, data), until the stream closes.
+async fn events(a: &Api, path: &str) -> Vec<(String, Value)> {
+    let r = a
+        .app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        r.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let bytes = tokio::time::timeout(Duration::from_secs(30), r.into_body().collect())
+        .await
+        .expect("the stream closes")
+        .unwrap()
+        .to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    text.split("\n\n")
+        .filter_map(|block| {
+            let mut name = None;
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(n) = line.strip_prefix("event:") {
+                    name = Some(n.trim().to_string());
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data.push_str(d.trim_start());
+                }
+            }
+            Some((name?, serde_json::from_str(&data).ok()?))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_stream_sends_a_snapshot_each_second_then_ended_then_closes() {
+    let a = api(StackKind::Local);
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    let fake = a.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        fake.release.store(true, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let got = events(&a, &format!("/runs/{id}/metrics/stream")).await;
+    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    let snapshots = names.iter().filter(|n| **n == "snapshot").count();
+    assert!((2..=5).contains(&snapshots), "{names:?}");
+    assert_eq!(names.last(), Some(&"ended"), "{names:?}");
+    assert_eq!(names.iter().filter(|n| **n == "ended").count(), 1);
+    assert!(got[0].1.get("throughput").is_some());
+    let ended = &got.last().unwrap().1;
+    assert_eq!(ended["state"], "passed");
+    assert_eq!(ended["run_id"], id.as_str());
+    assert!(started.elapsed() >= Duration::from_secs(2));
+
+    // a past run sends `ended` at once
+    let got = events(&a, &format!("/runs/{id}/metrics/stream")).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "ended");
+    let b = api_over(StackKind::Local, a.runs.clone());
+    let got = events(&b, &format!("/runs/{id}/metrics/stream")).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1["state"], "passed");
+    std::mem::forget(b);
+}
+
+/// A request through a proxy carries no `Origin`: accepted on every method.
+#[tokio::test]
+async fn a_request_without_origin_passes() {
+    let a = api(StackKind::Local);
+    let (s, _) = a.get("/profiles").await;
+    assert_eq!(s, StatusCode::OK);
+    // `post` sends no Origin
+    let id = a.start().await;
+    let (s, _) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    a.until(&id, "stopped").await;
+}
+
+/// `GET /runs`: the current run with its live state, and the past ones, newest first.
+#[tokio::test]
+async fn the_current_run_is_listed_with_the_past_ones_newest_first() {
+    let a = api(StackKind::Local);
+    let first = a.start().await;
+    a.control.stop(&first).unwrap();
+    a.until(&first, "stopped").await;
+    // started within the same second: the list is ordered by `started_at`, which keeps
+    // sub-second time, and the id takes a suffix
+    let second = a.start().await;
+    a.until(&second, "running").await;
+    let (s, list) = a.get("/runs").await;
+    assert_eq!(s, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["run_id"], second.as_str());
+    assert_eq!(list[0]["state"], "running");
+    assert!(list[0].get("ended_at").is_none());
+    assert_eq!(list[1]["run_id"], first.as_str());
+    assert_eq!(list[1]["state"], "stopped");
+    assert!(list[1]["ended_at"].is_string());
+    a.control.stop(&second).unwrap();
+    a.until(&second, "stopped").await;
+}

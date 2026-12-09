@@ -50,7 +50,23 @@ struct Envelope {
     txn_id: Option<Uuid>,
     #[serde(default)]
     day: Option<Date>,
+    #[serde(default)]
+    late: Option<bool>,
 }
+
+/// A message of a watched account, as read: for the fault schedule's rewrite, which produces an
+/// altered copy of one with the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Raw {
+    pub key: Option<Vec<u8>>,
+    pub value: Vec<u8>,
+    pub version: i64,
+    pub event_type: String,
+    pub booking_date: Date,
+}
+
+/// The watched account's messages kept: the most recent ones.
+const WATCHED_KEPT: usize = 64;
 
 /// One account's chain as far as it has been read.
 struct Track {
@@ -62,12 +78,13 @@ struct Track {
     recent: BTreeMap<i64, (String, Date)>,
 }
 
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// A SHA-256 as contract 1 writes it: lowercase hex.
+pub fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// One copy of an event as V5 compares it: (account, version, SHA-256 of its bytes).
+pub type Copy = (i64, i64, [u8; 32]);
 
 /// Is this event type a command's outcome (spec, the barrier): the opening, the posting, or the
 /// rejection?
@@ -100,6 +117,20 @@ pub struct Record {
     findings: Vec<Finding>,
     rewrites: HashSet<(i64, i64)>,
     messages: u64,
+    /// Every distinct copy read, the rewritten one included (V5). Grows with the run: about
+    /// 60 bytes an event.
+    copies: HashSet<Copy>,
+    /// (account, day) of every `day_end_failed` read: the fault schedule waits on them. Only
+    /// failed accounts have any.
+    failed: BTreeSet<(i64, Date)>,
+    /// (account, day) of every `day_closed` with `late: true` read: a repair's late closes.
+    late: BTreeSet<(i64, Date)>,
+    /// What the measurements read ([`crate::measure::Observed`]): outcome events per second of
+    /// broker time and by type (originals only), and the last close per (transit, day).
+    observed: crate::measure::Observed,
+    /// The account whose messages are kept as read ([`Record::watch`]), and those messages.
+    watched: Option<i64>,
+    raw: Vec<Raw>,
 }
 
 impl Record {
@@ -109,6 +140,11 @@ impl Record {
 
     /// One message's value, with its broker timestamp in milliseconds.
     pub fn ingest(&mut self, bytes: &[u8], timestamp: Option<i64>) {
+        self.ingest_message(None, bytes, timestamp);
+    }
+
+    /// One message: its key, its value and its broker timestamp in milliseconds.
+    pub fn ingest_message(&mut self, key: Option<&[u8]>, bytes: &[u8], timestamp: Option<i64>) {
         self.messages += 1;
         let parsed = serde_json::from_slice::<serde_json::Value>(bytes).and_then(|v| {
             let env = Envelope::deserialize(&v)?;
@@ -127,8 +163,21 @@ impl Record {
                 return;
             }
         };
-        let h = hash(bytes);
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let h = hex(&digest);
         let account = env.account_id;
+        if self.watched == Some(account) {
+            if self.raw.len() == WATCHED_KEPT {
+                self.raw.remove(0);
+            }
+            self.raw.push(Raw {
+                key: key.map(<[u8]>::to_vec),
+                value: bytes.to_vec(),
+                version: env.version,
+                event_type: env.event_type.clone(),
+                booking_date: env.booking_date,
+            });
+        }
         let finding = |detail: String| {
             Finding::new(Check::V1, detail)
                 .account(account)
@@ -141,6 +190,7 @@ impl Record {
                 .push(finding(format!("version {} is not a version", env.version)));
             return;
         }
+        self.copies.insert((account, env.version, digest));
         let track = self.accounts.get_mut(&account);
         let last = track.as_ref().map_or(0, |t| t.last);
         if env.version <= last {
@@ -192,6 +242,18 @@ impl Record {
                 .or_default();
             o.count += 1;
             o.published = o.published.or(timestamp);
+            if let Some(ts) = timestamp {
+                *self
+                    .observed
+                    .published
+                    .entry(ts.div_euclid(1000))
+                    .or_default() += 1;
+            }
+            *self
+                .observed
+                .by_type
+                .entry(env.event_type.clone())
+                .or_default() += 1;
             if env.event_type == "account_opened" {
                 self.ids.insert(txn, account);
             }
@@ -201,6 +263,19 @@ impl Record {
             .filter(|_| matches!(env.event_type.as_str(), "day_closed" | "day_end_failed"))
         {
             self.closed.entry(day).or_default().insert(account);
+            if let Some(ts) = timestamp.filter(|_| env.late != Some(true)) {
+                let last = self
+                    .observed
+                    .closes
+                    .entry((env.transit_id, day))
+                    .or_insert(ts);
+                *last = (*last).max(ts);
+            }
+            if env.event_type == "day_end_failed" {
+                self.failed.insert((account, day));
+            } else if env.late == Some(true) {
+                self.late.insert((account, day));
+            }
         }
         self.days.entry(env.booking_date).or_default().push(Seen {
             account,
@@ -302,6 +377,42 @@ impl Record {
         self.accounts.get(&account).map(|t| t.last)
     }
 
+    /// Each account's last version read and the hash of its original bytes (V4).
+    pub fn chain_ends(&self) -> BTreeMap<i64, (i64, String)> {
+        self.accounts
+            .iter()
+            .map(|(a, t)| (*a, (t.last, t.last_hash.clone())))
+            .collect()
+    }
+
+    /// Every distinct copy read (V5).
+    pub fn copies(&self) -> &HashSet<Copy> {
+        &self.copies
+    }
+
+    /// Whether `account`'s `day_end_failed` for `day` has been read.
+    pub fn announced(&self, account: i64, day: Date) -> bool {
+        self.failed.contains(&(account, day))
+    }
+
+    /// Whether `account`'s late `day_closed` for `day` has been read.
+    pub fn closed_late(&self, account: i64, day: Date) -> bool {
+        self.late.contains(&(account, day))
+    }
+
+    /// Keep `account`'s messages as read from now on (the most recent [`WATCHED_KEPT`]).
+    pub fn watch(&mut self, account: i64) {
+        if self.watched != Some(account) {
+            self.watched = Some(account);
+            self.raw.clear();
+        }
+    }
+
+    /// The watched account's messages kept, oldest first.
+    pub fn watched(&self) -> &[Raw] {
+        &self.raw
+    }
+
     /// The fault schedule's rewrite: a differing copy of this version is not a finding.
     pub fn allow_rewrite(&mut self, account: i64, version: i64) {
         self.rewrites.insert((account, version));
@@ -319,6 +430,11 @@ impl Record {
     /// Messages read, copies included.
     pub fn messages(&self) -> u64 {
         self.messages
+    }
+
+    /// What the measurements read so far, copied.
+    pub fn observed(&self) -> crate::measure::Observed {
+        self.observed.clone()
     }
 }
 
@@ -445,7 +561,7 @@ async fn read(
                 let ts = m.timestamp().to_millis();
                 let mut r = record.lock().unwrap_or_else(|p| p.into_inner());
                 match m.payload() {
-                    Some(bytes) => r.ingest(bytes, ts),
+                    Some(bytes) => r.ingest_message(m.key(), bytes, ts),
                     None => r.findings.push(Finding::new(
                         Check::V1,
                         format!("a message with no value at offset {}", m.offset()),

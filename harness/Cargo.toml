@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 harness-model = { path = "model" }
@@ -27,4 +28,21 @@ testcontainers-modules.workspace = true
 tracing.workspace = true
 ledger.workspace = true
 intake.workspace = true
+completeness.workspace = true
+transaction-rules.workspace = true
+readstore.workspace = true
+gl.workspace = true
+archiver.workspace = true
+recon.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
 service = { path = "../crates/service" }
+hdrhistogram.workspace = true
+axum.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

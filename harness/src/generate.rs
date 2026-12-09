@@ -378,6 +378,13 @@ fn splitmix(x: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A `txn_id` for a command the fault schedule places (its tag apart from the generator's):
+/// deterministic in `(seed, tag, account, day, seq)`, a UUIDv7 like the generator's.
+pub(crate) fn placed_txn(seed: u64, tag: u64, account: u32, day: Date, seq: u32) -> Uuid {
+    let mut rng = stream(seed, tag, account as u64, day_key(day));
+    txn_id(&mut rng, day, seq)
+}
+
 /// A ChaCha stream keyed by a hash of `(seed, tag, a, b)`.
 fn stream(seed: u64, tag: u64, a: u64, b: u64) -> ChaCha8Rng {
     let mut state = seed;

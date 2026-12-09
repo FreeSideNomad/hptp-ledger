@@ -1,14 +1,16 @@
-# Deployed stack, run by hand: every fault.
+# Deployed stack, the quick check (`make smoke`): the stack comes up, takes load and gives
+# correct results. No faults (those are `ci`'s and `soak`'s). Five weeks from the stack's
+# GL_FIRST_DAY, so it crosses two month ends (31 Dec, 31 Jan) and every day end in between.
 name = "smoke"
 stack = "deployed"
 seed = 20261231
-accounts = 1000
+accounts = 100
 later_share = 0.05
-commands_per_day = 10
+commands_per_day = 3
 first_day = "2026-12-31"
-last_day = "2027-03-03"
-faults = "all"
-drain_timeout_secs = 900
+last_day = "2027-02-02"
+faults = "none"
+drain_timeout_secs = 300
 
 [[transits]]
 id = 1
@@ -18,10 +20,6 @@ zone = "America/Toronto"
 id = 2
 zone = "Asia/Tokyo"
 
-[[transits]]
-id = 3
-zone = "Europe/Berlin"
-
 [load]
 kind = "closed"
-c = 64
+c = 16

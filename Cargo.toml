@@ -1,11 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver", "crates/telemetry"]
+members = ["harness", "harness/model", "crates/hptp", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver", "crates/telemetry"]
 
 [workspace.package]
 edition = "2024"
 rust-version = "1.85"
 publish = false
+license = "MIT"
 
 # ../transaction-rules-0.2, from the workspace root, is a sibling of this repository.
 [workspace.dependencies]
@@ -50,3 +51,4 @@ rand_chacha = "0.9"
 toml = "0.8"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
+hdrhistogram = "7.5"
