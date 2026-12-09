@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Starts the stack with the `metrics` profile, creates the exporter's role, waits for Prometheus
+# and prints the `up` query. Run from anywhere.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+export METRICS_PG_PASSWORD="${METRICS_PG_PASSWORD:-hptp_metrics}"
+export METRICS_PG_DB="${METRICS_PG_DB:-ledger}"
+dc=(docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics)
+
+"${dc[@]}" up -d --build
+
+# the role needs the ledger's database, which exists once postgres is up and the ledger migrated
+for _ in $(seq 60); do
+  "${dc[@]}" exec -T postgres pg_isready -U "${POSTGRES_USER:-postgres}" -q && break
+  sleep 1
+done
+"${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
+  -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql
+# the exporter may have started before the role existed
+"${dc[@]}" restart postgres_exporter >/dev/null
+
+for _ in $(seq 60); do
+  curl -fs http://127.0.0.1:9090/-/ready >/dev/null && break
+  sleep 1
+done
+curl -fs http://127.0.0.1:9090/-/ready >/dev/null || { echo "Prometheus is not ready on 127.0.0.1:9090" >&2; exit 1; }
+
+sleep 3 # a few scrapes
+echo "up (every target should be 1):"
+curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up' |
+  { command -v jq >/dev/null && jq -r '.data.result[] | "\(.metric.job)\t\(.value[1])"' || cat; }
