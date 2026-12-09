@@ -3,6 +3,7 @@
 pub mod adapters;
 pub mod audit;
 pub mod check;
+pub mod config;
 pub mod error;
 pub mod posting;
 pub mod reader;

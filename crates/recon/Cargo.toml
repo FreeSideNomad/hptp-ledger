@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "hptp-recon"
+path = "src/main.rs"
+
 [dependencies]
 completeness.workspace = true
 archiver.workspace = true
@@ -16,6 +20,7 @@ serde_json.workspace = true
 jiff.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 rdkafka.workspace = true
