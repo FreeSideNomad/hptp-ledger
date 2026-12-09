@@ -18,7 +18,7 @@ fn ci() -> Profile {
 }
 
 fn schedule(profile: &Profile) -> Schedule {
-    Schedule::from(profile, &Generator::new(profile))
+    Schedule::from(profile, &Generator::new(profile)).unwrap()
 }
 
 #[test]
@@ -81,6 +81,23 @@ fn the_ci_profile_places_every_fault() {
 }
 
 #[test]
+fn a_day_end_failure_that_does_not_fit_is_an_error() {
+    // too few days: F needs two days before it and F + 3 within the run
+    let mut short = ci();
+    short.last_day = short.first_day + 3.days();
+    let e = Schedule::from(&short, &Generator::new(&short)).unwrap_err();
+    assert!(e.contains("day-end failure"), "{e}");
+    // too few accounts for cohorts A and B
+    let mut small = ci();
+    small.accounts = 4;
+    let e = Schedule::from(&small, &Generator::new(&small)).unwrap_err();
+    assert!(e.contains("cohort"), "{e}");
+    // without the failure, neither matters
+    short.faults = FaultSet::none();
+    assert!(Schedule::from(&short, &Generator::new(&short)).is_ok());
+}
+
+#[test]
 fn no_faults_no_steps_but_the_day() {
     let mut profile = ci();
     profile.faults = FaultSet::none();
@@ -136,7 +153,7 @@ fn the_steps_on_f_plus_2_are_in_the_spec_order() {
 fn no_generated_command_for_cohort_a_between_f_plus_1_and_its_repair() {
     let profile = ci();
     let generator = Generator::new(&profile);
-    let s = Schedule::from(&profile, &generator);
+    let s = Schedule::from(&profile, &generator).unwrap();
     let f = s.failure().unwrap();
     for m in &f.cohort_a {
         // on F: the generator's commands, then the threshold deposit last
@@ -201,10 +218,6 @@ fn the_parked_commands_leave_f_plus_1s_barrier_and_join_f_plus_2s() {
     let both = [f.retried.command.txn_id, f.cancelled.command.txn_id];
     assert_ne!(both[0], both[1]);
     assert_ne!(f.retried.member.number, f.cancelled.member.number);
-    assert_eq!(s.parked(f.second()), both.into_iter().collect());
-    assert!(s.parked(f.day).is_empty() && s.parked(f.repair()).is_empty());
-    assert_eq!(s.due(f.repair()), both.into_iter().collect());
-    assert!(s.due(f.second()).is_empty());
     for t in both {
         assert_eq!(s.booked_on(t), Some(f.repair()));
     }

@@ -29,7 +29,7 @@ fn profile() -> Profile {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_ci_profile_passes() {
     let profile = profile();
-    let schedule = Schedule::from(&profile, &Generator::new(&profile));
+    let schedule = Schedule::from(&profile, &Generator::new(&profile)).unwrap();
     let started = Instant::now();
     let stack = Arc::new(Local::start(&profile).await);
     eprintln!("ci: stack started in {:?}", started.elapsed());

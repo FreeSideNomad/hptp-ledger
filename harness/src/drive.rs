@@ -354,6 +354,8 @@ pub struct Driver {
     stack: Arc<dyn Stack>,
     observer: Arc<Observer>,
     schedule: Schedule,
+    /// Why the profile's faults could not be placed: the run fails at its start with it.
+    schedule_error: Option<String>,
     model: Mutex<Model>,
     /// The keys the model holds: accounts whose opening was answered `202`.
     opened: Mutex<HashSet<Uuid>>,
@@ -394,7 +396,10 @@ impl Driver {
     ) -> Driver {
         let generator = Generator::new(&profile);
         let plans = generator.accounts();
-        let schedule = Schedule::from(&profile, &generator);
+        let (schedule, schedule_error) = match Schedule::from(&profile, &generator) {
+            Ok(s) => (s, None),
+            Err(e) => (Schedule::none(), Some(e)),
+        };
         let opened = model.accounts().collect();
         Driver {
             profile,
@@ -403,6 +408,7 @@ impl Driver {
             stack,
             observer,
             schedule,
+            schedule_error,
             model: Mutex::new(model),
             opened: Mutex::new(opened),
             log: Mutex::new(Vec::new()),
@@ -621,10 +627,18 @@ impl Driver {
         }
     }
 
-    /// Runs the profile on a fresh stack. On an error the run ends `failed`.
+    /// Runs the profile on a fresh stack. On an error the run ends `failed`; if the service
+    /// runs the poisoned product then (an error on F or F + 1), it is restarted with the
+    /// corrected one first.
     pub async fn run(&self, control: &RunControl) -> Result<RunOutcome, DriveError> {
         let r = self.run_steps(control).await;
-        if r.is_err() {
+        if let Err(e) = &r {
+            if self.poisoned.load(Ordering::SeqCst) {
+                let day = control.day().unwrap_or(self.profile.first_day);
+                if let Err(again) = self.restart_ledger(day, Product::Corrected).await {
+                    tracing::error!("after {e}: restoring the corrected product: {again}");
+                }
+            }
             control.set(RunState::Failed);
         }
         r
@@ -632,6 +646,9 @@ impl Driver {
 
     async fn run_steps(&self, control: &RunControl) -> Result<RunOutcome, DriveError> {
         control.set(RunState::Preparing);
+        if let Some(e) = &self.schedule_error {
+            return Err(DriveError::Setup(e.clone()));
+        }
         let reasons = freshness(self.stack.as_ref())
             .await
             .map_err(DriveError::Setup)?;
@@ -952,7 +969,14 @@ impl Driver {
                 }
                 Step::RestartLedger(product) => self.restart_ledger(day, product).await?,
                 Step::WaitAnnounced(on) => {
-                    let a = self.held(|f| &f.cohort_a);
+                    // only the accounts actually flagged (their threshold deposit accepted)
+                    let a: Vec<(Member, i64)> = {
+                        let m = self.model();
+                        self.held(|f| &f.cohort_a)
+                            .into_iter()
+                            .filter(|(a, _)| m.state(a.opening_txn).failed_day.is_some())
+                            .collect()
+                    };
                     self.wait(day, "cohort A's day_end_failed", || {
                         let r = self.observer.record();
                         a.iter()
@@ -1073,8 +1097,10 @@ impl Driver {
         Ok(())
     }
 
-    /// Sends `body` to the operator API, resending after a transport error or a `5xx` (the
-    /// service may be restarting), until another answer or [`STALL_LIMIT`].
+    /// Sends `body` to the operator API, resending after a transport error, a `5xx` (the
+    /// service may be restarting) or a `409` (a busy account), until another answer or
+    /// [`STALL_LIMIT`]. For requests a second copy cannot harm only (the TSQ's list, a roll):
+    /// a TSQ retry or cancel goes through [`Driver::tsq_action`].
     async fn operator(
         &self,
         method: reqwest::Method,
@@ -1184,23 +1210,7 @@ impl Driver {
         }
         let entry = entry.expect("found");
         let key = p.member.opening_txn;
-        let (status, body) = if retry {
-            self.operator(reqwest::Method::POST, &format!("/tsq/{entry}/retry"), None)
-                .await?
-        } else {
-            self.operator(
-                reqwest::Method::POST,
-                &format!("/tsq/{entry}/cancel"),
-                Some(json!({ "note": "plan 10 harness: the repair's second parked command" })),
-            )
-            .await?
-        };
-        let want = if retry { 202 } else { 204 };
-        if status != want {
-            return Err(DriveError::Setup(format!(
-                "the TSQ entry {entry} of {txn}: answered {status} {body}, expected {want}"
-            )));
-        }
+        self.tsq_action(day, entry, txn, retry).await?;
         if retry {
             self.feed(ModelOp::Post {
                 key,
@@ -1231,6 +1241,72 @@ impl Driver {
             }
         })
         .await
+    }
+
+    /// Retries (`retry`) or cancels TSQ entry `entry`, of `txn`. Neither is idempotent: a second
+    /// retry or cancel of an entry the first closed answers `404`. So an answer other than the
+    /// success one (a transport error, a `5xx`, cancel's `409`, a `404`) is settled by looking:
+    /// the entry gone from the TSQ means the action took effect, and the caller then waits for
+    /// the outcome; the entry still open means it did not, and it is sent again.
+    async fn tsq_action(
+        &self,
+        day: Date,
+        entry: i64,
+        txn: Uuid,
+        retry: bool,
+    ) -> Result<(), DriveError> {
+        let (path, body, want) = if retry {
+            (format!("/tsq/{entry}/retry"), None, 202)
+        } else {
+            (
+                format!("/tsq/{entry}/cancel"),
+                Some(json!({ "note": "plan 10 harness: the repair's second parked command" })),
+                204,
+            )
+        };
+        let start = Instant::now();
+        loop {
+            let url = format!("{}{path}", self.stack.operator_url());
+            let mut req = self
+                .http
+                .post(url)
+                .bearer_auth(self.stack.operator_token())
+                .timeout(REQUEST_TIMEOUT);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let (status, last) = match req.send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let value = r.json::<Value>().await.unwrap_or(Value::Null);
+                    (Some(status), format!("{status} {value}"))
+                }
+                Err(e) => (None, e.to_string()),
+            };
+            match tsq_answer(status, want) {
+                TsqAnswer::Done => return Ok(()),
+                TsqAnswer::Refused => {
+                    return Err(DriveError::Setup(format!(
+                        "the TSQ entry {entry} of {txn}: answered {last}, expected {want}"
+                    )));
+                }
+                TsqAnswer::Look => {}
+            }
+            let (_, list) = self.operator(reqwest::Method::GET, "/tsq", None).await?;
+            let open = list
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["id"].as_i64() == Some(entry)));
+            if !open {
+                return Ok(());
+            }
+            if start.elapsed() > STALL_LIMIT {
+                return Err(DriveError::Stalled {
+                    day,
+                    detail: format!("the TSQ entry {entry} of {txn} is still open: {last}"),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// The openings, then the day's commands, many accounts at once; the day's kills meanwhile.
@@ -1415,9 +1491,9 @@ impl Driver {
     }
 
     /// The barrier: every accepted command's outcome (the parked ones on the day they are
-    /// resolved), and every account's previous day closed or announced failed.
+    /// resolved, under which [`Driver::record`] holds them), and every account's previous day
+    /// closed or announced failed.
     async fn barrier(&self, day: Date) -> Result<(), DriveError> {
-        let parked = self.schedule.parked(day);
         let want_outcomes: BTreeSet<Uuid> = self
             .commands
             .lock()
@@ -1427,7 +1503,6 @@ impl Driver {
             .flatten()
             .filter(|c| c.sent.outcome && c.sent.status == Some(202))
             .map(|c| c.sent.txn_id)
-            .filter(|t| !parked.contains(t))
             .collect();
         let want_closed = self.opened_before(day);
         let before = day.yesterday().expect("a day after the first");
@@ -1640,6 +1715,26 @@ impl Driver {
     }
 }
 
+/// What an answer to a TSQ retry or cancel means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TsqAnswer {
+    /// The success answer: the action took effect.
+    Done,
+    /// Unsettled: whether it took effect is read from the TSQ.
+    Look,
+    /// Refused (a `400`, a `401`): an error of the harness's.
+    Refused,
+}
+
+fn tsq_answer(status: Option<u16>, want: u16) -> TsqAnswer {
+    match status {
+        Some(s) if s == want => TsqAnswer::Done,
+        None | Some(404) | Some(409) => TsqAnswer::Look,
+        Some(s) if s >= 500 => TsqAnswer::Look,
+        Some(_) => TsqAnswer::Refused,
+    }
+}
+
 /// An event's bytes with its `amount` 1.00 more: the rewrite's altered copy, the same account,
 /// version and key.
 fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
@@ -1652,4 +1747,21 @@ fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("the rewrite's original amount: {e}"))?;
     e["amount"] = Value::String((amount + rust_decimal::Decimal::ONE).to_string());
     serde_json::to_vec(&e).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tsq_answer_other_than_success_is_settled_by_looking() {
+        assert_eq!(tsq_answer(Some(202), 202), TsqAnswer::Done);
+        assert_eq!(tsq_answer(Some(204), 204), TsqAnswer::Done);
+        // a lost answer, a restart, a second copy after the first closed the entry, a busy cancel
+        for s in [None, Some(500), Some(503), Some(404), Some(409)] {
+            assert_eq!(tsq_answer(s, 202), TsqAnswer::Look, "{s:?}");
+        }
+        assert_eq!(tsq_answer(Some(400), 204), TsqAnswer::Refused);
+        assert_eq!(tsq_answer(Some(401), 202), TsqAnswer::Refused);
+    }
 }

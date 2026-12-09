@@ -209,8 +209,10 @@ impl Schedule {
         Schedule::default()
     }
 
-    /// The profile's faults, placed from the profile and its generator.
-    pub fn from(profile: &Profile, generator: &Generator) -> Schedule {
+    /// The profile's faults, placed from the profile and its generator. A day-end failure the
+    /// run has no room for (no day F fits, or too few free accounts for its cohorts) is an
+    /// error: the run fails at its start, naming it, rather than run without it.
+    pub fn from(profile: &Profile, generator: &Generator) -> Result<Schedule, String> {
         let faults = profile.faults;
         let (first, last) = (profile.first_day, profile.last_day);
         let plans = generator.accounts();
@@ -264,7 +266,21 @@ impl Schedule {
                 .or_else(|| all.iter().copied().find(fits));
             let a = take(COHORT_A);
             let b = take(COHORT_B);
-            if let (Some(f), true, false) = (f, a.len() >= 2, b.is_empty()) {
+            let Some(f) = f else {
+                return Err(format!(
+                    "the day-end failure does not fit {first}..={last}: day F needs two days \
+                     before it and F + 3 within the run"
+                ));
+            };
+            if a.len() < 2 || b.is_empty() {
+                return Err(format!(
+                    "the day-end failure: cohort A has {} accounts (2 at least) and cohort B {} \
+                     (1 at least) of those open from the first day outside the directed cases",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            {
                 let seed = profile.seed;
                 let mut deposits = BTreeMap::new();
                 for (m, day) in a
@@ -360,7 +376,7 @@ impl Schedule {
                 }
             }
         }
-        schedule
+        Ok(schedule)
     }
 
     fn kill(&mut self, day: Date, kill: Kill, when: When) {
@@ -450,23 +466,9 @@ impl Schedule {
         }
     }
 
-    /// The parked commands sent on `day`, left out of its barrier (spec, the barrier).
-    pub fn parked(&self, day: Date) -> BTreeSet<Uuid> {
-        match &self.failure {
-            Some(f) if f.second() == day => f.parked().iter().map(|p| p.command.txn_id).collect(),
-            _ => BTreeSet::new(),
-        }
-    }
-
-    /// The parked commands retried or cancelled on `day`, required at its barrier.
-    pub fn due(&self, day: Date) -> BTreeSet<Uuid> {
-        match &self.failure {
-            Some(f) if f.repair() == day => f.parked().iter().map(|p| p.command.txn_id).collect(),
-            _ => BTreeSet::new(),
-        }
-    }
-
-    /// The day a parked command is retried or cancelled, and so booked: its V3 is that day's.
+    /// The day a parked command is retried or cancelled, and so booked: its V3 and its barrier
+    /// are that day's (the driver records it under that day, so the barrier of its send day,
+    /// F + 1, does not wait for it, and F + 2's does; spec, the barrier).
     pub fn booked_on(&self, txn_id: Uuid) -> Option<Date> {
         self.failure.as_ref().and_then(|f| {
             f.parked()
