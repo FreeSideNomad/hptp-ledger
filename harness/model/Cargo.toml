@@ -11,3 +11,6 @@ publish.workspace = true
 rust_decimal.workspace = true
 jiff.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
