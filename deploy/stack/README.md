@@ -12,7 +12,7 @@ The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throug
 | `ledger` | `hptp all`: the ledger service, on the simulated clock | 18080 (commands), 18081 (operator) |
 | `init` | one-shot, once the ledger has migrated: the repair role `ledger_repair` and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
 | `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
-| `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
+| `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's web UI and control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
 
 The platform services and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest`, built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
 
@@ -23,6 +23,7 @@ The platform services and `load` run the image `ghcr.io/freesidenomad/hptp-ledge
 - **The clone at its own path.** `HPTP_REPO_DIR` (the Makefile and `scripts/run-local.sh` set it to the clone) is mounted at that same path, and is the container's working directory: compose, run inside the container, hands the stack's relative bind mounts to the Docker daemon as host paths. The profiles, the products and this directory are read from it, and runs are written to its `runs/`.
 - **The stack's network.** `HPTP_STACK_NETWORK=1`: the harness reaches `kafka-N:9092`, `postgres:5432`, `ledger:8080` and `:8081`, `connect:8083`, `minio:9000` and `mongodb:27017` rather than the 127.0.0.1 ports (the default, for `hptp-load` on the host).
 - **Its address.** It listens on `0.0.0.0:8090` inside its container (`--allow-remote`), published on `127.0.0.1:8090` only. The port is the same inside and out (`LOAD_PORT` in `.env`): the API refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`.
+- **The web UI.** The image holds the UI (`ui/`, built with Bun in the Dockerfile, at `/app/ui`; `HPTP_UI_DIR`), and `load` serves it on the same address: `http://127.0.0.1:8090/`. The UI calls the control API as `/harness/<route>` (the same routes as at the root) and Prometheus as `/prom/<path>`, proxied to `PROM_URL` (`http://prometheus:9090`); without the `metrics` profile `/prom` answers `502` and the UI shows metrics as off. The same Host and Origin checks cover the UI's files and both prefixes. No Bun or Node.js runs in the image.
 - **A profile, so a reset leaves it running.** It is in the compose profile `load`: `make up` starts it with `--profile load`, while the harness's own `down -v` and `up -d` name no profile and so leave it running (compose reports the stack's network as still in use, keeps it, and `up -d` joins it again). `make down` removes it with the rest.
 
 ## Starting and stopping
@@ -31,7 +32,10 @@ From the repository root:
 
 ```bash
 make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
-                 # exists), wait for init, the ledger and load: the control API on 127.0.0.1:8090
+                 # exists), wait for init, the ledger and load; prints the UI's URL,
+                 # http://127.0.0.1:8090/ (the control API on the same address)
+make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the
+                 # platform's /metrics on (METRICS.md); prints http://127.0.0.1:9090
 make preflight   # the brokers' settings, and the topic events once it exists
 make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (about 5 minutes)
 make soak        # the same with soak.toml: 1,000 accounts, every fault, over half an hour

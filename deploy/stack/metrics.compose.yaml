@@ -4,13 +4,14 @@
 #   docker compose -f deploy/stack/compose.yaml -f deploy/stack/metrics.compose.yaml \
 #       --profile metrics up -d        (deploy/stack/metrics-up does this and the checks)
 #
-# ASSUMED from plan 10 Task 9 (its compose.yaml is not built yet); reconcile when it lands:
+# What it relies on in compose.yaml (plan 10's, checked against it as built):
 #   services   ledger, archiver, gl, readstore, recon, connect, postgres, kafka-1, kafka-2, kafka-3
 #   Kafka      each broker's internal listener is kafka-N:9092
 #   PostgreSQL the superuser is $POSTGRES_USER (default postgres), the ledger's database is
 #              $METRICS_PG_DB (default ledger), reached as postgres:5432
 #   Connect    runs the quay.io/debezium/connect image of crates/cdc/tests/support (3.7.1.Final)
-# Nothing here is needed to run without metrics: leave this file out of the -f list.
+# Nothing here is needed to run without metrics: leave this file out of the -f list. The `load`
+# service (the UI) reaches Prometheus as prometheus:9090 (PROM_URL in compose.yaml).
 
 x-metrics-env: &metrics-env
   METRICS_ADDR: 0.0.0.0:9100

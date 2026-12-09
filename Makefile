@@ -1,6 +1,8 @@
 # The deployed stack for the load harness (deploy/stack) and its runs. Plain POSIX make.
 # Everything runs from the image ghcr.io/freesidenomad/hptp-ledger: only Docker is needed.
-#   make up         the stack and its `load` service (the control API on 127.0.0.1:8090)
+#   make up         the stack and its `load` service: the UI and its control API on
+#                   http://127.0.0.1:8090/
+#   make metrics    the stack with the `metrics` profile (Prometheus on 127.0.0.1:9090)
 #   make preflight  the Kafka broker and topic settings (hptp-load in the image)
 #   make smoke      preflight, then the smoke profile on the stack (about 5 minutes, no faults)
 #   make soak       preflight, then the soak profile (over half an hour, every fault)
@@ -32,11 +34,16 @@ PROFILE = harness/profiles/smoke.toml
 # `make up` builds the image when the engine (../transaction-rules-0.2) is beside the clone,
 # and otherwise uses the image as pulled; `make up UP_FLAGS=--no-build` never builds
 UP_FLAGS = $$(if [ -d ../transaction-rules-0.2 ]; then echo --build; else echo --no-build; fi)
+# HOST_LOAD=1: the UI as built in this clone (cd ui && bun run build), when it is there
+HOST_UI_DIR = ui/dist
 
 help:
-	@echo "make up         start deploy/stack and its load service (the control API on"
-	@echo "                http://$(SERVE_ADDR)); builds the image only when"
-	@echo "                ../transaction-rules-0.2 exists, else uses the pulled image"
+	@echo "make up         start deploy/stack and its load service, and print the UI's URL"
+	@echo "                (http://$(SERVE_ADDR)/, the control API on the same address); builds"
+	@echo "                the image only when ../transaction-rules-0.2 exists, else uses the"
+	@echo "                pulled image"
+	@echo "make metrics    deploy/stack/metrics-up: the stack (and load) with the metrics"
+	@echo "                profile; prints Prometheus's address (http://127.0.0.1:9090)"
 	@echo "make down       docker compose --profile load down -v: the stack and load removed"
 	@echo "                (always stop with make down: a plain compose down leaves load running)"
 	@echo "make preflight  hptp-load preflight in the image: the Kafka broker and topic settings"
@@ -69,16 +76,30 @@ up:
 		if [ -f "$(PIDFILE)" ] && kill -0 "$$(cat "$(PIDFILE)")" 2>/dev/null; then \
 			echo "the control API runs already (pid $$(cat "$(PIDFILE)"))"; \
 		else \
-			env -u PRODUCT_PATH nohup "$(HOST_LOAD_BIN)" serve --stack deployed --addr $(SERVE_ADDR) > "$(SERVE_LOG)" 2>&1 & \
+			ui=; [ -f "$(HOST_UI_DIR)/index.html" ] && ui="--ui-dir $(HOST_UI_DIR)"; \
+			env -u PRODUCT_PATH nohup "$(HOST_LOAD_BIN)" serve --stack deployed --addr $(SERVE_ADDR) $$ui > "$(SERVE_LOG)" 2>&1 & \
 			echo $$! > "$(PIDFILE)"; \
 		fi; \
-		echo "the stack is up; the control API on http://$(SERVE_ADDR) (log: $(SERVE_LOG))"; \
+		if [ -f "$(HOST_UI_DIR)/index.html" ]; then \
+			echo "the stack is up; the UI on http://$(SERVE_ADDR)/ (log: $(SERVE_LOG))"; \
+		else \
+			echo "the stack is up; the control API on http://$(SERVE_ADDR) (no $(HOST_UI_DIR): no UI; log: $(SERVE_LOG))"; \
+		fi; \
 	else \
 		i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) --profile load ps -q load) 2>/dev/null)" = healthy ]; do \
 			i=$$((i + 1)); [ $$i -lt 60 ] || { echo "load is not healthy: docker compose -f deploy/stack/compose.yaml --profile load logs load"; exit 1; }; sleep 1; \
 		done; \
-		echo "the stack is up; the control API on http://$(SERVE_ADDR) (the load service)"; \
+		echo "the stack is up; the UI on http://$(SERVE_ADDR)/"; \
 	fi
+
+# The stack with the `metrics` profile (deploy/stack/METRICS.md), and `load` unless HOST_LOAD=1:
+# run after `make up` (or instead of it); the ledger and consumers restart with their /metrics.
+metrics:
+	@if [ "$(HOST_LOAD)" = 1 ]; then with_load=0; else with_load=1; fi; \
+	env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
+		GIT_SHA="$(CLONE_COMMIT)" HPTP_CLONE_COMMIT="$(CLONE_COMMIT)" \
+		METRICS_WITH_LOAD=$$with_load METRICS_UP_FLAGS="$(UP_FLAGS)" deploy/stack/metrics-up
+	@echo "the UI on http://$(SERVE_ADDR)/"
 
 down:
 	@if [ -f "$(PIDFILE)" ]; then kill "$$(cat "$(PIDFILE)")" 2>/dev/null || true; rm -f "$(PIDFILE)"; fi
@@ -119,4 +140,4 @@ clean:
 test:
 	cargo test --workspace
 
-.PHONY: help up down stack-up preflight smoke soak build clean test
+.PHONY: help up metrics down stack-up preflight smoke soak build clean test

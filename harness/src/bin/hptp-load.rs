@@ -6,7 +6,7 @@
 //! hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N]
 //!                              [--commands-per-day N] [--runs DIR]
 //! hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL]
-//!                 [--profiles DIR] [--runs DIR] [--allow-remote]
+//!                 [--profiles DIR] [--runs DIR] [--allow-remote] [--ui-dir DIR]
 //! hptp-load preflight [--brokers HOST:PORT,...]
 //! ```
 //!
@@ -14,6 +14,11 @@
 //! (`deploy/stack`, started with `make up`). `serve` serves one stack, `local` unless
 //! `--stack` says otherwise. `serve` listens on a loopback address only, unless
 //! `--allow-remote` is given: the API has no authentication.
+//!
+//! With `--ui-dir` (or `HPTP_UI_DIR`; the image sets `/app/ui`) `serve` also serves the web UI
+//! built from `ui/` on the same address, with the API under `/harness` too and `/prom/*`
+//! proxied to Prometheus at `PROM_URL` (default `http://127.0.0.1:9090`), which is also where
+//! `GET /stack` asks whether metrics are on.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,7 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness::api::{self, Access};
-use harness::control::{Backend, LocalBackend, Overrides, RunControl, RunState, deployed_backend};
+use harness::control::{
+    Backend, LocalBackend, Overrides, PROMETHEUS_URL, RunControl, RunState, deployed_backend,
+};
 use harness::measure::Snapshot;
 use harness::observe::TOPIC;
 use harness::preflight;
@@ -32,7 +39,7 @@ use harness::stack::deployed::Deployed;
 
 const USAGE: &str = "usage:
   hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N] [--commands-per-day N] [--runs DIR]
-  hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote]
+  hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote] [--ui-dir DIR]
   hptp-load preflight [--brokers HOST:PORT,...]";
 
 struct Args {
@@ -212,14 +219,35 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         .take("profiles")
         .map_or_else(default_profiles, PathBuf::from);
     let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
+    let ui_dir = args
+        .take("ui-dir")
+        .or_else(|| std::env::var("HPTP_UI_DIR").ok().filter(|d| !d.is_empty()))
+        .map(PathBuf::from);
     args.done()?;
-    let control = RunControl::new(backend, profiles, runs);
+    if let Some(d) = &ui_dir {
+        if !d.join("index.html").is_file() {
+            return Err(format!(
+                "--ui-dir {}: no index.html there (build the UI: cd ui && bun run build)",
+                d.display()
+            ));
+        }
+    }
+    // the UI's /prom and the API's metrics status ask the same Prometheus
+    let prom_url = std::env::var("PROM_URL")
+        .or_else(|_| std::env::var("PROMETHEUS_URL"))
+        .unwrap_or_else(|_| PROMETHEUS_URL.into());
+    let control = RunControl::new(backend, profiles, runs).with_prometheus(prom_url.clone());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let app = api::router(control, Access { port, ui_origin });
+    let ui = ui_dir.map(|dir| api::Ui { dir, prom_url });
+    let serves_ui = ui.is_some();
+    let app = api::app(control, Access { port, ui_origin }, ui);
     println!("hptp-load: the control API on http://{addr}");
+    if serves_ui {
+        println!("hptp-load: the UI on http://{addr}/");
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

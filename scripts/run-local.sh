@@ -5,8 +5,8 @@
 #
 # It clones the repository into $HPTP_DIR (default ~/hptp-ledger), or fast-forwards a clean
 # clone, pulls the published images, starts the stack and its `load` service (the load
-# harness's control API) without building anything, waits for them, checks the stack's Kafka
-# settings, and prints where it runs. Only Docker (with Compose) and git are needed: the
+# harness's web UI and control API) without building anything, waits for them, checks the
+# stack's Kafka settings, and prints the UI's URL. Only Docker (with Compose) and git are needed: the
 # harness runs from the image. Safe to run again. Runs under sh, bash and zsh. Stop the stack
 # with `make down` in $HPTP_DIR (always: a plain `docker compose down` leaves `load` running).
 #
@@ -337,9 +337,9 @@ main() {
     port() { sed -n "s/^$1=//p" deploy/stack/.env; }
     echo
     say "the stack is up"
-    echo "    ledger command API   http://127.0.0.1:$(port LEDGER_PORT)"
-    echo "    ledger operator API  http://127.0.0.1:$(port OPERATOR_PORT)"
-    echo "    load control API     http://127.0.0.1:$(port LOAD_PORT)   (GET /stack, POST /runs)"
+    echo "    the UI   http://127.0.0.1:$(port LOAD_PORT)/"
+    echo "    (the load harness's control API is on the same address: GET /stack, POST /runs;"
+    echo "    the other services' ports are in $HPTP_DIR/deploy/stack/.env)"
     echo
     echo "Run the smoke profile (about 5 minutes; one run per stack):  cd $HPTP_DIR && make smoke"
     echo "Stop it with:  cd $HPTP_DIR && make down"

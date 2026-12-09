@@ -1,24 +1,34 @@
 # Metrics for the load harness UI (plan 10b, Task 3)
 
 Prometheus scrapes the ledger, the four consumers, PostgreSQL, Kafka and Kafka Connect at one
-second, for the UI's queries (`hptp-load-ui/src/prom/queries.ts`). It is an override of plan 10's
+second, for the UI's queries (`ui/src/prom/queries.ts`). The UI, served by the `load` service on
+`http://127.0.0.1:8090/`, reaches Prometheus through its own `/prom/*` (`PROM_URL`,
+`http://prometheus:9090` in the stack). It is an override of plan 10's
 stack (`compose.yaml`, `README.md`), so the baseline runs (`throughput`) leave it out.
 
 ## Start
 
-    deploy/stack/metrics-up
+    make metrics             # from the repository root: the stack, `load` (the UI) and metrics
+    deploy/stack/metrics-up  # the same without `load`
 
-It runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics up -d --build`,
+`make metrics` runs `metrics-up` with the Makefile's settings (the product, the clone for `load`,
+the commit, and `--build` only when `../transaction-rules-0.2` exists) and the `load` profile, so
+it can follow `make up` or replace it; it prints Prometheus's address, `http://127.0.0.1:9090`.
+`metrics-up` runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics up -d --build`,
 creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker compose exec postgres
 psql`), waits for Prometheus on `127.0.0.1:9090` and prints the `up` query. Settings, all optional:
 `METRICS_PG_PASSWORD` (default `hptp_metrics`), `METRICS_PG_DB` (the ledger's database, default
 `ledger`), `POSTGRES_USER` (default `postgres`). The default role password is public in this
 repository: set `METRICS_PG_PASSWORD` if PostgreSQL is ever reachable beyond the compose network.
-`metrics-up` exits non-zero if fewer than eight targets report or any is down.
+`metrics-up` exits non-zero if fewer than eight targets report or any is down. `METRICS_UP_FLAGS`
+replaces `--build`; `METRICS_WITH_LOAD=1` adds the `load` profile (it needs `HPTP_REPO_DIR`).
 
-Without metrics, leave `metrics.compose.yaml` out of the `-f` list. The service names, the
-brokers' `kafka-N:9092` listener and the PostgreSQL superuser are assumed from plan 10 Task 9;
-the list is at the top of `metrics.compose.yaml`.
+Without metrics, leave `metrics.compose.yaml` out of the `-f` list. What the override relies on in
+`compose.yaml` (the service names, the brokers' `kafka-N:9092` listener, the PostgreSQL superuser
+and database) is listed at the top of `metrics.compose.yaml`. `make down` removes Prometheus and
+the exporters with the rest (`--remove-orphans`); Prometheus's volume `hptp-stack_prometheus-data`
+stays (`docker volume rm hptp-stack_prometheus-data` drops it). The harness's own `POST /stack/reset` brings the
+stack back without this override: run `make metrics` again after a reset.
 
 ## Kafka Connect and the JMX agent
 

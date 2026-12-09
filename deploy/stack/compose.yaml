@@ -1,7 +1,7 @@
 # The deployed stack for the load harness (plan 10 spec, "The two stacks"): three KRaft
 # brokers, Kafka Connect, PostgreSQL with pgmq, MinIO, MongoDB, a one-shot init, and the ledger
 # service and its four consumers from one image (`hptp <role>`), and in the profile `load` the
-# load harness's control API from that image too. Every port is on 127.0.0.1.
+# load harness's control API and its web UI from that image too. Every port is on 127.0.0.1.
 #
 #   make up                      # the stack and `load` (or: HPTP_REPO_DIR=$PWD docker compose
 #                                #   -f deploy/stack/compose.yaml --profile load up -d)
@@ -325,6 +325,9 @@ services:
   # postgres:5432, ledger:8080/8081, connect:8083, minio:9000, mongodb:27017
   # (HPTP_STACK_NETWORK=1). It listens on 0.0.0.0 in here (--allow-remote), published on
   # 127.0.0.1 only, on the same port inside and out (its Host check names the port).
+  # It also serves the web UI (ui/, built into the image at /app/ui) on that address, with
+  # /prom/* proxied to Prometheus (PROM_URL): with the `metrics` profile off, /prom answers 502
+  # and the UI shows metrics as off.
   load:
     image: ghcr.io/freesidenomad/hptp-ledger:latest
     pull_policy: never
@@ -346,6 +349,7 @@ services:
       HPTP_STACK_NETWORK: "1"
       # the clone's HEAD, recorded with each run beside the image's own commit
       HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
+      PROM_URL: http://prometheus:9090
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ../..:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}

@@ -7,12 +7,19 @@
 //! is refused (`403 bad_origin`); a `POST` without `Content-Type: application/json` is refused
 //! (`415 bad_content_type`, against cross-site form posts). The UI's origin is answered with
 //! CORS headers, its preflight included, so a browser UI on another port can call the API.
+//!
+//! With a [`Ui`] ([`app`]) the same server also serves the web UI (`ui/dist`, plan 10b): its
+//! files, with `index.html` for any other path that names no file; the API again under
+//! `/harness` (the path the UI calls); and `/prom/*` proxied to Prometheus. The same Host and
+//! Origin checks cover all of it, so the page's own origin passes and no other does.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -22,6 +29,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::Stream;
 use serde_json::{Value, json};
+use tower::ServiceExt;
+use tower_http::services::ServeDir;
 
 use crate::control::{ControlError, Found, Overrides, Run, RunControl};
 
@@ -48,8 +57,52 @@ impl Access {
     }
 }
 
+/// The web UI: its built files, and where Prometheus answers.
+#[derive(Clone, Debug)]
+pub struct Ui {
+    /// `ui/dist`: `index.html` and its assets.
+    pub dir: PathBuf,
+    /// Prometheus's base URL, e.g. `http://prometheus:9090`; `/prom/*` is proxied to it.
+    pub prom_url: String,
+}
+
 /// The routes of "The control API" over `control`, guarded by `access`.
 pub fn router(control: RunControl, access: Access) -> Router {
+    routes(control).layer(middleware::from_fn_with_state(Arc::new(access), guard))
+}
+
+/// [`router`], and with `ui` the web UI beside it: its files (any other path that names no file
+/// is `index.html`), the API also under `/harness`, and `/prom/*` proxied to Prometheus. Without
+/// `ui`, [`router`] alone.
+pub fn app(control: RunControl, access: Access, ui: Option<Ui>) -> Router {
+    let Some(ui) = ui else {
+        return router(control, access);
+    };
+    let api = routes(control);
+    let prom = Arc::new(Prom {
+        url: ui.prom_url.trim_end_matches('/').to_string(),
+        http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .expect("an HTTP client"),
+    });
+    Router::new()
+        .merge(api.clone())
+        .nest("/harness", api.fallback(no_route))
+        .merge(
+            Router::new()
+                .route("/prom/{*path}", get(prometheus))
+                .with_state(prom),
+        )
+        .fallback({
+            let dir = Arc::new(ui.dir);
+            move |req: Request| files(dir.clone(), req)
+        })
+        .layer(middleware::from_fn_with_state(Arc::new(access), guard))
+}
+
+/// The control API's routes, unguarded.
+fn routes(control: RunControl) -> Router {
     Router::new()
         .route("/profiles", get(profiles))
         .route("/runs", get(runs).post(start))
@@ -62,7 +115,124 @@ pub fn router(control: RunControl, access: Access) -> Router {
         .route("/stack", get(stack))
         .route("/stack/reset", post(reset))
         .with_state(control)
-        .layer(middleware::from_fn_with_state(Arc::new(access), guard))
+}
+
+async fn no_route() -> Response {
+    error(StatusCode::NOT_FOUND, "no_route", "no such route")
+}
+
+/// A file of the UI; a path that names no file (no `.` in its last segment) is `index.html`,
+/// for the app's own paths. `index.html` is revalidated on each load (a new image, a new app).
+async fn files(dir: Arc<PathBuf>, req: Request) -> Response {
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "the UI's files are read only",
+        );
+    }
+    let app_path = !req
+        .uri()
+        .path()
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.contains('.'));
+    let (parts, _) = req.into_parts();
+    let serve = |path: &str| {
+        let mut r = Request::new(Body::empty());
+        *r.method_mut() = parts.method.clone();
+        *r.headers_mut() = parts.headers.clone();
+        *r.uri_mut() = path.parse().unwrap_or_default();
+        ServeDir::new(dir.as_path()).oneshot(r)
+    };
+    let path = parts.uri.path().to_string();
+    let Ok(mut r) = serve(&path).await;
+    if r.status() == StatusCode::NOT_FOUND && app_path {
+        let Ok(index) = serve("/").await;
+        r = index;
+    }
+    let html = r
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("text/html"));
+    if html {
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    r.into_response()
+}
+
+struct Prom {
+    url: String,
+    http: reqwest::Client,
+}
+
+/// Request headers not sent on to Prometheus: hop-by-hop ones, the browser's Host and Origin,
+/// its cookies, and compression (the answer is passed through as it comes).
+const NOT_FORWARDED: [header::HeaderName; 11] = [
+    header::CONNECTION,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    header::HOST,
+    header::ORIGIN,
+    header::REFERER,
+    header::COOKIE,
+    header::ACCEPT_ENCODING,
+];
+
+/// Response headers not passed back: hop-by-hop ones.
+const NOT_RETURNED: [header::HeaderName; 4] = [
+    header::CONNECTION,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+];
+
+/// `/prom/<path>?<query>` to Prometheus's `/<path>?<query>`, the answer streamed back; `502`
+/// when Prometheus does not answer (the UI shows its metrics as off).
+async fn prometheus(
+    State(prom): State<Arc<Prom>>,
+    Path(path): Path<String>,
+    req: Request,
+) -> Response {
+    let mut url = format!("{}/{path}", prom.url);
+    if let Some(q) = req.uri().query() {
+        url.push('?');
+        url.push_str(q);
+    }
+    let mut headers = req.headers().clone();
+    for h in &NOT_FORWARDED {
+        headers.remove(h);
+    }
+    let answer = match prom
+        .http
+        .request(req.method().clone(), &url)
+        .headers(headers)
+        .send()
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                format!("Prometheus at {} did not answer: {e}", prom.url),
+            );
+        }
+    };
+    let status = answer.status();
+    let mut headers = answer.headers().clone();
+    for h in &NOT_RETURNED {
+        headers.remove(h);
+    }
+    let mut r = Response::new(Body::from_stream(answer.bytes_stream()));
+    *r.status_mut() = status;
+    *r.headers_mut() = headers;
+    r
 }
 
 fn error(code: StatusCode, name: &str, message: impl Into<String>) -> Response {

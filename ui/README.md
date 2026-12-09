@@ -9,6 +9,17 @@ stay in the harness.
 Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow what plan 10's
 control API serializes at hptp-ledger commit 3c7bfe5 (see `src/api/types.ts`).
 
+## In the image
+
+The UI ships in the hptp-ledger image: the Dockerfile builds it with Bun (`bun install
+--frozen-lockfile && bun run build`) and copies `dist/` to `/app/ui`, and the `load` role
+(`hptp-load serve`, the `load` service of `deploy/stack`) serves it, with no Bun or Node.js at
+runtime. `make up` prints its URL, `http://127.0.0.1:8090/`. The harness does what
+`server/serve.ts` does in production: the files (`index.html` for a path that names no file),
+the control API under `/harness` as well as at its root, and `/prom/*` proxied to `PROM_URL`
+(`502` when Prometheus is off), behind the same Host and Origin checks. From the repository root, `hptp-load serve
+--ui-dir ui/dist` serves a local build the same way. The rest of this page is for developing the UI.
+
 ## Setup
 
 ```sh
@@ -18,7 +29,7 @@ bun run typecheck   # tsc --noEmit
 bun run build       # writes dist/
 ```
 
-## Three ways to run it
+## Three ways to run it in development
 
 The UI server listens on `127.0.0.1:5173` only. It proxies `/harness/*` to the harness
 (`HARNESS_URL`, default `http://127.0.0.1:8090`, prefix stripped) and `/prom/*` to Prometheus

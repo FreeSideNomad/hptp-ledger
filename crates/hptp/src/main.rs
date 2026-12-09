@@ -53,7 +53,7 @@ const ROLES: &[Role] = &[
         name: "load",
         binary: "hptp-load",
         args: &["serve"],
-        about: "the load harness's control API (hptp-load serve)",
+        about: "the load harness's control API and web UI (hptp-load serve)",
     },
 ];
 

@@ -16,7 +16,7 @@ To run the whole stack on a Mac, you need Docker Desktop (with Compose) and git:
 curl -fsSL https://raw.githubusercontent.com/FreeSideNomad/hptp-ledger/main/scripts/run-local.sh | bash
 ```
 
-It clones `~/hptp-ledger` (or updates it), pulls the latest image, starts the stack and the load harness's control API (`http://127.0.0.1:8090`), checks the stack's Kafka settings and prints its URLs. Everything runs from the image: it builds nothing, so you don't need Rust or the transaction-rules engine. Then, in `~/hptp-ledger`:
+It clones `~/hptp-ledger` (or updates it), pulls the latest image, starts the stack and the load harness's web UI and control API, checks the stack's Kafka settings and prints the UI's URL (`http://127.0.0.1:8090/`). Everything runs from the image: it builds nothing, so you don't need Rust or the transaction-rules engine. Then, in `~/hptp-ledger`:
 
 ```bash
 make smoke      # the smoke profile, from the image (about 5 minutes)
@@ -89,8 +89,9 @@ The load harness (`harness/`, binary `hptp-load`) drives the whole platform thro
 
 ```bash
 make up         # the stack (three Kafka brokers, Debezium, PostgreSQL, MinIO, MongoDB,
-                # the service and its consumers) and its `load` service, the control API
-                # on 127.0.0.1:8090
+                # the service and its consumers) and its `load` service: prints the UI's
+                # URL, http://127.0.0.1:8090/ (the control API on the same address)
+make metrics    # the same with Prometheus and the exporters, for the UI's figures
 make smoke      # preflight, then the smoke profile (about 5 minutes, no faults)
 make soak       # the soak profile: every fault, over half an hour
 make down       # everything removed: each run needs a new stack

@@ -9,6 +9,15 @@
 # Docker's official CLI image, pinned by digest (the index: BuildKit picks the build's arch).
 FROM docker:28.5.1-cli@sha256:9190b0613792e658a7783cf14b2d5ace5941bb68ede7276922ea36ee457d76ad AS docker-cli
 
+# The web UI (ui/, React): built here with Bun, served by the `load` role (hptp-load serve) from
+# /app/ui; no Bun or Node.js in the runtime image. Pinned by digest (the index).
+FROM oven/bun:1.3.10@sha256:b86c67b531d87b4db11470d9b2bd0c519b1976eee6fcd71634e73abfa6230d2e AS ui
+WORKDIR /ui
+COPY ui/package.json ui/bun.lock ui/bunfig.toml ui/tsconfig.json /ui/
+RUN bun install --frozen-lockfile
+COPY ui /ui
+RUN bun run build
+
 FROM rust:1.85-bookworm AS build
 # the workspace's path dependency is ../transaction-rules-0.2: only what its build reads
 # (its manifest, its sources, and GUIDE.md, which its docs include), not its target directory
@@ -37,8 +46,10 @@ COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose \
      /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY products /app/products
+COPY --from=ui /ui/dist /app/ui
 WORKDIR /app
 ENV PRODUCT_PATH=/app/products/everyday_savings.v2.json \
+    HPTP_UI_DIR=/app/ui \
     COMMAND_ADDR=0.0.0.0:8080 \
     OPERATOR_ADDR=0.0.0.0:8081
 EXPOSE 8080 8081

@@ -1,6 +1,7 @@
 {
   "name": "hptp-load-ui",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "bun server/serve.ts --dev",

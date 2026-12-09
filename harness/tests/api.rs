@@ -752,3 +752,229 @@ async fn the_current_run_is_listed_with_the_past_ones_newest_first() {
     a.control.stop(&second).unwrap();
     a.until(&second, "stopped").await;
 }
+
+// ---- The UI, served by the same API (plan 10b, Task 9) ----
+
+/// A UI directory: index.html and one asset.
+struct UiDir(PathBuf);
+
+impl UiDir {
+    fn new() -> UiDir {
+        let dir = std::env::temp_dir().join(format!("hptp-ui-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>hptp-load</title>",
+        )
+        .unwrap();
+        std::fs::write(dir.join("assets/app-1.js"), "console.log(1)").unwrap();
+        UiDir(dir)
+    }
+}
+
+impl Drop for UiDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The API with the UI over `dir`, and `/prom` proxied to `prom`.
+fn ui_app(a: &Api, dir: Option<&UiDir>, prom: &str) -> Router {
+    api::app(
+        a.control.clone(),
+        Access {
+            port: PORT,
+            ui_origin: None,
+        },
+        dir.map(|d| api::Ui {
+            dir: d.0.clone(),
+            prom_url: prom.into(),
+        }),
+    )
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let r = app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let headers = r.headers().clone();
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn get_own(path: &str) -> Request<Body> {
+    Request::get(path)
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_ui_is_served_with_an_spa_fallback() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let app = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+
+    let (s, h, body) = send(&app, get_own("/")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<title>hptp-load</title>"), "{body}");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+
+    let (s, h, body) = send(&app, get_own("/assets/app-1.js")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, "console.log(1)");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+
+    // a path the app knows, not a file: index.html
+    let (s, _, body) = send(&app, get_own("/live?run=x")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<title>hptp-load</title>"), "{body}");
+    // a missing file is not the app
+    let (s, _, _) = send(&app, get_own("/assets/gone-2.js")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // nothing outside the directory
+    let (s, _, body) = send(&app, get_own("/../Cargo.toml")).await;
+    assert!(!body.contains("[package]"), "{s} {body}");
+}
+
+#[tokio::test]
+async fn the_api_is_also_served_under_harness() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let app = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    let (s1, _, plain) = send(&app, get_own("/profiles")).await;
+    let (s2, _, prefixed) = send(&app, get_own("/harness/profiles")).await;
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(plain, prefixed);
+    assert!(plain.contains("\"ci\""), "{plain}");
+    // a POST through the prefix, from the UI's own origin (the page served here)
+    let r = Request::post("/harness/runs")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "profile": "nope" }).to_string()))
+        .unwrap();
+    let (s, _, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(body.contains("no_profile"), "{body}");
+    // an unknown API route under the prefix is not the app
+    let (s, _, body) = send(&app, get_own("/harness/nope")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(!body.contains("<title>"), "{body}");
+}
+
+/// A stub Prometheus: answers with what it was asked (path, query, Host, Origin).
+async fn stub_prometheus() -> String {
+    use axum::extract::OriginalUri;
+    use axum::http::HeaderMap;
+    let app = Router::new().fallback(|uri: OriginalUri, headers: HeaderMap| async move {
+        let h = |n: header::HeaderName| headers.get(n).map(|v| v.to_str().unwrap().to_string());
+        axum::Json(json!({
+            "path": uri.path(),
+            "query": uri.query(),
+            "host": h(header::HOST),
+            "origin": h(header::ORIGIN),
+        }))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn prom_is_proxied_with_its_prefix_stripped() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let prom = stub_prometheus().await;
+    let app = ui_app(&a, Some(&dir), &prom);
+    let r = Request::get("/prom/api/v1/query?query=up%7Bjob%3D%22ledger%22%7D&time=1")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["path"], "/api/v1/query");
+    assert_eq!(v["query"], "query=up%7Bjob%3D%22ledger%22%7D&time=1");
+    assert_eq!(v["host"], prom.trim_start_matches("http://"));
+    assert_eq!(v["origin"], Value::Null);
+
+    // Prometheus off: 502, which the UI shows as metrics off
+    let off = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    let (s, _, body) = send(&off, get_own("/prom/api/v1/query?query=up")).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+}
+
+#[tokio::test]
+async fn the_ui_refuses_a_foreign_host_or_origin() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let prom = stub_prometheus().await;
+    let app = ui_app(&a, Some(&dir), &prom);
+    for path in [
+        "/",
+        "/assets/app-1.js",
+        "/harness/profiles",
+        "/prom/api/v1/query?query=up",
+    ] {
+        let r = Request::get(path)
+            .header(header::HOST, "evil.example:8090")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, body) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+        assert!(body.contains("bad_host"), "{path}: {body}");
+        let r = Request::get(path)
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+            .header(header::ORIGIN, "http://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, body) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+        assert!(body.contains("bad_origin"), "{path}: {body}");
+    }
+    // the page's own origins pass, localhost too
+    let r = Request::get("/")
+        .header(header::HOST, format!("localhost:{PORT}"))
+        .header(header::ORIGIN, format!("http://localhost:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, r).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_a_ui_directory_only_the_api_is_served() {
+    let a = api(StackKind::Local);
+    let app = ui_app(&a, None, "http://127.0.0.1:9");
+    assert_eq!(send(&app, get_own("/")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&app, get_own("/harness/profiles")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, get_own("/prom/api/v1/query")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send(&app, get_own("/profiles")).await.0, StatusCode::OK);
+}
