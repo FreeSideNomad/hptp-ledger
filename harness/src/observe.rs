@@ -78,16 +78,25 @@ fn is_outcome(event_type: &str) -> bool {
     )
 }
 
-/// What has been read: the chain state per account and the run's events.
+/// A `txn_id`'s outcome events on one booking day.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub count: u32,
+    /// The first one's broker timestamp, in milliseconds.
+    pub published: Option<i64>,
+}
+
+/// What has been read: the chain state per account (its last version, that version's hash and
+/// the recent versions' hashes) and the days not yet checked. Each day's events, outcomes and
+/// closes are dropped once the driver has used them, so memory holds about two days.
 #[derive(Default)]
 pub struct Record {
     accounts: HashMap<i64, Track>,
     ids: HashMap<Uuid, i64>,
     days: BTreeMap<Date, Vec<Seen>>,
-    outcomes: BTreeMap<Date, BTreeSet<Uuid>>,
-    outcome_counts: HashMap<Uuid, u32>,
+    /// Booking day -> txn_id -> its outcome events.
+    outcomes: BTreeMap<Date, HashMap<Uuid, Outcome>>,
     closed: BTreeMap<Date, BTreeSet<i64>>,
-    published: HashMap<Uuid, i64>,
     findings: Vec<Finding>,
     rewrites: HashSet<(i64, i64)>,
     messages: u64,
@@ -101,8 +110,12 @@ impl Record {
     /// One message's value, with its broker timestamp in milliseconds.
     pub fn ingest(&mut self, bytes: &[u8], timestamp: Option<i64>) {
         self.messages += 1;
-        let env: Envelope = match serde_json::from_slice(bytes) {
-            Ok(e) => e,
+        let parsed = serde_json::from_slice::<serde_json::Value>(bytes).and_then(|v| {
+            let env = Envelope::deserialize(&v)?;
+            Ok((v, env))
+        });
+        let (value, env) = match parsed {
+            Ok(p) => p,
             Err(e) => {
                 self.findings.push(Finding::new(
                     Check::V1,
@@ -123,14 +136,17 @@ impl Record {
                 .day(env.booking_date)
         };
 
+        if env.version < 1 {
+            self.findings
+                .push(finding(format!("version {} is not a version", env.version)));
+            return;
+        }
         let track = self.accounts.get_mut(&account);
         let last = track.as_ref().map_or(0, |t| t.last);
         if env.version <= last {
             // a copy of a version already read: compare it byte for byte when it is recent
-            let t = track.expect("a version at or below last has a track");
-            let differs = t
-                .recent
-                .get(&env.version)
+            let differs = track
+                .and_then(|t| t.recent.get(&env.version))
                 .is_some_and(|(original, _)| *original != h);
             if differs && !self.rewrites.contains(&(account, env.version)) {
                 self.findings.push(finding(format!(
@@ -167,17 +183,15 @@ impl Record {
         t.last_hash = h.clone();
         t.recent.insert(env.version, (h, env.booking_date));
 
-        let value: serde_json::Value =
-            serde_json::from_slice(bytes).expect("parsed as an envelope above");
         if let Some(txn) = env.txn_id.filter(|_| is_outcome(&env.event_type)) {
-            self.outcomes
+            let o = self
+                .outcomes
                 .entry(env.booking_date)
                 .or_default()
-                .insert(txn);
-            *self.outcome_counts.entry(txn).or_insert(0) += 1;
-            if let Some(ts) = timestamp {
-                self.published.entry(txn).or_insert(ts);
-            }
+                .entry(txn)
+                .or_default();
+            o.count += 1;
+            o.published = o.published.or(timestamp);
             if env.event_type == "account_opened" {
                 self.ids.insert(txn, account);
             }
@@ -201,17 +215,62 @@ impl Record {
 
     /// The `txn_id`s with an outcome event booked on `day`.
     pub fn outcomes(&self, day: Date) -> BTreeSet<Uuid> {
-        self.outcomes.get(&day).cloned().unwrap_or_default()
+        self.outcomes
+            .get(&day)
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
     }
 
-    /// How many outcome events each `txn_id` has.
-    pub fn outcome_counts(&self) -> &HashMap<Uuid, u32> {
-        &self.outcome_counts
+    /// Those of `want` with no outcome event booked on `day` yet.
+    pub fn missing_outcomes<'a>(
+        &self,
+        day: Date,
+        want: impl IntoIterator<Item = &'a Uuid>,
+    ) -> Vec<Uuid> {
+        let got = self.outcomes.get(&day);
+        want.into_iter()
+            .filter(|t| !got.is_some_and(|m| m.contains_key(*t)))
+            .copied()
+            .collect()
+    }
+
+    /// Whether `txn_id` has an outcome event booked on `day`.
+    pub fn has_outcome(&self, day: Date, txn_id: Uuid) -> bool {
+        self.outcomes
+            .get(&day)
+            .is_some_and(|m| m.contains_key(&txn_id))
+    }
+
+    /// The outcome events booked on `day`, removed from the record (V3 for the day).
+    pub fn take_outcomes(&mut self, day: Date) -> HashMap<Uuid, Outcome> {
+        self.outcomes.remove(&day).unwrap_or_default()
+    }
+
+    /// How many outcome events `txn_id` has on the days still held.
+    pub fn outcome_count(&self, txn_id: Uuid) -> u32 {
+        self.outcomes
+            .values()
+            .filter_map(|m| m.get(&txn_id))
+            .map(|o| o.count)
+            .sum()
     }
 
     /// The accounts with a `day_closed` or `day_end_failed` for `day`.
     pub fn closed(&self, day: Date) -> BTreeSet<i64> {
         self.closed.get(&day).cloned().unwrap_or_default()
+    }
+
+    /// Those of `want` with no `day_closed` or `day_end_failed` for `day` yet.
+    pub fn missing_closed<'a>(
+        &self,
+        day: Date,
+        want: impl IntoIterator<Item = &'a i64>,
+    ) -> Vec<i64> {
+        let got = self.closed.get(&day);
+        want.into_iter()
+            .filter(|a| !got.is_some_and(|s| s.contains(*a)))
+            .copied()
+            .collect()
     }
 
     /// The ledger's id of the account opened by `opening_txn`.
@@ -224,25 +283,23 @@ impl Record {
         self.ids.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
-    /// The events booked on `day`, removed from the record. Versions booked before the day
-    /// before are no longer kept for comparing copies (spec, V1: two simulated days).
+    /// The events booked on `day`, removed from the record with the closes of `day` and before
+    /// (the barrier of the next day has used them). Versions booked before the day before are no
+    /// longer kept for comparing copies (spec, V1: two simulated days); each account's last
+    /// version's hash always is.
     pub fn take_day(&mut self, day: Date) -> Vec<Seen> {
         let keep_from = day.yesterday().unwrap_or(day);
         for t in self.accounts.values_mut() {
             let last = t.last;
             t.recent.retain(|v, (_, d)| *v == last || *d >= keep_from);
         }
+        self.closed = self.closed.split_off(&day.tomorrow().unwrap_or(day));
         self.days.remove(&day).unwrap_or_default()
     }
 
     /// The highest version read for `account`.
     pub fn last(&self, account: i64) -> Option<i64> {
         self.accounts.get(&account).map(|t| t.last)
-    }
-
-    /// The broker timestamp of `txn_id`'s outcome event.
-    pub fn published(&self, txn_id: Uuid) -> Option<i64> {
-        self.published.get(&txn_id).copied()
     }
 
     /// The fault schedule's rewrite: a differing copy of this version is not a finding.
@@ -254,6 +311,11 @@ impl Record {
         &self.findings
     }
 
+    /// The findings so far, removed from the record.
+    pub fn take_findings(&mut self) -> Vec<Finding> {
+        std::mem::take(&mut self.findings)
+    }
+
     /// Messages read, copies included.
     pub fn messages(&self) -> u64 {
         self.messages
@@ -263,6 +325,7 @@ impl Record {
 /// A [`Record`] fed by a Kafka consumer task.
 pub struct Observer {
     record: Arc<Mutex<Record>>,
+    failure: Arc<Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -284,13 +347,33 @@ impl Observer {
             .create()
             .map_err(|e| format!("observer: {e}"))?;
         let record = Arc::new(Mutex::new(Record::new()));
-        let task = tokio::spawn(read(consumer, record.clone()));
-        Ok(Observer { record, task })
+        let failure = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(read(consumer, record.clone(), failure.clone()));
+        Ok(Observer {
+            record,
+            failure,
+            task,
+        })
     }
 
     /// The record, locked.
     pub fn record(&self) -> MutexGuard<'_, Record> {
-        self.record.lock().expect("the observer's record")
+        self.record.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Why the observer stopped reading, if it did: the driver fails with it rather than wait.
+    pub fn failure(&self) -> Option<String> {
+        if let Some(f) = self
+            .failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Some(f);
+        }
+        self.task
+            .is_finished()
+            .then(|| "the observer's task ended".to_string())
     }
 
     pub fn outcomes(&self, day: Date) -> BTreeSet<Uuid> {
@@ -309,20 +392,25 @@ impl Observer {
         self.record().take_day(day)
     }
 
-    pub fn findings(&self) -> Vec<Finding> {
-        self.record().findings().to_vec()
+    /// The V1 findings so far, removed.
+    pub fn take_findings(&self) -> Vec<Finding> {
+        self.record().take_findings()
     }
 
     pub fn outcome_count(&self, txn_id: Uuid) -> u32 {
-        self.record()
-            .outcome_counts()
-            .get(&txn_id)
-            .copied()
-            .unwrap_or(0)
+        self.record().outcome_count(txn_id)
     }
 }
 
-async fn read(consumer: StreamConsumer, record: Arc<Mutex<Record>>) {
+async fn read(
+    consumer: StreamConsumer,
+    record: Arc<Mutex<Record>>,
+    failure: Arc<Mutex<Option<String>>>,
+) {
+    let fail = |why: String| {
+        tracing::error!("observer: {why}");
+        *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+    };
     // wait for the topic, then assign every partition from the beginning
     let partitions = loop {
         match consumer.fetch_metadata(None, Duration::from_secs(5)) {
@@ -342,18 +430,20 @@ async fn read(consumer: StreamConsumer, record: Arc<Mutex<Record>>) {
     };
     let mut tpl = TopicPartitionList::new();
     for p in 0..partitions {
-        tpl.add_partition_offset(TOPIC, p, Offset::Beginning)
-            .expect("a new partition list");
+        if let Err(e) = tpl.add_partition_offset(TOPIC, p, Offset::Beginning) {
+            fail(format!("partition {p}: {e}"));
+            return;
+        }
     }
     if let Err(e) = consumer.assign(&tpl) {
-        tracing::error!("observer: assign: {e}");
+        fail(format!("assign: {e}"));
         return;
     }
     loop {
         match consumer.recv().await {
             Ok(m) => {
                 let ts = m.timestamp().to_millis();
-                let mut r = record.lock().expect("the observer's record");
+                let mut r = record.lock().unwrap_or_else(|p| p.into_inner());
                 match m.payload() {
                     Some(bytes) => r.ingest(bytes, ts),
                     None => r.findings.push(Finding::new(
@@ -362,6 +452,7 @@ async fn read(consumer: StreamConsumer, record: Arc<Mutex<Record>>) {
                     )),
                 }
             }
+            // transient (a broker restart): librdkafka reconnects
             Err(e) => {
                 tracing::warn!("observer: {e}");
                 tokio::time::sleep(Duration::from_millis(100)).await;

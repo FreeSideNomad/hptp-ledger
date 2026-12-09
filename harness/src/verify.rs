@@ -350,7 +350,10 @@ pub fn events(day: Date, model: &Model, ids: &BTreeMap<Uuid, i64>, seen: &[Seen]
             }
             continue;
         };
-        let (transit, got) = observed.remove(id).unwrap_or_default();
+        let (transit, got) = match observed.remove(id) {
+            Some((t, got)) => (Some(t), got),
+            None => (None, BTreeMap::new()),
+        };
         if got != want {
             let missing = minus(&want, &got);
             let unexpected = minus(&got, &want);
@@ -364,8 +367,8 @@ pub fn events(day: Date, model: &Model, ids: &BTreeMap<Uuid, i64>, seen: &[Seen]
             )
             .day(day)
             .account(*id);
-            if transit != 0 {
-                f = f.transit(transit);
+            if let Some(t) = transit {
+                f = f.transit(t);
             }
             findings.push(f);
         }

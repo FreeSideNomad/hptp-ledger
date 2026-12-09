@@ -158,3 +158,25 @@ fn closed_days_and_outcomes_are_recorded() {
     assert!(r.closed("2027-01-02".parse().unwrap()).contains(&ACCOUNT));
     assert!(r.closed("2027-01-03".parse().unwrap()).is_empty());
 }
+
+#[test]
+fn a_version_below_one_is_a_finding_not_a_panic() {
+    let mut r = Record::new();
+    r.ingest(&event(0, None, "0.00"), Some(0));
+    r.ingest(&event(-3, None, "0.00"), Some(0));
+    assert_eq!(v1(&r).len(), 2, "{:?}", r.findings());
+    assert_eq!(r.last(ACCOUNT), None);
+    // a message that is not an event is a finding too
+    r.ingest(b"not json", None);
+    assert_eq!(v1(&r).len(), 3);
+}
+
+#[test]
+fn a_day_taken_drops_its_closes() {
+    let mut r = Record::new();
+    ingest_all(&mut r, &chain(3));
+    r.take_day("2027-01-02".parse().unwrap());
+    assert!(r.closed("2027-01-01".parse().unwrap()).is_empty());
+    assert!(r.closed("2027-01-02".parse().unwrap()).is_empty());
+    assert!(r.closed("2027-01-03".parse().unwrap()).contains(&ACCOUNT));
+}
