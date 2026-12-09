@@ -97,3 +97,12 @@ On this stack `topics` creates `events` before `init` registers the connector, s
 ## Faults
 
 The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A ledger restart stops (or kills) `api`, `worker` and `sweep` together and starts them again with the new `PRODUCT_PATH`, so no two products run at once; each `stop` waits for its service's own stop grace period. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.
+
+## As built
+
+**Plan 11, Task 7 step 1: smoke on the split roles (2026-12-09).** The image was built from f9070e3. In it, `migrate`, `topics` and `init` exited 0, and `api`, `worker` and `sweep` were healthy. Both runs used `workers` 4 and `worker_containers` 1, and both passed: correctness and liveness passed, performance is not set yet. Each sent 9891 commands, accepted 9878 and published 9832, with 0 findings and no failed checks.
+
+| Run | Started with | Published/s (median) | Accept p99 | Publish p99 | Ordinary roll | Drain |
+|---|---|---|---|---|---|---|
+| `20261209T223008Z-smoke` | `make up`, `make smoke` | 287 | 22.4 ms | 1146 ms | 0.98 s | 191 s |
+| `20261209T223547Z-smoke` | a fresh clone through `scripts/run-local.sh` (`HPTP_SMOKE=1`) | 282 | 12.6 ms | 973 ms | 0.98 s | 225 s |
