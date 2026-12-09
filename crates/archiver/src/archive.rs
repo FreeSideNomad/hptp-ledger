@@ -293,6 +293,7 @@ async fn write(
         .put(&path, bytes.into())
         .await
         .map_err(ArchiveError::Store)?;
+    // puts made: a batch re-put after an offset-commit failure is counted again, so this errs high
     metrics::counter!("hptp_archiver_objects_total").increment(1);
     metrics::counter!("hptp_archiver_bytes_total").increment(size);
     tracing::debug!(%path, rows = b.rows.len(), "written");

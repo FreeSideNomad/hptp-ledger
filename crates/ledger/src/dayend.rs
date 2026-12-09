@@ -271,21 +271,19 @@ pub fn count_rolled_days(days: usize, by: RolledBy) {
     }
 }
 
-/// Book rolled days: per day, its ledger entries and their events, then `day_closed`. `by` says
-/// who rolled them, for [`count_rolled_days`].
+/// Book rolled days: per day, its ledger entries and their events, then `day_closed`. Counting
+/// them is the caller's, with [`count_rolled_days`] once its transaction has committed.
 pub async fn book(
     c: &impl GenericClient,
     rt: &AccountTypeRuntime,
     ev: &mut AccountEvents,
     account_id: i64,
     days: &[RolledDay],
-    by: RolledBy,
 ) -> Result<(), LedgerError> {
     for d in days {
         store::insert_ledger(c, account_id, d.booking_date, None, &d.postings).await?;
         ev.postings(rt.product(), d.booking_date, None, &d.postings)?;
         ev.day_closed(rt.product(), d.booking_date, d.day, &d.positions, d.late);
     }
-    count_rolled_days(days.len(), by);
     Ok(())
 }

@@ -1,7 +1,8 @@
 //! Prometheus metrics for the binaries: the recorder, and `GET /metrics` on its own listener.
 //! Installed from a binary's `main` only, so in-process users of a library (tests, the harness)
-//! run without a recorder and the counters do nothing. Library crates use the `metrics` facade
-//! alone; they do not depend on this crate.
+//! run without a recorder and the counters do nothing. `ledger` and `intake` use the `metrics`
+//! facade alone; the consumer configs (archiver, gl, readstore, recon) call `addr_from`, so they
+//! depend on this crate.
 use axum::Router;
 use axum::routing::get;
 use metrics_exporter_prometheus::{

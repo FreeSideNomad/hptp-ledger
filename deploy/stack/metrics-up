@@ -17,14 +17,15 @@ for _ in $(seq 60); do
 done
 # pg_isready proves the server, not that the ledger's database exists yet: retry the role step
 role_ok=
+role_err=
 for _ in $(seq 60); do
-  if "${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
-       -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql 2>/dev/null; then
+  if role_err=$("${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
+       -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql 2>&1); then
     role_ok=1; break
   fi
   sleep 1
 done
-[ -n "$role_ok" ] || { echo "could not create the metrics role in database '$METRICS_PG_DB' within 60 s (does it exist?)" >&2; exit 1; }
+[ -n "$role_ok" ] || { echo "could not create the metrics role in database '$METRICS_PG_DB' within 60 s (does it exist?); last attempt:" >&2; echo "$role_err" >&2; exit 1; }
 # the exporter may have started before the role existed
 "${dc[@]}" restart postgres_exporter >/dev/null
 

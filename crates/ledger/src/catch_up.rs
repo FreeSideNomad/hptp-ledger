@@ -56,15 +56,7 @@ pub async fn catch_up(
         row.last_hash.clone(),
         now,
     );
-    dayend::book(
-        &tx,
-        rt,
-        &mut ev,
-        row.id,
-        &rolled.days,
-        dayend::RolledBy::CatchUp,
-    )
-    .await?;
+    dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
     let (announced, publish) = dayend::announcement(
         Announcer::Sweep,
         row.day_end_failed,
@@ -93,6 +85,7 @@ pub async fn catch_up(
     store::update_account(&tx, row.id, &update).await?;
     store::insert_outbox(&tx, &ev.rows).await?;
     tx.commit().await?;
+    dayend::count_rolled_days(rolled.days.len(), dayend::RolledBy::CatchUp);
     Ok(CatchUp {
         rolled: rolled.days.iter().map(|d| d.day).collect(),
         failed: rolled.failed,
