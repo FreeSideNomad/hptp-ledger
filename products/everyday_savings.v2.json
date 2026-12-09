@@ -237,13 +237,13 @@
       "schedule": "fee_month_end",
       "timing": "EndOfDay",
       "transaction_type": "fee_waived",
-      "amount_expression": "account.min_monthly_balance < 1000 ? max(0, 5 - account.balance) : 5"
+      "amount_expression": "account.min_monthly_balance < 1000 ? min(5, max(0, 5 - account.balance)) : 5"
     },
     {
       "schedule": "fee_month_end",
       "timing": "EndOfDay",
       "transaction_type": "fee",
-      "amount_expression": "account.min_monthly_balance < 1000 ? min(5, account.balance) : 0"
+      "amount_expression": "account.min_monthly_balance < 1000 ? max(0, min(5, account.balance)) : 0"
     },
     {
       "schedule": "month_end",

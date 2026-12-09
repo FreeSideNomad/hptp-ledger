@@ -287,6 +287,89 @@ fn example_7_the_fee_is_capped_by_the_balance() {
 }
 
 #[test]
+fn a_negative_month_end_balance_charges_no_fee() {
+    // 5.00 on the books: January's month-end charged fee 5.00. A withdrawal of 8.00 back-valued
+    // to 30 January makes that month-end's balance negative, so the re-run refunds the fee and
+    // waives the whole 5.00 -- the fee is never negative.
+    let rt = v2();
+    let mut acc = january(&rt, dec!(5));
+    let mut stored = Vec::new();
+    rt.advance(&mut acc, d(2027, 2, 2)).unwrap();
+    let first = rt.take_postings(&mut acc);
+    assert_eq!(named(&rt, &first, "fee"), vec![dec!(5.00)]);
+    assert!(named(&rt, &first, "fee_waived").is_empty());
+    stored.extend(first);
+    // the engine rejects a withdrawal that leaves today's balance negative, so a later deposit
+    // makes room for the back-valued one: January's month-end goes negative, today's does not
+    assert_eq!(
+        rt.post(&mut acc, &tx("deposit", dec!(20), d(2027, 2, 2)))
+            .unwrap(),
+        PostOutcome::Posted
+    );
+    stored.extend(rt.take_postings(&mut acc));
+    let history: Vec<_> = stored
+        .iter()
+        .filter(|t| t.value_date >= d(2027, 1, 30))
+        .cloned()
+        .collect();
+    assert_eq!(
+        rt.post_back_valued(
+            &mut acc,
+            &tx("withdrawal", dec!(8), d(2027, 1, 30)),
+            &history,
+        )
+        .unwrap(),
+        PostOutcome::Posted
+    );
+    let out = rt.take_postings(&mut acc);
+    let month_end: Vec<_> = adjustments(&rt, &out)
+        .into_iter()
+        .filter(|(date, kind, _)| {
+            *date == d(2027, 1, 31) && (kind == "fee" || kind == "fee_waived")
+        })
+        .collect();
+    assert_eq!(
+        month_end,
+        vec![
+            (d(2027, 1, 31), "fee_waived".into(), dec!(5)),
+            (d(2027, 1, 31), "fee".into(), dec!(-5)),
+        ]
+    );
+    assert_eq!(pos(&rt, &acc, "fees_charged"), dec!(0));
+    assert_eq!(pos(&rt, &acc, "fees_waived"), dec!(5));
+}
+
+#[test]
+fn a_balance_below_the_fee_charges_what_it_covers() {
+    let rt = v2();
+    let mut acc = january(&rt, dec!(3));
+    rt.advance(&mut acc, d(2027, 2, 1)).unwrap();
+    let ts = rt.take_postings(&mut acc);
+    assert_eq!(named(&rt, &ts, "fee"), vec![dec!(3.00)]);
+    assert_eq!(named(&rt, &ts, "fee_waived"), vec![dec!(2.00)]);
+}
+
+#[test]
+fn the_fee_and_waiver_add_up_to_five() {
+    // a low minimum: the month-end expressions are evaluated straight on a state whose balance and
+    // minimum are set, so negative balances (reachable only by a back-valued withdrawal) are covered
+    let rt = v2();
+    for balance in [dec!(-10), dec!(0), dec!(2.50), dec!(5), dec!(7)] {
+        let acc = january(&rt, balance);
+        let mut s = rt.save_state(&acc).unwrap();
+        s.positions[6] = dec!(0);
+        s.snapshots = vec![(d(2027, 1, 1), s.positions.clone())];
+        let mut acc = rt.load_state(s).unwrap();
+        rt.advance(&mut acc, d(2027, 2, 1)).unwrap();
+        let ts = rt.take_postings(&mut acc);
+        let fee: Decimal = named(&rt, &ts, "fee").iter().sum();
+        let waived: Decimal = named(&rt, &ts, "fee_waived").iter().sum();
+        assert_eq!(fee + waived, dec!(5), "balance {balance}");
+        assert!(fee >= Decimal::ZERO, "balance {balance}: fee {fee}");
+    }
+}
+
+#[test]
 fn example_8_month_end_interest_lifts_the_balance_over_the_minimum() {
     let rt = v2();
     let mut acc = january(&rt, dec!(1500));
