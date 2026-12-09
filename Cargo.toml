@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
+members = ["harness", "harness/model", "crates/hptp", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
 
 [workspace.package]
 edition = "2024"

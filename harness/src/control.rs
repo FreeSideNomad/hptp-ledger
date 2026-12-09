@@ -3,8 +3,8 @@
 //! prints the snapshots, and `hptp-load serve` ([`crate::api`]).
 //!
 //! A [`Run`] is one run's live state, fed by the driver and the sampler. A [`Backend`] is what
-//! runs a profile on a stack: [`LocalBackend`] starts a new `Local` stack per run; `Deployed`
-//! comes in Task 9, with the stack reset.
+//! runs a profile on a stack: [`LocalBackend`] starts a new `Local` stack per run;
+//! [`DeployedBackend`] runs on the deployed stack, which [`RunControl::reset`] recreates.
 //!
 //! Each run writes `runs/<UTC start>-<profile>/` (the run's id): `config.json` at its start,
 //! then `results.json`, `findings.json` and `latency.hlog` once it ends.
@@ -27,6 +27,7 @@ use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
 use crate::observe::Observer;
 use crate::profile::{Load, Profile, StackKind, Thresholds};
 use crate::stack::Stack;
+use crate::stack::deployed::Deployed;
 use crate::stack::local::{self, Local};
 use crate::verify::{Check, Finding};
 
@@ -1324,6 +1325,91 @@ impl Backend for LocalBackend {
     ) -> Option<BoxFuture<'static, Result<(), String>>> {
         None
     }
+}
+
+/// Runs each profile on the deployed stack (`deploy/stack/compose.yaml`), which must be fresh:
+/// `make up`, or `POST /stack/reset` (`docker compose down -v`, `up -d`).
+pub struct DeployedBackend {
+    stack: Arc<Deployed>,
+}
+
+impl DeployedBackend {
+    pub fn new(stack: Deployed) -> DeployedBackend {
+        DeployedBackend {
+            stack: Arc::new(stack),
+        }
+    }
+}
+
+impl Backend for DeployedBackend {
+    fn kind(&self) -> StackKind {
+        StackKind::Deployed
+    }
+
+    fn default_workers(&self) -> u32 {
+        self.stack.workers()
+    }
+
+    /// The compose file sets no container limits: each container may use the host's.
+    fn limits(&self) -> Value {
+        json!("none")
+    }
+
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move { crate::drive::freshness(self.stack.as_ref()).await })
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>> {
+        // as `LocalBackend`: the driver runs on a thread and a runtime of its own
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stack = self.stack.clone();
+        let thread = std::thread::Builder::new()
+            .name("hptp-load-deployed".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .build();
+                let r = match rt {
+                    Ok(rt) => rt.block_on(async move {
+                        run.set_phase(Phase::Setup);
+                        stack.check_first_day(profile.first_day).await?;
+                        stack.ensure_workers(workers).await?;
+                        stack.begin_run().await?;
+                        let observer = Arc::new(Observer::start(&stack.brokers()).await?);
+                        let stack: Arc<dyn Stack> = stack;
+                        let driver =
+                            Driver::new(profile, stack.clone(), observer.clone(), Model::new());
+                        drive_sampled(&driver, run, stack, observer).await
+                    }),
+                    Err(e) => Err(format!("the run's runtime: {e}")),
+                };
+                let _ = tx.send(r);
+            });
+        Box::pin(async move {
+            thread.map_err(|e| format!("the run's thread: {e}"))?;
+            rx.await
+                .unwrap_or_else(|_| Err("the run's thread ended without a result (a panic)".into()))
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>> {
+        let stack = self.stack.clone();
+        Some(Box::pin(async move { stack.reset(&progress).await }))
+    }
+}
+
+/// The deployed stack's backend, as `deploy/stack/.env` describes it.
+pub fn deployed_backend() -> Result<DeployedBackend, String> {
+    Deployed::open().map(DeployedBackend::new)
 }
 
 /// Runs `driver` with the sampler beside it, a sample a second, and one last sample after.

@@ -1,5 +1,6 @@
-//! The two ways to run the platform (spec, "The two stacks"): [`local::Local`] here, `Deployed`
-//! in Task 9. The driver and the checks see a stack only through [`Stack`].
+//! The two ways to run the platform (spec, "The two stacks"): [`local::Local`] (testcontainers,
+//! the components in-process) and [`deployed::Deployed`] (`deploy/stack/compose.yaml`). The
+//! driver and the checks see a stack only through [`Stack`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use object_store::ObjectStore;
 
 use crate::profile::StackKind;
 
+pub mod deployed;
 pub mod local;
 
 /// The buckets every stack has: the archiver's, the GL's and reconciliation's reports.

@@ -17,10 +17,12 @@ The ledger is the source of truth. Each consumer detects when it has fallen out 
 | `crates/service` | `hptp-ledger` | The ledger service: the command API, the operator API, the intake workers and the roll-in sweep in one process. |
 | `crates/cdc` | | The Debezium connector registration (`deploy/debezium/ledger-outbox.json`) that publishes the outbox to the Kafka topic `events`, with tests against Debezium. |
 | `crates/completeness` | | A library, with no I/O of its own, that tells a consumer whether its copy of an account is complete, and how to resume or repair it if not. |
-| `crates/archiver` | | Writes every message of `events` to object storage as Parquet. |
+| `crates/archiver` | `hptp-archiver` | Writes every message of `events` to object storage as Parquet. |
 | `crates/gl` | `hptp-gl` | Maps postings to debit and credit GL accounts with versioned rules, and writes each transit's complete days as Parquet with a manifest. |
 | `crates/readstore` | `hptp-readstore` | Keeps the read model in MongoDB, and repairs a diverged account from the ledger. |
-| `crates/recon` | | Recomputes every account's positions from its postings, totals each transit day, compares the totals with the ledger and writes the day-end report. |
+| `crates/recon` | `hptp-recon` | Recomputes every account's positions from its postings, totals each transit day, compares the totals with the ledger and writes the day-end report. |
+| `crates/hptp` | `hptp` | The image's entry point: `hptp <role>` runs the role's binary. |
+| `harness` | `hptp-load` | The load harness: profiles, a reference model, the stacks, faults, checks and measurements. |
 | `crates/skeleton` | | A minimal consumer that checks the event chain. It is used in tests and is not deployed. |
 
 `products/` holds the deposit product definitions the ledger loads (`PRODUCT_PATH`), `deploy/` holds deployment configuration, and `scripts/` holds helper scripts.
@@ -55,6 +57,21 @@ OPERATOR_TOKEN=$(openssl rand -hex 16) docker compose up -d
 ```
 
 This starts PostgreSQL 17 with pgmq and the ledger service. The command API is on `127.0.0.1:8080` and the operator API on `127.0.0.1:8081`.
+
+The image holds every binary behind one entry point, `hptp <role>`: `all` is the ledger service, and `archiver`, `gl`, `readstore`, `recon` and `load` are the others (`docker run --rm hptp-ledger help` lists them).
+
+## Load testing
+
+The load harness (`harness/`, binary `hptp-load`) drives the whole platform through simulated days and checks every output against a reference model. Its `ci` profile runs on containers it starts itself, as part of `cargo test`. The longer profiles run on the deployed stack in `deploy/stack`, through the `Makefile`:
+
+```bash
+make up         # the stack (three Kafka brokers, Debezium, PostgreSQL, MinIO, MongoDB,
+                # the service and its consumers), then the control API on 127.0.0.1:8090
+make smoke      # preflight, then the smoke profile
+make down       # everything removed: each run needs a new stack
+```
+
+`make help` lists the targets. [`deploy/stack/README.md`](deploy/stack/README.md) describes the stack, its settings and how to run `hptp-load` against it.
 
 ## Design
 

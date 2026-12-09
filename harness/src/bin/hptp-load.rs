@@ -1,17 +1,19 @@
-//! `hptp-load`: runs a profile and prints its snapshots (`run`), or serves the control API
-//! (`serve`). Both go through one `RunControl`: one run at a time, on a fresh stack.
+//! `hptp-load`: runs a profile and prints its snapshots (`run`), serves the control API
+//! (`serve`), or checks the deployed stack's Kafka settings (`preflight`). `run` and `serve` go
+//! through one `RunControl`: one run at a time, on a fresh stack.
 //!
 //! ```text
 //! hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N]
 //!                              [--commands-per-day N] [--runs DIR]
-//! hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR]
-//!                 [--allow-remote]
+//! hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL]
+//!                 [--profiles DIR] [--runs DIR] [--allow-remote]
+//! hptp-load preflight [--brokers HOST:PORT,...]
 //! ```
 //!
-//! `serve` listens on a loopback address only, unless `--allow-remote` is given: the API has
-//! no authentication.
-//!
-//! The `Local` stack (testcontainers) is the only one until Task 9 adds `Deployed`.
+//! `run` runs a profile on its own stack: `Local` (testcontainers) or the deployed stack
+//! (`deploy/stack`, started with `make up`). `serve` serves one stack, `local` unless
+//! `--stack` says otherwise. `serve` listens on a loopback address only, unless
+//! `--allow-remote` is given: the API has no authentication.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,13 +22,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness::api::{self, Access};
-use harness::control::{LocalBackend, Overrides, RunControl, RunState};
+use harness::control::{Backend, LocalBackend, Overrides, RunControl, RunState, deployed_backend};
 use harness::measure::Snapshot;
-use harness::profile::Profile;
+use harness::observe::TOPIC;
+use harness::preflight;
+use harness::profile::{Profile, StackKind};
+use harness::stack::Stack;
+use harness::stack::deployed::Deployed;
 
 const USAGE: &str = "usage:
   hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N] [--commands-per-day N] [--runs DIR]
-  hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote]";
+  hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote]
+  hptp-load preflight [--brokers HOST:PORT,...]";
 
 struct Args {
     positional: Vec<String>,
@@ -132,7 +139,11 @@ async fn run(mut args: Args) -> Result<ExitCode, String> {
     };
     let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
     args.done()?;
-    let control = RunControl::new(Arc::new(LocalBackend), default_profiles(), runs.clone());
+    let backend: Arc<dyn Backend> = match profile.stack {
+        StackKind::Local => Arc::new(LocalBackend),
+        StackKind::Deployed => Arc::new(deployed_backend()?),
+    };
+    let control = RunControl::new(backend, default_profiles(), runs.clone());
     let run = control
         .start_profile(profile, seed, overrides)
         .await
@@ -192,12 +203,17 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         );
     }
     let ui_origin = args.take("ui-origin");
+    let backend: Arc<dyn Backend> = match args.take("stack").as_deref() {
+        None | Some("local") => Arc::new(LocalBackend),
+        Some("deployed") => Arc::new(deployed_backend()?),
+        Some(other) => return Err(format!("--stack {other}: local or deployed")),
+    };
     let profiles = args
         .take("profiles")
         .map_or_else(default_profiles, PathBuf::from);
     let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
     args.done()?;
-    let control = RunControl::new(Arc::new(LocalBackend), profiles, runs);
+    let control = RunControl::new(backend, profiles, runs);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
@@ -211,6 +227,30 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Preflight's two parts against the deployed stack's brokers (or `--brokers`): exit 1 on a
+/// difference. A missing `events` is not one: it is checked at a run's first event.
+async fn preflight(mut args: Args) -> Result<ExitCode, String> {
+    if !args.positional.is_empty() {
+        return Err(USAGE.into());
+    }
+    let brokers = match args.take("brokers") {
+        Some(b) => b,
+        None => Deployed::open()?.brokers(),
+    };
+    args.done()?;
+    let mut report = preflight::brokers(&brokers).await?;
+    report.extend(preflight::topic(&brokers, TOPIC).await?);
+    print!("{report}");
+    let differences = report.differences();
+    if differences.is_empty() {
+        println!("preflight: no difference");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        println!("preflight: {} difference(s)", differences.len());
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 #[tokio::main]
@@ -231,6 +271,7 @@ async fn main() -> ExitCode {
     let r = match command.as_deref() {
         Some("run") => run(args).await,
         Some("serve") => serve(args).await,
+        Some("preflight") => preflight(args).await,
         _ => Err(USAGE.into()),
     };
     r.unwrap_or_else(|e| {

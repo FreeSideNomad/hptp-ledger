@@ -33,7 +33,8 @@ use crate::generate::{AccountPlan, Generator, Kind, Planned, Side};
 use crate::measure::{Measure, now_ms};
 use crate::observe::{Observer, Seen};
 use crate::outputs::{self, Outputs};
-use crate::profile::{Load, Profile};
+use crate::preflight;
+use crate::profile::{Load, Profile, StackKind};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
 use crate::verify::{self, Allowed, Check, Finding, Rule};
 
@@ -325,6 +326,8 @@ pub struct Driver {
     applied: Mutex<Vec<String>>,
     /// The run's measurements, from its [`Run`].
     measure: Mutex<Option<Arc<Measure>>>,
+    /// Whether preflight's topic part has run (once `events` exists).
+    topic_checked: AtomicBool,
 }
 
 impl Driver {
@@ -370,6 +373,7 @@ impl Driver {
             rewritten: Mutex::new(None),
             applied: Mutex::new(Vec::new()),
             measure: Mutex::new(None),
+            topic_checked: AtomicBool::new(false),
         }
     }
 
@@ -606,6 +610,29 @@ impl Driver {
         }
     }
 
+    /// A preflight part's report: each difference a `preflight` finding, and any stops the run.
+    fn preflight(
+        &self,
+        control: &Run,
+        report: Result<preflight::Report, String>,
+    ) -> Result<(), DriveError> {
+        let report = report.map_err(|e| DriveError::Setup(format!("preflight: {e}")))?;
+        tracing::info!("preflight:\n{report}");
+        let differences = report.differences();
+        if differences.is_empty() {
+            return Ok(());
+        }
+        let found: Vec<Finding> = differences
+            .iter()
+            .map(|d| Finding::new(Check::Preflight, d.clone()))
+            .collect();
+        control.add_findings(&found);
+        Err(DriveError::Setup(format!(
+            "preflight: {}",
+            differences.join("; ")
+        )))
+    }
+
     /// Runs the profile on a fresh stack. On an error the run ends `failed`; if the service
     /// runs the poisoned product then (an error on F or F + 1), it is restarted with the
     /// corrected one first.
@@ -635,6 +662,11 @@ impl Driver {
             .map_err(DriveError::Setup)?;
         if !reasons.is_empty() {
             return Err(DriveError::StackNotFresh(reasons));
+        }
+        if self.stack.kind() == StackKind::Deployed {
+            // preflight's broker part, before anything is sent
+            let r = preflight::brokers(&self.stack.brokers()).await;
+            self.preflight(control, r)?;
         }
         let admin = self.admin().await?;
         for (id, zone) in &self.profile.transits {
@@ -1427,6 +1459,15 @@ impl Driver {
                 .collect()
         })
         .await?;
+        // preflight's topic part: the connector created `events` with the first opening, and
+        // no other command has been sent
+        if self.stack.kind() == StackKind::Deployed
+            && !accepted.is_empty()
+            && !self.topic_checked.swap(true, Ordering::SeqCst)
+        {
+            let r = preflight::topic(&self.stack.brokers(), crate::observe::TOPIC).await;
+            self.preflight(control, r)?;
+        }
         // account X's messages are kept for its rewrite
         if let Some((_, x)) = self.schedule.rewrite() {
             if let Some(id) = self.observer.account_id(x.opening_txn) {
