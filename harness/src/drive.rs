@@ -45,11 +45,50 @@ pub const RESEND_LIMIT: Duration = Duration::from_secs(120);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
-/// How long a wait (the barrier, an opening, an outcome) may go without progress.
+/// How long a wait (the barrier, an opening, an outcome) may go without progress: neither fewer
+/// items missing nor more messages read by the observer (a backlog still draining publishes
+/// events, so it is not a stall; see [`Progress`]).
 pub const STALL_LIMIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(50);
 /// The workers of an open-loop run.
 const OPEN_LOOP_WORKERS: usize = 256;
+
+/// A wait's progress: the fewest items missing so far, the observer's message count at the last
+/// poll, and when either last moved. Fewer missing, or more messages read (published output still
+/// advancing, as while a backlog drains), restarts the clock; the wait has stalled once neither
+/// has moved for [`STALL_LIMIT`].
+#[derive(Debug, Clone, Copy)]
+struct Progress {
+    best: usize,
+    messages: Option<u64>,
+    since: Instant,
+}
+
+impl Progress {
+    fn new(now: Instant) -> Self {
+        Progress {
+            best: usize::MAX,
+            messages: None,
+            since: now,
+        }
+    }
+
+    /// Records a poll; `true` once neither `missing` has fallen below its best nor `messages`
+    /// has risen for longer than [`STALL_LIMIT`].
+    fn stalled(&mut self, missing: usize, messages: u64, now: Instant) -> bool {
+        let fewer = missing < self.best;
+        let more = self.messages.is_some_and(|m| messages > m);
+        if fewer {
+            self.best = missing;
+        }
+        self.messages = Some(messages);
+        if fewer || more {
+            self.since = now;
+            return false;
+        }
+        now.duration_since(self.since) > STALL_LIMIT
+    }
+}
 
 /// A client-side hook on each answer: `true` discards it, so the driver sees a transport error
 /// although the server answered (the lost-answer case: the request reached the server).
@@ -565,14 +604,14 @@ impl Driver {
             .map_err(|e| DriveError::Setup(format!("the clock to {day}: {e}")))
     }
 
-    /// Waits until `check` returns nothing missing; fails once the number missing has not fallen
-    /// for [`STALL_LIMIT`], or at once if the observer has stopped.
+    /// Waits until `check` returns nothing missing; fails once neither the number missing has
+    /// fallen nor the observer has read more messages for [`STALL_LIMIT`] ([`Progress`]), or at
+    /// once if the observer has stopped.
     async fn wait<F>(&self, day: Date, what: &str, mut check: F) -> Result<(), DriveError>
     where
         F: FnMut() -> Vec<String>,
     {
-        let mut best = usize::MAX;
-        let mut since = Instant::now();
+        let mut progress = Progress::new(Instant::now());
         loop {
             if let Some(e) = self.observer.failure() {
                 return Err(DriveError::Observer(e));
@@ -581,10 +620,8 @@ impl Driver {
             if missing.is_empty() {
                 return Ok(());
             }
-            if missing.len() < best {
-                best = missing.len();
-                since = Instant::now();
-            } else if since.elapsed() > STALL_LIMIT {
+            let messages = self.observer.record().messages();
+            if progress.stalled(missing.len(), messages, Instant::now()) {
                 return Err(DriveError::Stalled {
                     day,
                     detail: format!("{what}: still missing {}", short(missing)),
@@ -1957,5 +1994,59 @@ mod tests {
         }
         assert_eq!(tsq_answer(Some(400), 204), TsqAnswer::Refused);
         assert_eq!(tsq_answer(Some(401), 202), TsqAnswer::Refused);
+    }
+
+    const SEC: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn missing_flat_but_messages_rising_never_stalls() {
+        let t0 = Instant::now();
+        let mut p = Progress::new(t0);
+        assert!(!p.stalled(1, 100, t0));
+        for i in 1..=600u64 {
+            assert!(
+                !p.stalled(1, 100 + i, t0 + SEC * i as u32),
+                "stalled at {i} s"
+            );
+        }
+    }
+
+    #[test]
+    fn both_flat_past_the_limit_stalls() {
+        let t0 = Instant::now();
+        let mut p = Progress::new(t0);
+        assert!(!p.stalled(1, 100, t0));
+        assert!(!p.stalled(1, 100, t0 + STALL_LIMIT));
+        assert!(p.stalled(1, 100, t0 + STALL_LIMIT + SEC));
+    }
+
+    #[test]
+    fn missing_falling_resets() {
+        let t0 = Instant::now();
+        let mut p = Progress::new(t0);
+        assert!(!p.stalled(3, 100, t0));
+        assert!(!p.stalled(2, 100, t0 + STALL_LIMIT));
+        // the clock restarted at the fall: just under the limit after it is not a stall
+        assert!(!p.stalled(2, 100, t0 + STALL_LIMIT * 2 - SEC));
+        assert!(p.stalled(2, 100, t0 + STALL_LIMIT * 2 + SEC));
+    }
+
+    #[test]
+    fn both_flat_just_under_the_limit_is_not_stalled() {
+        let t0 = Instant::now();
+        let mut p = Progress::new(t0);
+        assert!(!p.stalled(1, 100, t0));
+        assert!(!p.stalled(1, 100, t0 + STALL_LIMIT - Duration::from_millis(1)));
+        assert!(!p.stalled(1, 100, t0 + STALL_LIMIT));
+    }
+
+    #[test]
+    fn messages_rising_then_flat_stalls_after_the_limit() {
+        let t0 = Instant::now();
+        let mut p = Progress::new(t0);
+        assert!(!p.stalled(1, 100, t0));
+        assert!(!p.stalled(1, 200, t0 + SEC * 100));
+        assert!(!p.stalled(1, 200, t0 + SEC * 100 + STALL_LIMIT));
+        assert!(p.stalled(1, 200, t0 + SEC * 101 + STALL_LIMIT));
     }
 }
