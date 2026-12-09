@@ -243,12 +243,31 @@ pub fn pending_or_flag(
     }
 }
 
+/// Who rolled the days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolledBy {
+    /// An account's first command after midnight.
+    Command,
+    /// The sweep or the operator's roll.
+    CatchUp,
+}
+
+impl RolledBy {
+    /// The `by` label's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolledBy::Command => "command",
+            RolledBy::CatchUp => "catch_up",
+        }
+    }
+}
+
 /// Count `days` rolled days under `hptp_rolls_total{by}`: `by` is `command` (an account's first
 /// command after midnight) or `catch_up` (the sweep, the operator's roll). Without a recorder
 /// installed this does nothing.
-pub fn count_rolled_days(days: usize, by: &'static str) {
+pub fn count_rolled_days(days: usize, by: RolledBy) {
     if days > 0 {
-        metrics::counter!("hptp_rolls_total", "by" => by).increment(days as u64);
+        metrics::counter!("hptp_rolls_total", "by" => by.as_str()).increment(days as u64);
     }
 }
 
@@ -260,7 +279,7 @@ pub async fn book(
     ev: &mut AccountEvents,
     account_id: i64,
     days: &[RolledDay],
-    by: &'static str,
+    by: RolledBy,
 ) -> Result<(), LedgerError> {
     for d in days {
         store::insert_ledger(c, account_id, d.booking_date, None, &d.postings).await?;

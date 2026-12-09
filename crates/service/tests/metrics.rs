@@ -130,6 +130,11 @@ async fn metrics_count_requests_workers_and_rolls() {
 
     let bad = service::metrics::unexpected_label_names(&t);
     assert!(bad.is_empty(), "labels outside the list: {bad:?}\n{t}");
+    let bad = service::metrics::unexpected_label_values(&t);
+    assert!(
+        bad.is_empty(),
+        "label values outside the lists: {bad:?}\n{t}"
+    );
     let _ = stop.send(());
     service.await.unwrap().unwrap();
 }

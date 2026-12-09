@@ -140,7 +140,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // stamps the migrations table, not a date
     ("crates/ledger/src/db.rs", "clock_timestamp"),
     // a monotonic timer for a metric, not a date
-    ("crates/service/src/workers.rs", "now()"),
+    ("crates/service/src/workers.rs", "instant::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -174,9 +174,12 @@ fn clock_to_date_sites(allowed: &[(&str, &str)]) -> Vec<String> {
         for (n, line) in text.lines().enumerate() {
             let line = line.to_lowercase();
             for form in CLOCK_FORMS {
-                let allowed = allowed
-                    .iter()
-                    .any(|(f, what)| *f == file && (*what == "*" || what == form));
+                let allowed = allowed.iter().any(|(f, what)| {
+                    *f == file
+                        && (*what == "*"
+                            || what == form
+                            || (what.contains(form) && line.contains(what)))
+                });
                 if line.contains(form) && !allowed {
                     found.push(format!("{file}:{}: {form}", n + 1));
                 }

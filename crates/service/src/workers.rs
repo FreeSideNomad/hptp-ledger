@@ -3,7 +3,7 @@ use crate::metrics as names;
 use crate::{db, shutdown};
 use intake::handler::LedgerHandler;
 use ledger::commands::Outcome;
-use metrics::{Counter, Gauge, Histogram};
+use metrics::{Counter, Histogram};
 use reliable_command::worker::{self, Config, Failure, Handler};
 use serde_json::Value;
 use std::sync::Arc;
@@ -31,17 +31,13 @@ impl Run for LedgerHandler {
 }
 
 /// One worker's handler: times each `handle()` and counts it under the worker's number, as
-/// `hptp_worker_commands_total{worker,outcome}`, `hptp_worker_handle_seconds{worker}` and
-/// `hptp_worker_busy_seconds_total{worker}`. The inner handler is shared by all workers.
+/// `hptp_worker_commands_total{worker,outcome}`, `hptp_worker_handle_seconds{worker}`; the histogram's `_sum` is the worker's busy seconds. The inner handler is shared by all workers.
 pub struct Counted<H> {
     inner: Arc<H>,
     ok: Counter,
     rejected: Counter,
     transient: Counter,
     permanent: Counter,
-    // The facade's counters count whole numbers; seconds of work are fractions, so this is a
-    // gauge that only goes up, named like the counter it stands for.
-    busy: Gauge,
     handle_seconds: Histogram,
 }
 
@@ -57,13 +53,11 @@ impl<H: Run> Counted<H> {
             rejected: counter("rejected"),
             transient: counter("transient"),
             permanent: counter("permanent"),
-            busy: metrics::gauge!(names::WORKER_BUSY_SECONDS, "worker" => worker.clone()),
             handle_seconds: metrics::histogram!(names::WORKER_HANDLE_SECONDS, "worker" => worker),
         };
         for counter in [&c.ok, &c.rejected, &c.transient, &c.permanent] {
             counter.absolute(0);
         }
-        c.busy.set(0.0);
         c
     }
 
@@ -81,17 +75,26 @@ impl<H: Run> Counted<H> {
             (Err(Failure::Transient(_)), _) => self.transient.increment(1),
             (Err(Failure::Permanent(_)), _) => self.permanent.increment(1),
         }
-        self.busy.increment(elapsed.as_secs_f64());
         self.handle_seconds.record(elapsed.as_secs_f64());
+    }
+}
+
+impl<H: Run> Counted<H> {
+    /// Await `run`, a handler's result, timing and counting it; return the result.
+    pub async fn observe(
+        &self,
+        run: impl Future<Output = (Result<(), Failure>, Option<Outcome>)>,
+    ) -> Result<(), Failure> {
+        let started = Instant::now();
+        let (result, outcome) = run.await;
+        self.record(started.elapsed(), &result, &outcome);
+        result
     }
 }
 
 impl<H: Run> Handler for Counted<H> {
     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {
-        let started = Instant::now();
-        let (result, outcome) = self.inner.run(c, body).await;
-        self.record(started.elapsed(), &result, &outcome);
-        result
+        self.observe(self.inner.run(c, body)).await
     }
 
     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {

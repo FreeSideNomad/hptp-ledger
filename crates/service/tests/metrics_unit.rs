@@ -5,6 +5,7 @@ use axum::Router;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ledger::commands::Outcome;
+use ledger::dayend::RolledBy;
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
 use service::metrics::{self, BUCKETS};
@@ -84,15 +85,16 @@ fn counted_counts_each_result_under_its_outcome() {
 }
 
 #[test]
-fn counted_adds_the_time_to_busy_seconds_and_the_histogram() {
+fn counted_adds_the_time_to_the_histogram_sum_and_buckets() {
     let (recorder, handle) = metrics::recorder();
     let _guard = set_default_local_recorder(&recorder);
     let w = Counted::new(Arc::new(Fake), 1);
     w.record(Duration::from_millis(250), &Ok(()), &None);
     w.record(Duration::from_millis(250), &Ok(()), &None);
     let t = handle.render();
-    let busy = value(&t, "hptp_worker_busy_seconds_total{worker=\"1\"}");
-    assert!((busy - 0.5).abs() < 1e-9, "{busy}");
+    let sum = value(&t, "hptp_worker_handle_seconds_sum{worker=\"1\"}");
+    assert!((sum - 0.5).abs() < 1e-9, "{sum}");
+    assert!(!t.contains("busy_seconds"), "{t}");
     assert_eq!(
         value(&t, "hptp_worker_handle_seconds_count{worker=\"1\"}"),
         2.0
@@ -111,6 +113,38 @@ fn counted_adds_the_time_to_busy_seconds_and_the_histogram() {
         ),
         0.0
     );
+}
+
+#[tokio::test]
+async fn handle_times_the_inner_run_and_returns_its_result() {
+    let (recorder, handle) = metrics::recorder();
+    let _guard = set_default_local_recorder(&recorder);
+    let w = Counted::new(Arc::new(Fake), 4);
+    let r = w
+        .observe(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (Err(Failure::Permanent("p".into())), None)
+        })
+        .await;
+    assert_eq!(r, Err(Failure::Permanent("p".into())));
+    let ok = w.observe(async { (Ok(()), rejected()) }).await;
+    assert_eq!(ok, Ok(()));
+    let t = handle.render();
+    assert_eq!(
+        value(
+            &t,
+            "hptp_worker_commands_total{worker=\"4\",outcome=\"permanent\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        value(
+            &t,
+            "hptp_worker_commands_total{worker=\"4\",outcome=\"rejected\"}"
+        ),
+        1.0
+    );
+    assert!(value(&t, "hptp_worker_handle_seconds_sum{worker=\"4\"}") >= 0.03);
 }
 
 #[test]
@@ -186,11 +220,20 @@ async fn no_label_name_outside_the_allowed_list_is_ever_rendered() {
     app.oneshot(Request::get("/").body(axum::body::Body::empty()).unwrap())
         .await
         .unwrap();
-    ledger::dayend::count_rolled_days(2, "command");
-    ledger::dayend::count_rolled_days(1, "catch_up");
+    ledger::dayend::count_rolled_days(2, RolledBy::Command);
+    ledger::dayend::count_rolled_days(1, RolledBy::CatchUp);
     let bad = metrics::unexpected_label_names(&handle.render());
     assert!(bad.is_empty(), "labels outside the list: {bad:?}");
     // and the checker does catch one
+    let t = handle.render();
+    assert!(metrics::unexpected_label_values(&t).is_empty(), "{t}");
+    assert_eq!(
+        metrics::unexpected_label_values(
+            "a{worker=\"x\"} 1\na{outcome=\"weird\"} 1\na{by=\"me\"} 1\na{status=\"20\"} 1\na{worker=\"0\"} 1\n"
+        )
+        .len(),
+        5
+    );
     assert_eq!(
         metrics::unexpected_label_names("m{account_id=\"7\"} 1\n"),
         ["account_id"]

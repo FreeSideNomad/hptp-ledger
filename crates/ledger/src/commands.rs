@@ -225,7 +225,15 @@ pub async fn post(
         row.last_hash.clone(),
         now,
     );
-    dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days, "command").await?;
+    dayend::book(
+        &tx,
+        rt,
+        &mut ev,
+        row.id,
+        &d.rolled.days,
+        dayend::RolledBy::Command,
+    )
+    .await?;
     if let Some(a) = d.announce {
         let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
         ev.day_end_failed(business, a.day, a.since, reason);
