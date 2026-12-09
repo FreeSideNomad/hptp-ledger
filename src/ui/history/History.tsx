@@ -30,12 +30,14 @@ export function History() {
   const select = (id: string) => historyStore.getState().select(id);
 
   const charted = shown.flatMap((r) => { const res = results[r.run_id]; return hasCompareFields(res) ? [{ id: r.run_id, res }] : []; });
+  // a run with null for the chosen metric is left out of these charts only
+  const plotted = charted.filter(({ res }) => res.headline[def.key] !== null);
   const settled = shown.filter((r) => !isEnded(r.state) || results[r.run_id] || failed[r.run_id]);
   const leftOut = settled.length - charted.length;
-  const points = (axis: "workers" | "volume"): ScatterPoint[] => charted.map(({ id, res }) => ({
+  const points = (axis: "workers" | "volume"): ScatterPoint[] => plotted.map(({ id, res }) => ({
     id, label: id, group: comparableKey(res, axis), groupLabel: groupLabel(res, axis),
     x: axis === "workers" ? res.params.workers : res.ledger_rows_end,
-    y: res.headline[def.key],
+    y: res.headline[def.key]!,
   }));
   const pill = (label: string, on: boolean, onClick: () => void) => (
     <button type="button" key={label} className="pill" aria-pressed={on} onClick={onClick}>{label}</button>

@@ -4,5 +4,5 @@
  "queue":{"depth":118,"parked":0},
  "lag":{"readstore":42,"gl":17,"archiver":9},
  "output_lag_s":{"gl":null,"recon_report":4.5,"recon_checks":null},
- "roll_s":[{"transit":"T1","day":"2026-01-01","seconds":1.8}],
+ "roll_s":[{"transit":1,"day":"2026-01-01","seconds":1.8}],
  "findings":{"expected":1,"unexpected":0}}

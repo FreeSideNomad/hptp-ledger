@@ -23,6 +23,13 @@ describe("queries", () => {
     ]) expect(text).toContain(m);
     expect(new Set(QUERIES.map((q) => `${q.node}.${q.field}`)).size).toBe(QUERIES.length);
   });
+  test("the postgres and debezium queries are scoped and rated", () => {
+    const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
+    const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);
+    expect(q("postgres.live_rows")).toBe('pg_stat_user_tables_n_live_tup{schemaname="public",relname=~"account|ledger_entry|command_outcome"}');
+    expect(q("postgres.commits_per_s")).toBe('rate(pg_stat_database_xact_commit{datname="ledger"}[10s])');
+    expect(q("debezium.events_per_s")).toBe("rate(debezium_metrics_TotalNumberOfEventsSeen[10s])");
+  });
   test("the worker queries are the spec's", () => {
     const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
     const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);

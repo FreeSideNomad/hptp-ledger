@@ -22,6 +22,7 @@ export const promOn = (): PollResult => ({
   "postgres.live_rows": [s(1000, { relname: "account" }), s(52000, { relname: "ledger_entry" }), s(26000, { relname: "command_outcome" })],
   "postgres.slot_lag_bytes": [s(4096)],
   "debezium.events_seen": [s(26000)],
+  "debezium.events_per_s": [s(830)],
   "debezium.behind_ms": [s(35)],
   "kafka.records": [s(25900)],
   "kafka.in_per_s": [s(830)],

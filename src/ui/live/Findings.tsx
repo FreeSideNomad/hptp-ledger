@@ -21,7 +21,7 @@ export function Findings() {
         : <ul style={{ margin: 0, padding: 0, listStyle: "none" }}>
             {unexpected.map((f, i) => (
               <li key={i} style={{ color: "var(--text-magenta)", lineHeight: 1.6 }}>
-                {f.check}{f.transit ? ` ${f.transit}` : ""}{f.day ? ` ${f.day}` : ""}{f.account ? ` ${f.account}` : ""}: {f.detail}
+                {f.check}{f.transit !== undefined ? ` transit ${f.transit}` : ""}{f.day ? ` ${f.day}` : ""}{f.account !== undefined ? ` account ${f.account}` : ""}: {f.detail}
               </li>
             ))}
           </ul>}

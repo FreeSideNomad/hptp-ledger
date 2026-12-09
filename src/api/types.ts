@@ -10,9 +10,8 @@ export const RUN_STATES: readonly RunState[] =
 export const ENDED_STATES: readonly RunState[] = ["passed", "failed", "stopped"];
 export const isEnded = (s: RunState): boolean => ENDED_STATES.includes(s);
 
+/** The phases the harness is known to report; the wire value is any string. */
 export type Phase = "setup" | "opening" | "intake" | "barrier" | "fault" | "last_day" | "drain" | "verify";
-export const PHASES: readonly Phase[] =
-  ["setup", "opening", "intake", "barrier", "fault", "last_day", "drain", "verify"];
 
 export type Criterion = "pending" | "passed" | "failed" | "not_set";
 export const CRITERIA: readonly Criterion[] = ["pending", "passed", "failed", "not_set"];
@@ -30,7 +29,7 @@ export interface Status {
   stack: StackKind;
   state: RunState;
   day?: string; // YYYY-MM-DD
-  phase?: Phase;
+  phase?: string;
   started_at: string;
   ended_at?: string;
   criteria: Criteria;
@@ -52,7 +51,7 @@ export interface Snapshot {
   queue: { depth: number; parked: number };
   lag: { readstore: number; gl: number; archiver: number };
   output_lag_s: { gl: number | null; recon_report: number | null; recon_checks: number | null };
-  roll_s: Array<{ transit: string; day: string; seconds: number }>;
+  roll_s: Array<{ transit: number; day: string; seconds: number }>;
   findings: { expected: number; unexpected: number };
 }
 
@@ -62,9 +61,9 @@ export const FINDING_CHECKS: readonly string[] =
 
 export interface Finding {
   check: FindingCheck;
-  transit?: string;
+  transit?: number;
   day?: string;
-  account?: string;
+  account?: number;
   detail: string;
   expected: boolean;
 }
@@ -93,8 +92,6 @@ export interface Overrides {
   shape?: Shape;
 }
 
-export interface StartRequest { profile: string; seed?: number; overrides?: Overrides }
-
 export interface ResetState { state: "running" | "done" | "failed"; step: string; detail?: string }
 export interface StackState {
   stack: StackKind;
@@ -111,18 +108,14 @@ export interface Results {
   ledger_rows_end: number;
   metrics: { on: boolean; scrape_interval_s: number | null };
   headline: {
-    published_per_s_median: number; published_per_s_p5: number;
-    accept_p99_ms: number; publish_p99_ms: number; ordinary_roll_s: number;
+    published_per_s_median: number | null; published_per_s_p5: number | null;
+    accept_p99_ms: number | null; publish_p99_ms: number | null; ordinary_roll_s: number | null;
   };
   published_per_s: Series;
   // plan 10 adds its own figures and criteria; they pass through untyped
   [key: string]: unknown;
 }
 
-export type ErrorCode =
-  | "bad_host" | "bad_origin" | "bad_content_type" | "run_active" | "stack_not_fresh"
-  | "no_profile" | "bad_override" | "reset_active" | "not_deployed" | "no_run"
-  | "ended" | "not_ended";
 export interface ApiError { error: string; message: string }
 
 // ---- runtime guards -------------------------------------------------------
@@ -152,7 +145,7 @@ const isCriteria = shapeOf({
 
 export const isStatus = (v: unknown): v is Status => shapeOf({
   run_id: str, profile: str, seed: num, stack: oneOf(["local", "deployed"] as const),
-  state: isStateName, day: opt(str), phase: opt(oneOf(PHASES)),
+  state: isStateName, day: opt(str), phase: opt(str),
   started_at: str, ended_at: opt(str), criteria: isCriteria,
 })(v);
 
@@ -166,12 +159,12 @@ export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
   queue: shapeOf({ depth: num, parked: num }),
   lag: shapeOf({ readstore: num, gl: num, archiver: num }),
   output_lag_s: shapeOf({ gl: nullable(num), recon_report: nullable(num), recon_checks: nullable(num) }),
-  roll_s: arrOf(shapeOf({ transit: str, day: str, seconds: num })),
+  roll_s: arrOf(shapeOf({ transit: num, day: str, seconds: num })),
   findings: shapeOf({ expected: num, unexpected: num }),
 })(v);
 
 export const isFinding = (v: unknown): v is Finding => shapeOf({
-  check: oneOf(FINDING_CHECKS), transit: opt(str), day: opt(str), account: opt(str),
+  check: oneOf(FINDING_CHECKS), transit: opt(num), day: opt(str), account: opt(num),
   detail: str, expected: bool,
 })(v);
 export const isFindings = (v: unknown): v is Finding[] => arrOf(isFinding)(v);
@@ -203,8 +196,8 @@ export const isResults = (v: unknown): v is Results => shapeOf({
   ledger_rows_end: num,
   metrics: shapeOf({ on: bool, scrape_interval_s: nullable(num) }),
   headline: shapeOf({
-    published_per_s_median: num, published_per_s_p5: num, accept_p99_ms: num,
-    publish_p99_ms: num, ordinary_roll_s: num,
+    published_per_s_median: nullable(num), published_per_s_p5: nullable(num), accept_p99_ms: nullable(num),
+    publish_p99_ms: nullable(num), ordinary_roll_s: nullable(num),
   }),
   published_per_s: isSeries,
 })(v);

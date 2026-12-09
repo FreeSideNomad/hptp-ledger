@@ -25,8 +25,7 @@ const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFin
 export function hasCompareFields(r: Results | undefined): r is Results {
   return !!r && isNum(r.params?.workers) && isNum(r.params?.accounts) && isNum(r.params?.commands_per_day)
     && !!r.params?.shape && isNum(r.ledger_rows_end) && typeof r.metrics?.on === "boolean"
-    && isNum(r.headline?.published_per_s_median) && isNum(r.headline?.published_per_s_p5)
-    && isNum(r.headline?.accept_p99_ms) && isNum(r.headline?.publish_p99_ms) && Array.isArray(r.published_per_s);
+    && !!r.headline && Array.isArray(r.published_per_s); // headline fields may be null (a short or stopped run)
 }
 
 export interface MetricDef { key: "published_per_s_median" | "published_per_s_p5" | "accept_p99_ms" | "publish_p99_ms"; label: string; format: (n: number) => string }

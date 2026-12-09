@@ -220,9 +220,38 @@ describe("Overlay", () => {
     expect(strokes).toEqual([selColor(0), selColor(2)]);
     expect(screen.getByText(/old · no series/)).toBeTruthy();
   });
+  test("deselecting a run listed as no series re-colours the lines", () => {
+    historyStore.setState({
+      runs: [item("a"), item("old"), item("c")],
+      results: { a: mk({}), old: { params: { profile: "smoke" } } as unknown as Results, c: mk({}) },
+      selected: ["a", "old", "c"],
+    });
+    render(<Overlay />);
+    act(() => { historyStore.setState({ selected: ["a", "c"] }); });
+    const strokes = uplotCalls.filter((c) => c.opts).at(-1)!.opts.series.slice(1).map((x: any) => x.stroke);
+    expect(strokes).toEqual([selColor(0), selColor(1)]);
+  });
   test("nothing selected says so", () => {
     render(<Overlay />);
     expect(screen.getByText(/select runs/i)).toBeTruthy();
+  });
+});
+
+describe("a results headline with nulls", () => {
+  test("a null ordinary_roll_s shows a dash and the run is still compared", () => {
+    const r = mk({}); (r.headline as any).ordinary_roll_s = null;
+    historyStore.setState({ runs: [item("a")], results: { a: r }, selected: [] });
+    render(<RunTable />);
+    expect(screen.getByText("800/s")).toBeTruthy();
+    expect(screen.getAllByText("—").length).toBeGreaterThan(0);
+  });
+  test("a null for the chosen metric leaves the run out of that chart only", () => {
+    const r = mk({}); (r.headline as any).published_per_s_median = null;
+    historyStore.setState({ runs: [item("a"), item("b")], results: { a: r, b: mk({}) }, selected: [], metric: "published_per_s_median" });
+    const n = uplotCalls.length;
+    render(<History />);
+    const pts = uplotCalls.slice(n).flatMap((c) => (c.opts ? c.data[1] ?? [] : []));
+    expect(pts.every((y) => y !== null)).toBe(true);
   });
 });
 

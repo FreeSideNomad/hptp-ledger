@@ -77,3 +77,30 @@ describe("guards reject a field removed or of the wrong type", () => {
     expect(r.overrides.shape).toEqual({ closed: { c: 16 } });
   });
 });
+
+describe("the harness's real wire shapes", () => {
+  test("a finding's transit and account are numbers (Rust i32 and i64), and a string is rejected", () => {
+    expect(t.isFinding({ check: "V3", transit: 1, account: 7, day: "2026-01-02", detail: "d", expected: false })).toBe(true);
+    expect(t.isFinding({ check: "V3", transit: "T1", detail: "d", expected: false })).toBe(false);
+    expect(t.isFinding({ check: "V3", account: "acct-7", detail: "d", expected: false })).toBe(false);
+  });
+  test("a snapshot's roll_s transit is a number", async () => {
+    const s = await fixture<any>("runs-id-metrics.json");
+    expect(typeof s.roll_s[0].transit).toBe("number");
+    expect(t.isSnapshot(s)).toBe(true);
+    s.roll_s[0].transit = "T1";
+    expect(t.isSnapshot(s)).toBe(false);
+  });
+  test("a status with a phase name the UI does not know is still a status", async () => {
+    const st = await fixture<any>("runs-id.json");
+    st.phase = "new_phase";
+    expect(t.isStatus(st)).toBe(true);
+  });
+  test("a results headline field may be null", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    r.headline.ordinary_roll_s = null;
+    expect(t.isResults(r)).toBe(true);
+    r.headline.accept_p99_ms = "x";
+    expect(t.isResults(r)).toBe(false);
+  });
+});

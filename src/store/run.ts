@@ -18,8 +18,6 @@ export interface RunState {
   ended(final: Status): void;
   setStatus(s: Status): void;
   setFindings(f: Finding[]): void;
-  /** Stops following without ending the run (the run goes on; the browser is only a viewer). */
-  unfollow(): void;
 }
 
 export interface RunDeps { stream: StreamFn }
@@ -41,7 +39,6 @@ export function createRunStore(deps: RunDeps) {
     ended(final) { closeStream(); set({ status: final, streaming: false }); },
     setStatus(status) { set({ status }); },
     setFindings(findings) { set({ findings }); },
-    unfollow() { closeStream(); set({ streaming: false }); },
   }));
 }
 

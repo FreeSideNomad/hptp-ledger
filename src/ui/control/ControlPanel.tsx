@@ -57,7 +57,9 @@ const plain = (xs: number[]): Array<[number, string]> => xs.map((x) => [x, Strin
 export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }: { api?: ControlApi; store?: StoreApi<RunState>; pollMs?: number }) {
   const runId = useStore(store, (s) => s.runId);
   const status = useStore(store, (s) => s.status);
-  const running = runId !== null && !(status && isEnded(status.state));
+  const error = useStore(store, (s) => s.error);
+  // no status yet: locked while the stream is alive, free again once it has failed
+  const running = runId !== null && (status ? !isEnded(status.state) : error === null);
 
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [profile, setProfile] = useState<string | null>(null);

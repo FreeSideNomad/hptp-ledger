@@ -17,10 +17,13 @@ export function startLiveWiring(): () => void {
     if (!id || busy) return;
     busy = true;
     try {
-      const [status, findings] = await Promise.all([harness.status(id), harness.findings(id)]);
-      if (runStore.getState().runId === id) { runStore.getState().setStatus(status); runStore.getState().setFindings(findings); }
-    } catch { /* the stream's own error state shows a broken connection */ }
-    finally { busy = false; }
+      // each answer is applied on its own: a failing findings call must not drop the status
+      const [status, findings] = await Promise.allSettled([harness.status(id), harness.findings(id)]);
+      if (runStore.getState().runId === id) {
+        if (status.status === "fulfilled") runStore.getState().setStatus(status.value);
+        if (findings.status === "fulfilled") runStore.getState().setFindings(findings.value);
+      }
+    } finally { busy = false; }
   };
   const timer = setInterval(refresh, 2000);
   void refresh();

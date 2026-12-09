@@ -20,6 +20,8 @@ export function Header() {
   const status = useRun((s) => s.status);
   const runId = useRun((s) => s.runId);
   const day = useRun((s) => s.snapshots.at(-1)?.day);
+  const error = useRun((s) => s.error);
+  const follow = useRun((s) => s.follow);
   const m = status ? STATE_MARK[status.state] : { mark: "○", color: "var(--text-muted)" };
   return (
     <header className="header">
@@ -27,6 +29,12 @@ export function Header() {
       <span className="badge" style={{ color: m.color }}>{m.mark} {status ? status.state : "no run"}{status?.phase && !isEnded(status.state) ? ` · ${status.phase}` : ""}</span>
       <span className="mono-muted">{status?.run_id ?? runId ?? "no run"}</span>
       <span className="mono-muted">sim day {day ?? status?.day ?? "—"}</span>
+      {error !== null && runId !== null && (
+        <span role="alert" style={{ color: "var(--text-magenta)" }}>
+          stream lost: {error instanceof Error ? error.message : String(error)}{" "}
+          <button type="button" className="pill" onClick={() => follow(runId)}>Reconnect</button>
+        </span>
+      )}
     </header>
   );
 }

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { cleanup, render, within } from "@testing-library/react";
 import { runStore } from "../src/store/run";
 import { promStore } from "../src/store/prom";
@@ -255,7 +255,7 @@ describe("RecentChart", () => {
 describe("Findings", () => {
   test("counts, and the unexpected ones listed", () => {
     runStore.setState({ findings: [
-      { check: "V3", detail: "posting missing from read store", expected: false, account: "acct-0007" },
+      { check: "V3", detail: "posting missing from read store", expected: false, account: 7 },
       { check: "liveness", detail: "reader paused", expected: true },
     ] });
     const { getByText, queryByText } = render(<Findings />);
@@ -263,5 +263,57 @@ describe("Findings", () => {
     expect(queryByText(/reader paused/)).toBeNull();
     expect(getByText("expected 1")).toBeTruthy();
     expect(getByText("unexpected 1")).toBeTruthy();
+  });
+});
+
+describe("Findings display of numeric transit and account", () => {
+  test("transit 0 and account 0 are shown", () => {
+    runStore.setState({ findings: [{ check: "V2", transit: 0, account: 0, detail: "off by one", expected: false }] });
+    const { getByText } = render(<Findings />);
+    expect(getByText(/V2 transit 0 account 0: off by one/)).toBeTruthy();
+  });
+});
+
+describe("Debezium events/s", () => {
+  test("the node shows the rate of events seen", () => {
+    const v = promOn();
+    v["debezium.events_per_s"] = [{ labels: {}, value: 830 }];
+    promStore.getState().set(v);
+    const deb = within(render(<Diagram />).getByRole("region", { name: "Debezium" }));
+    expect(deb.getByText("events/s")).toBeTruthy();
+    expect(deb.getByText("830/s")).toBeTruthy();
+  });
+});
+
+describe("Header when the stream is lost", () => {
+  test("shows the error with a Reconnect that follows the run again", async () => {
+    const { Header } = await import("../src/ui/live/LiveRun");
+    const follow = mock((_id: string) => {});
+    runStore.setState({ error: new Error("stream_closed"), streaming: false, follow });
+    const { getByText, getByRole } = render(<Header />);
+    expect(getByText(/stream lost: stream_closed/)).toBeTruthy();
+    const { fireEvent } = await import("@testing-library/react");
+    fireEvent.click(getByRole("button", { name: /reconnect/i }));
+    expect(follow).toHaveBeenCalledWith("r1");
+  });
+  test("no error, no banner", async () => {
+    const { Header } = await import("../src/ui/live/LiveRun");
+    const { queryByText } = render(<Header />);
+    expect(queryByText(/stream lost/)).toBeNull();
+  });
+});
+
+describe("live wiring", () => {
+  test("a findings failure does not drop the status", async () => {
+    const { harness } = await import("../src/api/harness");
+    const { startLiveWiring } = await import("../src/ui/live/wiring");
+    const st = { ...(await baseStatus()), state: "draining" as const };
+    const a = spyOn(harness, "status").mockResolvedValue(st);
+    const b = spyOn(harness, "findings").mockRejectedValue(new Error("boom"));
+    runStore.setState({ status: null });
+    const stop = startLiveWiring();
+    await new Promise((r) => setTimeout(r, 20));
+    stop(); a.mockRestore(); b.mockRestore();
+    expect(runStore.getState().status?.state).toBe("draining");
   });
 });

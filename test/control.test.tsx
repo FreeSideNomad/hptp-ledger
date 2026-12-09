@@ -142,6 +142,13 @@ describe("ControlPanel during a run", () => {
     fireEvent.click(r.getByRole("button", { name: /stop/i }));
     await waitFor(() => expect(api.stop).toHaveBeenCalledWith("r1"));
   });
+  test("a followed run whose status never arrives locks the panel only while the stream has no error", async () => {
+    const r = await mount();
+    act(() => { store.setState({ runId: "bad", status: null, error: null }); });
+    expect(r.queryByRole("button", { name: /start run/i })).toBeNull();
+    act(() => { store.setState({ error: new Error("stream_closed") }); });
+    expect(r.getByRole("button", { name: /start run/i })).toBeTruthy();
+  });
   test("after ended Start comes back and the pills unlock", async () => {
     const r = await mount();
     act(() => runningNow());

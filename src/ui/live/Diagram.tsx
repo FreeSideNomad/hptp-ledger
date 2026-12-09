@@ -124,8 +124,9 @@ export function Diagram() {
           <Row k="slot lag" v={val("postgres.slot_lag_bytes", fmtBytes)} />
         </Node>
 
-        <Node name="Debezium" title="Debezium" sub="ledger-outbox" color={T.magenta} box={debBox} off={off("debezium.events_seen", "debezium.behind_ms")}>
+        <Node name="Debezium" title="Debezium" sub="ledger-outbox" color={T.magenta} box={debBox} off={off("debezium.events_seen", "debezium.events_per_s", "debezium.behind_ms")}>
           <Row k="events seen" v={val("debezium.events_seen", fmt)} />
+          <Row k="events/s" v={val("debezium.events_per_s", fmtRate)} />
           <Row k="behind source" v={val("debezium.behind_ms", fmtMs)} />
         </Node>
 

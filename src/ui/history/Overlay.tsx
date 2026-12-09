@@ -24,6 +24,7 @@ export function Overlay() {
   const ids = selected.filter((id) => hasCompareFields(results[id]));
   const colorOf = (id: string) => selColor(selected.indexOf(id));
   const key = ids.join(",");
+  const selKey = selected.join(","); // the colours depend on the whole selection
   const data = useMemo(
     () => overlayData(ids.map((id) => intakeSeries(results[id]!.published_per_s))),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -51,7 +52,7 @@ export function Overlay() {
     ro?.observe(host.current);
     return () => { ro?.disconnect(); plot.current?.destroy(); plot.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [key, selKey]);
 
   return (
     <section className="card chart-card" aria-label="Selected runs over time">
