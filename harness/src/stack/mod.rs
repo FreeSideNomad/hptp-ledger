@@ -73,7 +73,12 @@ pub trait Stack: Send + Sync {
     fn mongo(&self) -> MongoUris;
     /// The consumers that have stopped, each with why: a stopped consumer never catches up, so
     /// the drain reports it rather than wait.
-    fn consumer_failures(&self) -> Vec<String>;
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>>;
+    /// Called once the connector has created `events` (after preflight's topic part): a stack
+    /// whose consumers subscribed before the topic existed makes them find it now.
+    fn topic_created(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn faults(&self) -> &dyn Faults;
 }
 

@@ -37,7 +37,7 @@ Without make: `docker compose -f deploy/stack/compose.yaml up -d`, then `cargo r
 - **`GL_FIRST_DAY`**: the GL's and reconciliation's first day. Set it to the profile's first day before `make up` (`smoke` and `throughput` start on 2026-12-31). A run refuses a stack whose GL starts on another day.
 - **`WORKERS`**: the ledger's intake workers unless a run overrides them. The harness passes `WORKERS` on every compose call, recreates the ledger when a run asks for other workers, and checks the ledger container's `WORKERS` after each restart.
 
-The ledger's `PRODUCT_PATH` also comes from the environment: the harness sets it when it restarts the ledger with another product. The repository's `products/` is mounted read-only at `/app/products`; `products/` here, where the harness writes the poisoned product of the day-end failure, at `/app/stack-products`.
+The ledger's `PRODUCT_PATH` also comes from the environment: the harness sets it when it restarts the ledger with another product. `make` pins it to the default product (a `PRODUCT_PATH` in the caller's shell is ignored); `make up STACK_PRODUCT_PATH=/app/products/<file>` starts the ledger with another. The repository's `products/` is mounted read-only at `/app/products`; `products/` here, where the harness writes the poisoned product of the day-end failure, at `/app/stack-products`.
 
 A shell variable of the same name overrides `.env`, for compose and for `hptp-load` alike.
 
@@ -48,6 +48,10 @@ A shell variable of the same name overrides `.env`, for compose and for `hptp-lo
 - the topic `events`: replication factor 3 on every partition, `min.insync.replicas` 2, `cleanup.policy` delete, `retention.ms` 604800000, `segment.ms` 86400000, `message.timestamp.type` LogAppendTime, and no topic-level `unclean.leader.election.enable` true.
 
 The connector creates `events` with its first event, so before a run the topic is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
+
+## Why a run restarts the read store and the GL
+
+The connector creates `events` with the run's first event, so the read store and the GL, which `subscribe` to it at start, subscribe to a topic that does not exist yet. librdkafka finds it only at its next metadata refresh (`topic.metadata.refresh.interval.ms`, 5 minutes by default), and until then they read nothing: their lag, and the GL's and reconciliation's output lag, would carry that delay. So once preflight has checked the new topic, the harness runs `docker compose restart readstore gl` and waits for both to run; they then find the topic at once. The archiver and reconciliation wait for the topic before they assign its partitions, and need no restart. (`Local` starts its consumers after the topic exists.)
 
 ## Faults
 

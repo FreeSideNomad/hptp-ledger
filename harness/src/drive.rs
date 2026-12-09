@@ -618,7 +618,8 @@ impl Driver {
     ) -> Result<(), DriveError> {
         let report = report.map_err(|e| DriveError::Setup(format!("preflight: {e}")))?;
         tracing::info!("preflight:\n{report}");
-        let differences = report.differences();
+        // the deployed stack has three brokers: a check not covered is a difference there
+        let differences = report.differences_strict();
         if differences.is_empty() {
             return Ok(());
         }
@@ -1467,6 +1468,12 @@ impl Driver {
         {
             let r = preflight::topic(&self.stack.brokers(), crate::observe::TOPIC).await;
             self.preflight(control, r)?;
+            // the consumers that subscribed before `events` existed find it now, not at their
+            // next metadata refresh (up to 5 minutes)
+            self.stack
+                .topic_created()
+                .await
+                .map_err(|e| DriveError::Setup(format!("after the topic was created: {e}")))?;
         }
         // account X's messages are kept for its rewrite
         if let Some((_, x)) = self.schedule.rewrite() {

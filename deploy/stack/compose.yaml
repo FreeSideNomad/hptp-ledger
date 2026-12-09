@@ -11,12 +11,10 @@
 # the harness sets them on every compose call. See README.md.
 name: hptp-stack
 
+# The consumers use the image the ledger's service pulls or builds (`up --build` builds once).
 x-platform: &platform
   image: ghcr.io/freesidenomad/hptp-ledger:latest
-  build:
-    context: ../..
-    additional_contexts:
-      engine: ../../../transaction-rules-0.2
+  pull_policy: never
   restart: on-failure
   volumes:
     - ../../products:/app/products:ro
@@ -118,6 +116,7 @@ services:
 
   connect:
     image: quay.io/debezium/connect:3.7.1.Final
+    restart: on-failure
     depends_on:
       kafka-1: { condition: service_healthy }
       kafka-2: { condition: service_healthy }
@@ -187,6 +186,11 @@ services:
 
   ledger:
     <<: *platform
+    pull_policy: missing
+    build:
+      context: ../..
+      additional_contexts:
+        engine: ../../../transaction-rules-0.2
     command: ["all"]
     depends_on:
       postgres: { condition: service_healthy }

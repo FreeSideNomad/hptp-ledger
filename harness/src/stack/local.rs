@@ -864,14 +864,16 @@ impl Stack for Local {
         self.products.clone()
     }
 
-    fn consumer_failures(&self) -> Vec<String> {
-        self.running()
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>> {
+        let stopped: Vec<String> = self
+            .running()
             .iter()
             .filter_map(|(name, r)| {
                 let ended = r.ended.lock().unwrap_or_else(|p| p.into_inner());
                 ended.as_ref().map(|why| format!("{name}: {why}"))
             })
-            .collect()
+            .collect();
+        Box::pin(async move { stopped })
     }
 
     fn faults(&self) -> &dyn Faults {

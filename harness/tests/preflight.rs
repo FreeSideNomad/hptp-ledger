@@ -161,6 +161,13 @@ async fn preflight_against_one_broker() {
             "{setting}: {report}"
         );
     }
+    // the deployed stack's reading: not covered is a difference there
+    let strict = report.differences_strict();
+    assert_eq!(strict.len(), 2, "{strict:?}");
+    assert!(
+        strict.iter().all(|d| d.contains("not covered")),
+        "{strict:?}"
+    );
     for (setting, _) in &GOOD[..4] {
         let item = report.items.iter().find(|i| i.setting == *setting).unwrap();
         assert_eq!(item.outcome, Outcome::Passed, "{report}");

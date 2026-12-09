@@ -72,6 +72,20 @@ impl Report {
             .collect()
     }
 
+    /// As [`Report::differences`], each check not covered (fewer than three brokers) counted
+    /// as one too: the deployed stack's reading.
+    pub fn differences_strict(&self) -> Vec<String> {
+        let mut d = self.differences();
+        d.extend(self.items.iter().filter_map(|i| match &i.outcome {
+            Outcome::NotCovered(why) => Some(format!(
+                "{}: {} not covered ({why}), not {}",
+                i.scope, i.setting, i.expected
+            )),
+            _ => None,
+        }));
+        d
+    }
+
     pub fn extend(&mut self, other: Report) {
         self.items.extend(other.items);
     }

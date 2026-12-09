@@ -292,9 +292,9 @@ async fn a_gl_restarted_at_once_starts(
         let path = ObjectPath::from(format!("gl/dt={day}/transit={t}/_manifest.json"));
         while gl.head(&path).await.is_err() {
             assert!(
-                stack.consumer_failures().is_empty(),
+                stack.consumer_failures().await.is_empty(),
                 "{:?}",
-                stack.consumer_failures()
+                stack.consumer_failures().await
             );
             assert!(
                 restarted.elapsed() < GL_BUSY_LIMIT * 2,
@@ -308,5 +308,5 @@ async fn a_gl_restarted_at_once_starts(
         "the GL restarted at once wrote {day} in {:?}",
         restarted.elapsed()
     );
-    assert!(stack.consumer_failures().is_empty());
+    assert!(stack.consumer_failures().await.is_empty());
 }

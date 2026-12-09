@@ -243,7 +243,8 @@ async fn preflight(mut args: Args) -> Result<ExitCode, String> {
     let mut report = preflight::brokers(&brokers).await?;
     report.extend(preflight::topic(&brokers, TOPIC).await?);
     print!("{report}");
-    let differences = report.differences();
+    // the deployed stack has three brokers: a check not covered is a difference
+    let differences = report.differences_strict();
     if differences.is_empty() {
         println!("preflight: no difference");
         Ok(ExitCode::SUCCESS)

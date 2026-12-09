@@ -297,14 +297,56 @@ impl Deployed {
 
     /// Notes each consumer's Docker restart count: a run counts its own restarts.
     pub async fn begin_run(&self) -> Result<(), String> {
-        let mut base = BTreeMap::new();
-        for name in CONSUMERS {
+        self.rebaseline(&CONSUMERS).await
+    }
+
+    /// Notes `services`' Docker restart counts now: at the run's start, and after a start by
+    /// hand, which resets the count.
+    async fn rebaseline(&self, services: &[&str]) -> Result<(), String> {
+        for name in services {
             let id = self.container(name).await?;
-            let n = self.inspect(&id, "{{.RestartCount}}").await?;
-            base.insert(name.to_string(), n.parse().unwrap_or(0));
+            let n: i64 = self
+                .inspect(&id, "{{.RestartCount}}")
+                .await?
+                .parse()
+                .unwrap_or(0);
+            self.baseline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name.to_string(), n);
         }
-        *self.baseline.lock().unwrap_or_else(|p| p.into_inner()) = base;
         Ok(())
+    }
+
+    /// Waits until each of `services` runs.
+    async fn wait_running(&self, services: &[&str]) -> Result<(), String> {
+        let start = Instant::now();
+        for name in services {
+            loop {
+                let id = self.container(name).await?;
+                if self.inspect(&id, "{{.State.Status}}").await? == "running" {
+                    break;
+                }
+                if start.elapsed() > HEALTH_LIMIT {
+                    return Err(format!("{name} is not running"));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// `docker compose restart readstore gl`: they subscribe to `events`, and one subscribed
+    /// before the topic existed finds it only at librdkafka's next metadata refresh (up to 5
+    /// minutes), which would skew the lag figures. The archiver and reconciliation wait for
+    /// the topic before they assign its partitions.
+    async fn resubscribe(&self) -> Result<(), String> {
+        const SUBSCRIBERS: [&str; 2] = ["readstore", "gl"];
+        let mut args = vec!["restart"];
+        args.extend(SUBSCRIBERS);
+        self.compose(&args).await?;
+        self.wait_running(&SUBSCRIBERS).await?;
+        self.rebaseline(&SUBSCRIBERS).await
     }
 
     async fn wait_healthy(&self) -> Result<(), String> {
@@ -465,38 +507,26 @@ impl Deployed {
             .map_err(|(e, _)| e.to_string())
     }
 
-    /// Each consumer's container: status, exit code, restart count (blocking).
-    fn consumer_states(&self) -> Result<Vec<(String, String, i64, i64)>, String> {
-        let s = self.ledger_settings();
-        let mut c = std::process::Command::new("docker");
-        c.arg("compose")
-            .arg("-f")
-            .arg(self.dir.join("compose.yaml"))
-            .arg("--project-directory")
-            .arg(&self.dir)
-            .env("PRODUCT_PATH", &s.product)
-            .env("WORKERS", s.workers.to_string())
-            .args(["ps", "-a", "--format", "{{.Service}} {{.ID}}"])
-            .args(CONSUMERS);
-        let out = c.output().map_err(|e| format!("docker compose ps: {e}"))?;
+    /// Each consumer's container: status, exit code, restart count. A failing docker call is
+    /// an error, never "no consumer stopped".
+    async fn consumer_states(&self) -> Result<Vec<(String, String, i64, i64)>, String> {
+        let mut args = vec!["ps", "-a", "--format", "{{.Service}} {{.ID}}"];
+        args.extend(CONSUMERS);
+        let listed = self.compose(&args).await?;
         let mut states = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in listed.lines() {
             let Some((service, id)) = line.split_once(' ') else {
                 continue;
             };
-            let out = std::process::Command::new("docker")
-                .args([
-                    "inspect",
-                    "--format",
-                    "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}",
+            let text = self
+                .inspect(
                     id,
-                ])
-                .output()
-                .map_err(|e| format!("docker inspect: {e}"))?;
-            let text = String::from_utf8_lossy(&out.stdout);
+                    "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}}",
+                )
+                .await?;
             let mut f = text.split_whitespace();
             let (Some(status), Some(exit), Some(restarts)) = (f.next(), f.next(), f.next()) else {
-                continue;
+                return Err(format!("docker inspect {service}: {text:?}"));
             };
             states.push((
                 service.to_string(),
@@ -504,6 +534,14 @@ impl Deployed {
                 exit.parse().unwrap_or(0),
                 restarts.parse().unwrap_or(0),
             ));
+        }
+        let missing: Vec<&str> = CONSUMERS
+            .iter()
+            .copied()
+            .filter(|c| !states.iter().any(|(s, ..)| s == c))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("no container for {}", missing.join(", ")));
         }
         Ok(states)
     }
@@ -593,23 +631,30 @@ impl Stack for Deployed {
         }
     }
 
-    fn consumer_failures(&self) -> Vec<String> {
-        let states = match self.consumer_states() {
-            Ok(s) => s,
-            Err(e) => return vec![format!("the consumers' containers: {e}")],
-        };
-        let base = self
-            .baseline
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        states
-            .into_iter()
-            .filter_map(|(service, status, exit, restarts)| {
-                let b = base.get(&service).copied().unwrap_or(restarts);
-                stopped_why(&status, exit, restarts, b).map(|why| format!("{service}: {why}"))
-            })
-            .collect()
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>> {
+        async move {
+            let states = match self.consumer_states().await {
+                Ok(s) => s,
+                Err(e) => return vec![format!("the consumers' containers: {e}")],
+            };
+            let base = self
+                .baseline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            states
+                .into_iter()
+                .filter_map(|(service, status, exit, restarts)| {
+                    let b = base.get(&service).copied().unwrap_or(restarts);
+                    stopped_why(&status, exit, restarts, b).map(|why| format!("{service}: {why}"))
+                })
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn topic_created(&self) -> BoxFuture<'_, Result<(), String>> {
+        self.resubscribe().boxed()
     }
 
     fn faults(&self) -> &dyn Faults {
@@ -639,7 +684,9 @@ impl Faults for Deployed {
             if !CONSUMERS.contains(&name) {
                 return Err(format!("no consumer {name}"));
             }
-            self.restart_service(name).await
+            self.restart_service(name).await?;
+            // a start by hand resets Docker's restart count
+            self.rebaseline(&[name]).await
         }
         .boxed()
     }

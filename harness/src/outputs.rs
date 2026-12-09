@@ -716,7 +716,7 @@ pub async fn drain(
     // the late files as last listed, and since when they are so
     let mut late: Option<(BTreeSet<String>, Instant)> = None;
     loop {
-        let stopped = stack.consumer_failures();
+        let stopped = stack.consumer_failures().await;
         if !stopped.is_empty() {
             return stopped
                 .into_iter()

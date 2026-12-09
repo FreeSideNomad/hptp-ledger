@@ -21,8 +21,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
        done
 
 FROM debian:bookworm-slim
-# tzdata: jiff reads the time zones of transits from /usr/share/zoneinfo
-RUN apt-get update && apt-get install -y --no-install-recommends curl tzdata \
+# ca-certificates: TLS to object storage and brokers outside the stack; tzdata: jiff reads the time zones of transits from /usr/share/zoneinfo
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 ledger
 COPY --from=build /usr/local/bin/hptp /usr/local/bin/hptp-ledger /usr/local/bin/hptp-archiver \

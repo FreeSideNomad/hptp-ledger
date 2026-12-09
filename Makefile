@@ -5,7 +5,10 @@
 #   make down       the control API stopped, and the stack removed with its volumes
 .POSIX:
 
-COMPOSE = docker compose -f deploy/stack/compose.yaml
+# The ledger's product: a caller's PRODUCT_PATH never leaks into the stack; give
+# STACK_PRODUCT_PATH (a path inside the container) to start it with another product.
+STACK_PRODUCT_PATH = /app/products/everyday_savings.v2.json
+COMPOSE = env PRODUCT_PATH=$(STACK_PRODUCT_PATH) docker compose -f deploy/stack/compose.yaml
 HPTP_LOAD = target/release/hptp-load
 SERVE_ADDR = 127.0.0.1:8090
 PIDFILE = runs/hptp-load-serve.pid
@@ -41,7 +44,7 @@ up: $(HPTP_LOAD)
 	@if [ -f $(PIDFILE) ] && kill -0 "$$(cat $(PIDFILE))" 2>/dev/null; then \
 		echo "the control API runs already (pid $$(cat $(PIDFILE)))"; \
 	else \
-		nohup $(HPTP_LOAD) serve --stack deployed --addr $(SERVE_ADDR) > $(SERVE_LOG) 2>&1 & \
+		env -u PRODUCT_PATH nohup $(HPTP_LOAD) serve --stack deployed --addr $(SERVE_ADDR) > $(SERVE_LOG) 2>&1 & \
 		echo $$! > $(PIDFILE); \
 	fi
 	@echo "the stack is up; the control API on http://$(SERVE_ADDR) (log: $(SERVE_LOG))"
@@ -51,10 +54,10 @@ down:
 	$(COMPOSE) down -v --remove-orphans
 
 preflight: $(HPTP_LOAD)
-	$(HPTP_LOAD) preflight
+	env -u PRODUCT_PATH $(HPTP_LOAD) preflight
 
 smoke: preflight
-	$(HPTP_LOAD) run harness/profiles/smoke.toml
+	env -u PRODUCT_PATH $(HPTP_LOAD) run harness/profiles/smoke.toml
 
 clean:
 	scripts/docker-cleanup.sh --force
