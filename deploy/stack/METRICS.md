@@ -17,11 +17,14 @@ it can follow `make up` or replace it; it prints Prometheus's address, `http://1
 `metrics-up` runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics up -d --build`,
 creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker compose exec postgres
 psql`; a volume initialised under the override already has it, from `metrics-role.sh`, an initdb
-script the override mounts into postgres), waits for Prometheus on `127.0.0.1:9090` and prints the `up` query. Settings, all optional:
+script the override mounts into postgres), waits for Prometheus on `127.0.0.1:9090` and for its active targets, and prints them (job, instance, health). Settings, all optional:
 `METRICS_PG_PASSWORD` (default `hptp_metrics`), `METRICS_PG_DB` (the ledger's database, default
 `ledger`), `POSTGRES_USER` (default `postgres`). The default role password is public in this
 repository: set `METRICS_PG_PASSWORD` if PostgreSQL is ever reachable beyond the compose network.
-`metrics-up` exits non-zero if fewer than eight targets report or any is down. `METRICS_UP_FLAGS`
+`metrics-up` exits non-zero if, within about 30 s, fewer than 10 active targets report or any is not up
+(it names those). It judges `GET /api/v1/targets?state=active` (`metrics-targets-ok`, tested by
+`sh scripts/tests/metrics-targets.sh`), not the `up` series, which still shows an earlier stack's
+workers at 0 while the kept Prometheus volume's lookback lasts. `METRICS_UP_FLAGS`
 replaces `--build`; `METRICS_WITH_LOAD=1` adds the `load` profile (it needs `HPTP_REPO_DIR`).
 
 Without metrics, leave `metrics.compose.yaml` out of the `-f` list. What the override relies on in

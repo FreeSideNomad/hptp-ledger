@@ -40,7 +40,8 @@ make up          # docker compose --profile load up -d (--build if ../transactio
                  # health and load's; prints the UI's URL,
                  # http://127.0.0.1:8090/ (the control API on the same address)
 make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the
-                 # platform's /metrics on (METRICS.md); prints http://127.0.0.1:9090
+                 # platform's /metrics on (METRICS.md); waits for every active target to
+                 # be up (test: sh scripts/tests/metrics-targets.sh); prints http://127.0.0.1:9090
 make preflight   # the brokers' settings, and the topic events once it exists
 make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (about 5 minutes)
 make soak        # the same with soak.toml: 1,000 accounts, every fault, over half an hour
