@@ -42,3 +42,23 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
         run.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test]
+async fn migrate_refuses_a_migration_the_ledger_does_not_know() {
+    let mut db = support::start().await;
+    db.client
+        .execute(
+            "INSERT INTO schema_migration (name) VALUES ('9999_future')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let err = intake::db::migrate(&mut db.client).await.unwrap_err();
+    match &err {
+        intake::db::MigrateError::Ledger(ledger::db::MigrateError::Unknown(names)) => {
+            assert_eq!(names, &["9999_future"])
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(err.to_string().contains("9999_future"), "{err}");
+}

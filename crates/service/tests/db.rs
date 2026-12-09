@@ -1,3 +1,5 @@
+mod support;
+
 use service::db::{self, CONNECT_TIMEOUT, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, TCP_USER_TIMEOUT};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -65,4 +67,96 @@ async fn the_next_host_is_tried_after_one_that_never_answers() {
             && took < CONNECT_TIMEOUT + Duration::from_secs(3),
         "{took:?}"
     );
+}
+
+async fn setting(c: &tokio_postgres::Client) -> String {
+    c.query_one("SHOW idle_in_transaction_session_timeout", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Spec test 5: a session that holds a row lock and goes silent is ended by the server after
+/// the idle-in-transaction timeout, its lock released.
+#[tokio::test]
+async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
+    let pg = support::start().await;
+    assert_eq!(db::IDLE_IN_TRANSACTION_TIMEOUT, "20s");
+    // the setting, and the server default on the submissions connection
+    assert_eq!(setting(&db::worker(&pg.url).await.unwrap()).await, "20s");
+    assert_eq!(setting(&db::sweep(&pg.url).await.unwrap()).await, "20s");
+    assert_eq!(setting(&db::operator(&pg.url).await.unwrap()).await, "20s");
+    assert_eq!(setting(&db::api(&pg.url).await.unwrap()).await, "0");
+
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id: i64 = pg
+            .client
+            .query_one(
+                "INSERT INTO account (transit_id, product, product_version, opened_on, open_day,
+                                      engine_state, pending, version)
+                 VALUES (1, 'p', 2, '2027-01-01', '2027-01-01', '{}', '{}', 0) RETURNING id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        ids.push(id);
+    }
+    let url = pg.url.clone();
+    let cases = [("worker", ids[0]), ("sweep", ids[1]), ("operator", ids[2])];
+    let runs: Vec<_> = cases
+        .into_iter()
+        .map(|(role, id)| {
+            let url = url.clone();
+            tokio::spawn(async move {
+                let c = match role {
+                    "worker" => db::worker(&url).await.unwrap(),
+                    "sweep" => db::sweep(&url).await.unwrap(),
+                    _ => db::operator(&url).await.unwrap(),
+                };
+                c.batch_execute("BEGIN").await.unwrap();
+                c.query("SELECT id FROM account WHERE id = $1 FOR UPDATE", &[&id])
+                    .await
+                    .unwrap();
+                let name = format!("hptp-ledger {role}");
+                let watcher = ledger::db::connect(&url).await.unwrap();
+                let started = Instant::now();
+                loop {
+                    let n: i64 = watcher
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+                            &[&name],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if n == 0 {
+                        break;
+                    }
+                    assert!(
+                        started.elapsed() < Duration::from_secs(25),
+                        "{role} still connected"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                watcher.batch_execute("BEGIN").await.unwrap();
+                watcher
+                    .query(
+                        "SELECT id FROM account WHERE id = $1 FOR UPDATE NOWAIT",
+                        &[&id],
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{role}: the lock is still held: {e}"));
+                watcher.batch_execute("ROLLBACK").await.unwrap();
+                assert!(
+                    c.query("SELECT 1", &[]).await.is_err(),
+                    "{role}: the next query works"
+                );
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.unwrap();
+    }
 }

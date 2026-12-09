@@ -23,6 +23,10 @@ pub const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The operator connection's `statement_timeout`: a cancel or roll waiting on an account a
 /// worker holds gives up after this, so it never stalls the other operator endpoints for long.
 pub const OPERATOR_STATEMENT_TIMEOUT: &str = "10s";
+/// The worker, sweep and operator connections' `idle_in_transaction_session_timeout`: the
+/// server ends a session that holds a transaction open and sends nothing for this long, so a
+/// host that vanishes mid-transaction releases its row locks.
+pub const IDLE_IN_TRANSACTION_TIMEOUT: &str = "20s";
 /// The sweep's `lock_timeout`: an account a command holds is skipped until the next pass.
 pub const SWEEP_LOCK_TIMEOUT: &str = "2s";
 /// The sweep's `statement_timeout`.
@@ -71,7 +75,8 @@ pub async fn api(url: &str) -> Result<Client, Error> {
 pub async fn operator(url: &str) -> Result<Client, Error> {
     let c = connect_as(url, "hptp-ledger operator").await?;
     c.batch_execute(&format!(
-        "SET statement_timeout = '{OPERATOR_STATEMENT_TIMEOUT}'"
+        "SET statement_timeout = '{OPERATOR_STATEMENT_TIMEOUT}'; \
+         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
     ))
     .await?;
     Ok(c)
@@ -81,14 +86,20 @@ pub async fn operator(url: &str) -> Result<Client, Error> {
 pub async fn sweep(url: &str) -> Result<Client, Error> {
     let c = connect_as(url, "hptp-ledger sweep").await?;
     c.batch_execute(&format!(
-        "SET lock_timeout = '{SWEEP_LOCK_TIMEOUT}'; SET statement_timeout = '{SWEEP_STATEMENT_TIMEOUT}'"
+        "SET lock_timeout = '{SWEEP_LOCK_TIMEOUT}'; SET statement_timeout = '{SWEEP_STATEMENT_TIMEOUT}'; \
+         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
     ))
     .await?;
     Ok(c)
 }
 
 /// An intake worker's connection; `reliable_command::worker::run` sets its
-/// `statement_timeout`.
+/// `statement_timeout`. It sets the idle-in-transaction timeout here.
 pub async fn worker(url: &str) -> Result<Client, Error> {
-    connect_as(url, "hptp-ledger worker").await
+    let c = connect_as(url, "hptp-ledger worker").await?;
+    c.batch_execute(&format!(
+        "SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
 }

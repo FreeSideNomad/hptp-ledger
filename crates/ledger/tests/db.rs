@@ -86,3 +86,71 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
         assert_eq!(applied, 4);
     }
 }
+
+const MIGRATION_NAMES: [&str; 4] = [
+    "0001_ledger",
+    "0002_outbox_cdc",
+    "0003_event_chain",
+    "0004_failed_through",
+];
+
+#[tokio::test]
+async fn check_on_an_empty_database_reports_every_migration_missing() {
+    let db = support::start().await;
+    db.client
+        .batch_execute("CREATE DATABASE empty_one")
+        .await
+        .unwrap();
+    let url = format!("{}empty_one", db.url.trim_end_matches("postgres"));
+    let c = ledger::db::connect(&url).await.unwrap();
+    let state = ledger::db::check(&c).await.unwrap();
+    assert_eq!(state.missing, MIGRATION_NAMES);
+    assert!(state.unknown.is_empty());
+}
+
+#[tokio::test]
+async fn check_after_migrate_finds_nothing_missing_or_unknown() {
+    let db = support::start().await;
+    let state = ledger::db::check(&db.client).await.unwrap();
+    assert!(state.missing.is_empty(), "{:?}", state.missing);
+    assert!(state.unknown.is_empty(), "{:?}", state.unknown);
+}
+
+#[tokio::test]
+async fn an_unknown_migration_is_reported_and_migrate_refuses_it_applying_nothing() {
+    let mut db = support::start().await;
+    db.client
+        .execute(
+            "INSERT INTO schema_migration (name) VALUES ('9999_future')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let state = ledger::db::check(&db.client).await.unwrap();
+    assert!(state.missing.is_empty());
+    assert_eq!(state.unknown, ["9999_future"]);
+
+    // a database that also lacks one of ours: migrate must apply nothing
+    db.client
+        .execute(
+            "DELETE FROM schema_migration WHERE name = '0004_failed_through'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let before = count(&db.client).await;
+    let err = ledger::db::migrate(&mut db.client).await.unwrap_err();
+    match &err {
+        ledger::db::MigrateError::Unknown(names) => assert_eq!(names, &["9999_future"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(err.to_string().contains("9999_future"), "{err}");
+    assert_eq!(count(&db.client).await, before);
+}
+
+async fn count(c: &tokio_postgres::Client) -> i64 {
+    c.query_one("SELECT count(*) FROM schema_migration", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
