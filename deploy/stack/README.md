@@ -9,19 +9,22 @@ The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throug
 | `postgres` | PostgreSQL 17 with pgmq, `wal_level=logical`, `max_connections=300`, data on the volume `pgdata`; the ledger's database `ledger` and the GL's `gl` | 15432 |
 | `minio` | S3, with the buckets `archive`, `gl-days` and `recon` | 19000 |
 | `mongodb` | MongoDB 7 with the read store's user and contract 5's read-only user `recon` | 27018 |
-| `ledger` | `hptp all`: the ledger service, on the simulated clock | 18080 (commands), 18081 (operator) |
-| `init` | one-shot, once the ledger has migrated: the repair role `ledger_repair` and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
+| `migrate` | one-shot, `hptp migrate`: the ledger's migrations; the other ledger roles and `init` start after it exits 0 | |
+| `api` | `hptp api`: submissions and the operator API, on the simulated clock; stop grace 10 s | 18080 (commands), 18081 (operator) |
+| `worker` | `hptp worker`: the intake workers, `WORKER_CONTAINERS` containers (`deploy.replicas`) of `WORKERS` workers each; stop grace 45 s | |
+| `sweep` | `hptp sweep`: the day-end sweep, one container; stop grace 30 s | |
+| `init` | one-shot, once `migrate` has exited 0: the repair role `ledger_repair`, `pg_stat_statements` in the ledger's database, and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
 | `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
 | `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's web UI and control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
 
-The platform services and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest`, built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
+The ledger's four role services (plan 11), the consumers and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest` (the `api` service carries its `build:`), built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
 
 ## The `load` service
 
 `load` runs the harness from the image, so the stack and its runs need only Docker:
 - **The Docker socket.** It mounts `/var/run/docker.sock` and drives the stack with `docker compose` (faults: `kill`, `stop`, `up -d --no-deps`; `POST /stack/reset`: `down -v`, `up -d`). That is full control of the host's Docker: acceptable for a local test stack only. It runs as root, because the socket belongs to root (`root:root 660` in Docker Desktop's VM, `root:docker` on Linux), so on Linux the files it writes in `runs/` and `products/` here belong to root.
 - **The clone at its own path.** `HPTP_REPO_DIR` (the Makefile and `scripts/run-local.sh` set it to the clone) is mounted at that same path, and is the container's working directory: compose, run inside the container, hands the stack's relative bind mounts to the Docker daemon as host paths. The profiles, the products and this directory are read from it, and runs are written to its `runs/`.
-- **The stack's network.** `HPTP_STACK_NETWORK=1`: the harness reaches `kafka-N:9092`, `postgres:5432`, `ledger:8080` and `:8081`, `connect:8083`, `minio:9000` and `mongodb:27017` rather than the 127.0.0.1 ports (the default, for `hptp-load` on the host).
+- **The stack's network.** `HPTP_STACK_NETWORK=1`: the harness reaches `kafka-N:9092`, `postgres:5432`, `api:8080` and `:8081`, `connect:8083`, `minio:9000` and `mongodb:27017` rather than the 127.0.0.1 ports (the default, for `hptp-load` on the host).
 - **Its address.** It listens on `0.0.0.0:8090` inside its container (`--allow-remote`), published on `127.0.0.1:8090` only. The port is the same inside and out (`LOAD_PORT` in `.env`): the API refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`.
 - **The web UI.** The image holds the UI (`ui/`, built with Bun in the Dockerfile, at `/app/ui`; `HPTP_UI_DIR`), and `load` serves it on the same address: `http://127.0.0.1:8090/`. The UI calls the control API as `/harness/<route>` (the same routes as at the root) and Prometheus as `/prom/<path>`, proxied to `PROM_URL` (`http://prometheus:9090`); without the `metrics` profile `/prom` answers `502` and the UI shows metrics as off. The same Host and Origin checks cover the UI's files and both prefixes. No Bun or Node.js runs in the image.
 - **A profile, so a reset leaves it running.** It is in the compose profile `load`: `make up` starts it with `--profile load`, while the harness's own `down -v` and `up -d` name no profile and so leave it running (compose reports the stack's network as still in use, keeps it, and `up -d` joins it again). `make down` removes it with the rest.
@@ -32,7 +35,8 @@ From the repository root:
 
 ```bash
 make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
-                 # exists), wait for init, the ledger and load; prints the UI's URL,
+                 # exists), wait for migrate and init to exit 0, api's health and
+                 # load's; prints the UI's URL,
                  # http://127.0.0.1:8090/ (the control API on the same address)
 make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the
                  # platform's /metrics on (METRICS.md); prints http://127.0.0.1:9090
@@ -46,7 +50,7 @@ make down        # docker compose --profile load down -v
 
 Always stop the stack with `make down`: a plain `docker compose down` (no `--profile load`) leaves `load` running. `make preflight`, `smoke` and `soak` refuse to start unless the stack is up (`make up` first).
 
-Each run records, in `results.json`'s `commits`, the image's commit (`image`: `HPTP_IMAGE_COMMIT`, baked in from the build argument `GIT_SHA`, which CI sets to the commit and `make up`/`make build` to the clone's HEAD), the clone's (`clone`: `HPTP_CLONE_COMMIT`, passed by make and `scripts/run-local.sh`) and the ledger container's image ID (`ledger_image_id`). When the image and the clone differ, the run says so at its start and in `results.json`'s `notes`; it is not failed.
+Each run records, in `results.json`'s `commits`, the image's commit (`image`: `HPTP_IMAGE_COMMIT`, baked in from the build argument `GIT_SHA`, which CI sets to the commit and `make up`/`make build` to the clone's HEAD), the clone's (`clone`: `HPTP_CLONE_COMMIT`, passed by make and `scripts/run-local.sh`) and the `api` container's image ID (`ledger_image_id`; the four ledger roles run the one image). When the image and the clone differ, the run says so at its start and in `results.json`'s `notes`; it is not failed.
 
 Without make, from the repository root:
 
@@ -64,7 +68,16 @@ docker compose -f deploy/stack/compose.yaml --profile load down -v
 
 [`.env`](.env) holds the shared settings: passwords (test values; the stack listens on `127.0.0.1` only), host ports, and:
 - **`GL_FIRST_DAY`**: the GL's and reconciliation's first day. Set it to the profile's first day before `make up` (`smoke` and `throughput` start on 2026-12-31). A run refuses a stack whose GL starts on another day.
-- **`WORKERS`**: the ledger's intake workers unless a run overrides them. The harness passes `WORKERS` on every compose call, recreates the ledger when a run asks for other workers, and checks the ledger container's `WORKERS` after each restart.
+- **`WORKERS`** and **`WORKER_CONTAINERS`**: the ledger's intake workers per worker container, and the `worker` containers (default 1), unless a run overrides them (`POST /runs` `overrides.workers` and `overrides.worker_containers`, or `hptp-load run --workers N --worker-containers N`). `worker_containers` is 1–8 and the total, `workers` × `worker_containers`, at most 128 (PostgreSQL's `max_connections=300` leaves room for the rest). The harness passes both on every compose call; at a run's start it runs `up -d --no-deps worker` with the run's values, waits until every worker container is healthy, and checks the number of running `worker` containers and each one's `WORKERS`; it checks again after each ledger restart, and a difference stops the run. `results.json`'s `params` records `workers`, `worker_containers` and `workers_total`.
+
+To change the shape by hand, name only `worker` (a bare `up -d` would run the one-shot `migrate` and `init` again), with the Makefile's settings:
+
+```bash
+WORKER_CONTAINERS=3 HPTP_REPO_DIR=$PWD PRODUCT_PATH=/app/products/everyday_savings.v2.json \
+    docker compose -f deploy/stack/compose.yaml up -d --no-deps worker
+docker compose -f deploy/stack/compose.yaml ps -a      # three healthy worker containers;
+                                                       # migrate and init exited 0, not rerun
+```
 
 The ledger's `PRODUCT_PATH` also comes from the environment: the harness sets it when it restarts the ledger with another product. `make` pins it to the default product (a `PRODUCT_PATH` in the caller's shell is ignored); `make up STACK_PRODUCT_PATH=/app/products/<file>` starts the ledger with another. The repository's `products/` is mounted read-only at `/app/products`; `products/` here, where the harness writes the poisoned product of the day-end failure, at `/app/stack-products`.
 
@@ -82,4 +95,4 @@ The connector creates `events` with its first event, so before a run the topic i
 
 ## Faults
 
-The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.
+The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A ledger restart stops (or kills) `api`, `worker` and `sweep` together and starts them again with the new `PRODUCT_PATH`, so no two products run at once; each `stop` waits for its service's own stop grace period. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.

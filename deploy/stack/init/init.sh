@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The deployed stack's one-shot init (deploy/stack/compose.yaml), run once the ledger service
-# has migrated: the repair role contract 3 names, and the connector registered and running.
+# The deployed stack's one-shot init (deploy/stack/compose.yaml), run once `migrate` has exited
+# 0 (compose's depends_on): the repair role contract 3 names, pg_stat_statements in the ledger's
+# database (plan 11's baseline reads it), and the connector registered and running.
 # The consumers start after it exits 0. Safe to run again (`docker compose up` restarts it).
 #
 # Runs in the PostgreSQL image (psql); HTTP through bash's /dev/tcp, as that image has no curl.
@@ -37,9 +38,6 @@ wait_for() {
   return 1
 }
 
-ledger_healthy() { http GET ledger 8080 /health && [ "$CODE" = 200 ]; }
-wait_for 300 "the ledger service is healthy (migrated)" ledger_healthy
-
 # the repair role (contract 3): SELECT on account and ledger_entry only
 psql "$PG" -v ON_ERROR_STOP=1 -q -v pw="$LEDGER_REPAIR_PASSWORD" <<'SQL'
 SELECT format('CREATE ROLE ledger_repair LOGIN PASSWORD %L', :'pw')
@@ -47,6 +45,10 @@ WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'ledger_repair') \gexec
 GRANT SELECT ON account, ledger_entry TO ledger_repair;
 SQL
 echo "init: the repair role"
+
+# the image preloads the library (shared_preload_libraries); the view needs the extension
+psql "$PG" -v ON_ERROR_STOP=1 -q -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+echo "init: pg_stat_statements"
 
 connect_up() { http GET connect 8083 / && [ "$CODE" = 200 ]; }
 wait_for 300 "Kafka Connect answers" connect_up

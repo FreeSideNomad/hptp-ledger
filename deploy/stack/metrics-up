@@ -19,7 +19,7 @@ fi
 # shellcheck disable=SC2086 # the flags are words
 "${dc[@]}" up -d ${METRICS_UP_FLAGS:---build}
 
-# the role needs the ledger's database, which exists once postgres is up and the ledger migrated
+# the role needs the ledger's database, which exists once postgres is up and `migrate` ran
 for _ in $(seq 60); do
   "${dc[@]}" exec -T postgres pg_isready -U "${POSTGRES_USER:-postgres}" -q && break
   sleep 1
@@ -48,11 +48,12 @@ sleep 3 # a few scrapes
 echo "up (every target should be 1):"
 res=$(curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up')
 if command -v jq >/dev/null; then
-  echo "$res" | jq -r '.data.result[] | "\(.metric.job)\t\(.value[1])"'
+  echo "$res" | jq -r '.data.result[] | "\(.metric.job)\t\(.metric.instance)\t\(.value[1])"'
   down=$(echo "$res" | jq '[.data.result[] | select(.value[1] != "1")] | length')
   total=$(echo "$res" | jq '.data.result | length')
 else
-  echo "$res"; down=0; total=8
+  echo "$res"; down=0; total=10
 fi
-[ "$total" -ge 8 ] && [ "$down" -eq 0 ] || { echo "$down target(s) down, $total reported (expected 8)" >&2; exit 1; }
+# eight jobs; the ledger's has api, sweep and at least one worker container
+[ "$total" -ge 10 ] && [ "$down" -eq 0 ] || { echo "$down target(s) down, $total reported (expected at least 10)" >&2; exit 1; }
 echo "Prometheus on http://127.0.0.1:9090"

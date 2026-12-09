@@ -126,13 +126,16 @@ impl From<Shape> for Load {
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
     pub workers: Option<u32>,
+    /// The worker containers (plan 11; the deployed stack only).
+    pub worker_containers: Option<u32>,
     pub accounts: Option<u32>,
     pub commands_per_day: Option<u32>,
     pub shape: Option<Shape>,
 }
 
 impl Overrides {
-    /// Each override within its range (design, "The control API"): workers 1–64, accounts
+    /// Each override within its range (design, "The control API"): workers 1–64,
+    /// worker_containers 1–8 and their product at most [`MAX_WORKERS_TOTAL`], accounts
     /// 1–1,000,000, commands_per_day 1–1,000, c ≥ 1, rate > 0.
     pub fn validate(&self) -> Result<(), String> {
         let range = |name: &str, v: Option<u32>, lo: u32, hi: u32| match v {
@@ -142,6 +145,15 @@ impl Overrides {
             _ => Ok(()),
         };
         range("workers", self.workers, 1, 64)?;
+        range("worker_containers", self.worker_containers, 1, 8)?;
+        if let (Some(w), Some(n)) = (self.workers, self.worker_containers) {
+            let total = w * n;
+            if total > MAX_WORKERS_TOTAL {
+                return Err(format!(
+                    "workers {w} × worker_containers {n} = {total} is above {MAX_WORKERS_TOTAL}"
+                ));
+            }
+        }
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
         match self.shape {
@@ -154,7 +166,7 @@ impl Overrides {
     }
 
     /// The effective parameters: the overrides over the profile (and the stack's default
-    /// workers), and the profile to run.
+    /// workers per container; one worker container unless overridden), and the profile to run.
     pub fn apply(
         &self,
         mut profile: Profile,
@@ -173,10 +185,14 @@ impl Overrides {
         if let Some(s) = self.shape {
             profile.load = s.into();
         }
+        let workers = self.workers.unwrap_or(workers);
+        let worker_containers = self.worker_containers.unwrap_or(1);
         let params = Params {
             profile: profile.name.clone(),
             seed: profile.seed,
-            workers: self.workers.unwrap_or(workers),
+            workers,
+            worker_containers,
+            workers_total: workers * worker_containers,
             accounts: profile.accounts,
             commands_per_day: profile.commands_per_day,
             shape: profile.load.into(),
@@ -185,12 +201,36 @@ impl Overrides {
     }
 }
 
+/// The most intake workers a run may have in all (`workers` × `worker_containers`): the
+/// deployed PostgreSQL's `max_connections=300` leaves room for the rest of the stack.
+pub const MAX_WORKERS_TOTAL: u32 = 128;
+
+/// A run's workers: `workers` per container, in `containers` worker containers (plan 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerShape {
+    pub workers: u32,
+    pub containers: u32,
+}
+
+impl Params {
+    pub fn worker_shape(&self) -> WorkerShape {
+        WorkerShape {
+            workers: self.workers,
+            containers: self.worker_containers,
+        }
+    }
+}
+
 /// `results.json`'s `params`: the effective values, overrides applied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Params {
     pub profile: String,
     pub seed: u64,
+    /// Intake workers per worker container.
     pub workers: u32,
+    pub worker_containers: u32,
+    /// `workers` × `worker_containers`.
+    pub workers_total: u32,
     pub accounts: u32,
     pub commands_per_day: u32,
     pub shape: Shape,
@@ -515,11 +555,12 @@ pub trait Backend: Send + Sync + 'static {
     /// Why the stack the next run would use is not fresh ([`crate::drive::freshness`]); empty
     /// when it is.
     fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>>;
-    /// Runs `profile` with `workers`, feeding `run`; the driver checks freshness again.
+    /// Runs `profile` with `shape`'s workers, feeding `run`; the driver checks freshness
+    /// again.
     fn execute(
         self: Arc<Self>,
         profile: Profile,
-        workers: u32,
+        shape: WorkerShape,
         run: Arc<Run>,
     ) -> BoxFuture<'static, Result<Summary, String>>;
     /// Recreates the stack, reporting each step; `None` where the stack cannot be reset
@@ -789,6 +830,13 @@ impl RunControl {
             });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
+        let containers = overrides.worker_containers.filter(|n| *n != 1);
+        if let (StackKind::Local, Some(n)) = (backend.kind(), containers) {
+            return Err(ControlError::BadOverride(format!(
+                "worker_containers {n}: the local stack runs the ledger in-process, one worker \
+                 container only"
+            )));
+        }
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);
         }
@@ -841,7 +889,8 @@ impl RunControl {
         let control = self.clone();
         let r = run.clone();
         tokio::spawn(async move {
-            let task = tokio::spawn(backend.execute(profile.clone(), params.workers, r.clone()));
+            let task =
+                tokio::spawn(backend.execute(profile.clone(), params.worker_shape(), r.clone()));
             let outcome = match task.await {
                 Ok(o) => o,
                 Err(e) => Err(format!("the run's task: {e}")),
@@ -1332,9 +1381,10 @@ impl Backend for LocalBackend {
     fn execute(
         self: Arc<Self>,
         profile: Profile,
-        workers: u32,
+        shape: WorkerShape,
         run: Arc<Run>,
     ) -> BoxFuture<'static, Result<Summary, String>> {
+        let workers = shape.workers;
         // `Local::start` is not `Send` (testcontainers' exec): the run gets a thread and a
         // runtime of its own, which the stack does not outlive
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1409,7 +1459,7 @@ impl Backend for DeployedBackend {
     fn execute(
         self: Arc<Self>,
         profile: Profile,
-        workers: u32,
+        shape: WorkerShape,
         run: Arc<Run>,
     ) -> BoxFuture<'static, Result<Summary, String>> {
         // as `LocalBackend`: the driver runs on a thread and a runtime of its own
@@ -1426,7 +1476,7 @@ impl Backend for DeployedBackend {
                     Ok(rt) => rt.block_on(async move {
                         run.set_phase(Phase::Setup);
                         stack.check_first_day(profile.first_day).await?;
-                        stack.ensure_workers(workers).await?;
+                        stack.apply_shape(shape).await?;
                         stack.begin_run().await?;
                         let observer = Arc::new(Observer::start(&stack.brokers()).await?);
                         let stack: Arc<dyn Stack> = stack;
@@ -1454,7 +1504,7 @@ impl Backend for DeployedBackend {
     }
 
     fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async move { self.stack.image_id("ledger").await.ok() })
+        Box::pin(async move { self.stack.image_id("api").await.ok() })
     }
 }
 
@@ -1591,6 +1641,7 @@ mod tests {
         }
         let ok = Overrides {
             workers: Some(64),
+            worker_containers: Some(2),
             accounts: Some(1_000_000),
             commands_per_day: Some(1_000),
             shape: Some(Shape::Open { rate: 0.5 }),

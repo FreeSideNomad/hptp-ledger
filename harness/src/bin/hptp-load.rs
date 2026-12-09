@@ -3,7 +3,7 @@
 //! through one `RunControl`: one run at a time, on a fresh stack.
 //!
 //! ```text
-//! hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N]
+//! hptp-load run <profile.toml> [--seed N] [--workers N] [--worker-containers N] [--accounts N]
 //!                              [--commands-per-day N] [--runs DIR]
 //! hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL]
 //!                 [--profiles DIR] [--runs DIR] [--allow-remote] [--ui-dir DIR]
@@ -38,7 +38,7 @@ use harness::stack::Stack;
 use harness::stack::deployed::Deployed;
 
 const USAGE: &str = "usage:
-  hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N] [--commands-per-day N] [--runs DIR]
+  hptp-load run <profile.toml> [--seed N] [--workers N] [--worker-containers N] [--accounts N] [--commands-per-day N] [--runs DIR]
   hptp-load serve [--stack local|deployed] [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote] [--ui-dir DIR]
   hptp-load preflight [--brokers HOST:PORT,...]";
 
@@ -140,6 +140,7 @@ async fn run(mut args: Args) -> Result<ExitCode, String> {
     let seed = args.number("seed")?;
     let overrides = Overrides {
         workers: args.number("workers")?,
+        worker_containers: args.number("worker-containers")?,
         accounts: args.number("accounts")?,
         commands_per_day: args.number("commands-per-day")?,
         shape: None,

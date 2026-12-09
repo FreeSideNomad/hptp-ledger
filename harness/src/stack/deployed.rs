@@ -2,10 +2,16 @@
 //! (`make up`) or by [`Deployed::reset`], and reached on its 127.0.0.1 ports. Faults are
 //! `docker compose kill` and `up -d`.
 //!
+//! The ledger runs as four services from one image (plan 11): `migrate` (one-shot), `api`
+//! (the published ports), `worker` (`WORKER_CONTAINERS` replicas, `WORKERS` each) and `sweep`.
+//!
 //! The settings are those of `deploy/stack/.env`, each overridden by the environment of the
-//! same name, as compose reads them. The ledger's `PRODUCT_PATH` and `WORKERS` are this
-//! harness's: every compose call passes both, so a restart keeps them, and the harness checks
-//! `WORKERS` in the ledger container's environment after each restart.
+//! same name, as compose reads them. The ledger's `PRODUCT_PATH`, `WORKERS` and
+//! `WORKER_CONTAINERS` are this harness's: every compose call passes all three, so a restart
+//! keeps them, and the harness checks the worker containers' count and each one's `WORKERS`
+//! ([`Deployed::check_shape`]) at a run's start and after each restart.
+//!
+//! Every `docker` call goes through a [`Runner`], which tests replace with a fake.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +28,7 @@ use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
 use super::{CONSUMERS, Faults, MongoUris, READSTORE_DB, Stack};
-use crate::control::ResetProgress;
+use crate::control::{ResetProgress, WorkerShape};
 use crate::observe::TOPIC;
 use crate::profile::StackKind;
 
@@ -31,8 +37,13 @@ pub const DEFAULT_PRODUCT: &str = "/app/products/everyday_savings.v2.json";
 /// Where the repository's `products/` and the stack's `products/` are mounted.
 const PRODUCTS_MOUNT: &str = "/app/products";
 const STACK_PRODUCTS_MOUNT: &str = "/app/stack-products";
-/// The ledger's intake workers when neither the environment nor `.env` sets them.
+/// The ledger's intake workers per worker container when neither the environment nor `.env`
+/// sets them.
 pub const WORKERS: u32 = 4;
+/// The worker containers when neither the environment nor `.env` sets them.
+pub const WORKER_CONTAINERS: u32 = 1;
+/// The ledger's long-running services, which a ledger restart stops and starts together.
+pub const LEDGER_SERVICES: [&str; 3] = ["api", "worker", "sweep"];
 /// A restart that takes longer than this is a failure.
 const HEALTH_LIMIT: Duration = Duration::from_secs(180);
 /// A consumer restarted by Docker this many times during a run has stopped (a crash loop).
@@ -42,8 +53,8 @@ const RESTART_LOOP: i64 = 5;
 /// and the service and port inside the stack's network (compose.yaml's container ports; Kafka's
 /// listener `DOCKER`).
 pub const ADDRESSES: [(&str, &str, u16); 9] = [
-    ("LEDGER_PORT", "ledger", 8080),
-    ("OPERATOR_PORT", "ledger", 8081),
+    ("LEDGER_PORT", "api", 8080),
+    ("OPERATOR_PORT", "api", 8081),
     ("POSTGRES_PORT", "postgres", 5432),
     ("KAFKA_1_PORT", "kafka-1", 9092),
     ("KAFKA_2_PORT", "kafka-2", 9092),
@@ -171,17 +182,99 @@ pub fn container_path(
     }
 }
 
+/// What one `docker` call gave.
+#[derive(Clone, Debug, Default)]
+pub struct RunOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs `docker <args>`, with `env` over this process's environment (`None`: removed).
+pub trait Runner: Send + Sync {
+    fn run(
+        &self,
+        args: Vec<String>,
+        env: Vec<(String, Option<String>)>,
+    ) -> BoxFuture<'_, std::io::Result<RunOutput>>;
+}
+
+/// The `docker` CLI.
+pub struct Docker;
+
+impl Runner for Docker {
+    fn run(
+        &self,
+        args: Vec<String>,
+        env: Vec<(String, Option<String>)>,
+    ) -> BoxFuture<'_, std::io::Result<RunOutput>> {
+        async move {
+            let mut c = tokio::process::Command::new("docker");
+            for (k, v) in env {
+                match v {
+                    Some(v) => c.env(k, v),
+                    None => c.env_remove(k),
+                };
+            }
+            let out = c.args(args).stdin(Stdio::null()).output().await?;
+            Ok(RunOutput {
+                success: out.status.success(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
+        }
+        .boxed()
+    }
+}
+
+/// One container of a service, as `docker compose ps --format json` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    pub id: String,
+    pub service: String,
+    pub state: String,
+    pub health: String,
+}
+
+/// `docker compose ps --format json`'s output: one object per line, or (older Compose) one
+/// array.
+pub fn parse_ps(text: &str) -> Result<Vec<Container>, String> {
+    let text = text.trim();
+    let values: Vec<serde_json::Value> = if text.starts_with('[') {
+        serde_json::from_str(text).map_err(|e| format!("docker compose ps: {e}"))?
+    } else {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("docker compose ps: {e}"))?
+    };
+    Ok(values
+        .iter()
+        .map(|v| {
+            let field = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            Container {
+                id: field("ID"),
+                service: field("Service"),
+                state: field("State"),
+                health: field("Health"),
+            }
+        })
+        .collect())
+}
+
 /// What the ledger runs: its compose settings.
 #[derive(Clone, Debug)]
 struct LedgerSettings {
     product: String,
-    workers: u32,
+    shape: WorkerShape,
 }
 
 pub struct Deployed {
     dir: PathBuf,
     reach: Reach,
     settings: BTreeMap<String, String>,
+    runner: Arc<dyn Runner>,
     ledger: Mutex<LedgerSettings>,
     /// Each consumer's Docker restart count when the run began.
     baseline: Mutex<BTreeMap<String, i64>>,
@@ -206,6 +299,15 @@ impl Deployed {
     }
 
     pub fn at(dir: PathBuf, reach: Reach) -> Result<Deployed, String> {
+        Deployed::with_runner(dir, reach, Arc::new(Docker))
+    }
+
+    /// As [`Deployed::at`], every `docker` call made through `runner`.
+    pub fn with_runner(
+        dir: PathBuf,
+        reach: Reach,
+        runner: Arc<dyn Runner>,
+    ) -> Result<Deployed, String> {
         let env = dir.join(".env");
         let text = std::fs::read_to_string(&env).map_err(|e| format!("{}: {e}", env.display()))?;
         let mut settings = parse_env(&text);
@@ -214,17 +316,22 @@ impl Deployed {
                 *v = over;
             }
         }
-        let workers = match settings.get("WORKERS") {
-            Some(w) => w.parse().map_err(|e| format!("WORKERS {w}: {e}"))?,
-            None => WORKERS,
+        let number = |name: &str, default: u32| match settings.get(name) {
+            Some(w) => w.parse().map_err(|e| format!("{name} {w}: {e}")),
+            None => Ok(default),
+        };
+        let shape = WorkerShape {
+            workers: number("WORKERS", WORKERS)?,
+            containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
         };
         Ok(Deployed {
             dir,
             reach,
             settings,
+            runner,
             ledger: Mutex::new(LedgerSettings {
                 product: DEFAULT_PRODUCT.into(),
-                workers,
+                shape,
             }),
             baseline: Mutex::new(BTreeMap::new()),
         })
@@ -242,9 +349,14 @@ impl Deployed {
         address(self.reach, &self.settings, setting)
     }
 
-    /// The ledger's intake workers as the next compose call sets them.
+    /// The ledger's intake workers per worker container as the next compose call sets them.
     pub fn workers(&self) -> u32 {
-        self.ledger_settings().workers
+        self.ledger_settings().shape.workers
+    }
+
+    /// The worker containers as the next compose call sets them.
+    pub fn worker_containers(&self) -> u32 {
+        self.ledger_settings().shape.containers
     }
 
     fn ledger_settings(&self) -> LedgerSettings {
@@ -254,37 +366,42 @@ impl Deployed {
             .clone()
     }
 
-    fn compose_command(&self) -> tokio::process::Command {
+    /// `docker compose <args>`: its standard output, or its standard error as the error. Its
+    /// environment carries the ledger's `PRODUCT_PATH`, `WORKERS` and `WORKER_CONTAINERS`.
+    pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
         let s = self.ledger_settings();
         let file = std::env::var_os("COMPOSE_FILE");
-        let (args, honoured) = compose_args(&self.dir, file.as_deref());
-        let mut c = tokio::process::Command::new("docker");
+        let (first, honoured) = compose_args(&self.dir, file.as_deref());
+        let mut env = vec![
+            ("PRODUCT_PATH".to_string(), Some(s.product.clone())),
+            ("WORKERS".into(), Some(s.shape.workers.to_string())),
+            (
+                "WORKER_CONTAINERS".into(),
+                Some(s.shape.containers.to_string()),
+            ),
+        ];
         if !honoured {
             // not this stack's (a user's shell, another project): none of it applies
-            c.env_remove("COMPOSE_FILE").env_remove("COMPOSE_PROFILES");
+            env.push(("COMPOSE_FILE".into(), None));
+            env.push(("COMPOSE_PROFILES".into(), None));
         }
-        c.args(args)
-            .env("PRODUCT_PATH", &s.product)
-            .env("WORKERS", s.workers.to_string())
-            .stdin(Stdio::null());
-        c
-    }
-
-    /// `docker compose <args>`: its standard output, or its standard error as the error.
-    pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
+        let all = first
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .chain(args.iter().map(|a| a.to_string()))
+            .collect();
         let out = self
-            .compose_command()
-            .args(args)
-            .output()
+            .runner
+            .run(all, env)
             .await
             .map_err(|e| format!("docker compose: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        if out.success {
+            Ok(out.stdout)
         } else {
             Err(format!(
                 "docker compose {}: {}",
                 args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
+                out.stderr.trim()
             ))
         }
     }
@@ -299,19 +416,32 @@ impl Deployed {
     }
 
     async fn inspect(&self, id: &str, format: &str) -> Result<String, String> {
-        let out = tokio::process::Command::new("docker")
-            .args(["inspect", "--format", format, id])
-            .output()
+        let args = ["inspect", "--format", format, id]
+            .map(String::from)
+            .to_vec();
+        let out = self
+            .runner
+            .run(args, vec![])
             .await
             .map_err(|e| format!("docker inspect: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        if out.success {
+            Ok(out.stdout.trim().to_string())
         } else {
-            Err(format!(
-                "docker inspect {id}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            Err(format!("docker inspect {id}: {}", out.stderr.trim()))
         }
+    }
+
+    /// `services`' containers, stopped ones included.
+    async fn containers(&self, services: &[&str]) -> Result<Vec<Container>, String> {
+        let mut args = vec!["ps", "-a", "--format", "json"];
+        args.extend(services);
+        parse_ps(&self.compose(&args).await?)
+    }
+
+    /// A container's environment.
+    async fn env_of(&self, id: &str) -> Result<Vec<String>, String> {
+        let json = self.inspect(id, "{{json .Config.Env}}").await?;
+        serde_json::from_str(&json).map_err(|e| format!("{id}'s environment: {e}"))
     }
 
     /// The image ID a service's container runs.
@@ -320,11 +450,12 @@ impl Deployed {
         self.inspect(&id, "{{.Image}}").await
     }
 
-    /// A service's container environment.
+    /// A service's container environment (its first container's).
     pub async fn container_env(&self, service: &str) -> Result<Vec<String>, String> {
         let id = self.container(service).await?;
-        let json = self.inspect(&id, "{{json .Config.Env}}").await?;
-        serde_json::from_str(&json).map_err(|e| format!("{service}'s environment: {e}"))
+        self.env_of(&id)
+            .await
+            .map_err(|e| format!("{service}: {e}"))
     }
 
     /// The setting `name` in `service`'s container is `want`, or an error naming both.
@@ -351,20 +482,80 @@ impl Deployed {
         Ok(())
     }
 
-    /// Runs the ledger with `workers` intake workers: recreated if it runs with others.
-    pub async fn ensure_workers(&self, workers: u32) -> Result<(), String> {
-        self.ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .workers = workers;
-        let env = self.container_env("ledger").await?;
-        if env_value(&env, "WORKERS") == Some(workers.to_string().as_str()) {
-            return Ok(());
+    /// Runs `shape`: `docker compose up -d --no-deps worker` with its `WORKERS` and
+    /// `WORKER_CONTAINERS` (never a bare `up -d`, which would run the one-shot `migrate` and
+    /// `init` again), then waits until every worker container is healthy (all its connections
+    /// open) and checks the shape ([`Deployed::check_shape`]).
+    pub async fn apply_shape(&self, shape: WorkerShape) -> Result<(), String> {
+        self.ledger.lock().unwrap_or_else(|p| p.into_inner()).shape = shape;
+        self.compose(&["up", "-d", "--no-deps", "worker"]).await?;
+        self.wait_services_healthy(&["worker"]).await?;
+        self.check_shape(shape.workers, shape.containers).await
+    }
+
+    /// The running `worker` containers are `worker_containers`, each with `WORKERS` set to
+    /// `workers`; otherwise an error naming the difference.
+    pub async fn check_shape(&self, workers: u32, worker_containers: u32) -> Result<(), String> {
+        let running: Vec<Container> = self
+            .containers(&["worker"])
+            .await?
+            .into_iter()
+            .filter(|c| c.service == "worker" && c.state == "running")
+            .collect();
+        if running.len() != worker_containers as usize {
+            return Err(format!(
+                "the stack runs {} worker container(s), not {worker_containers}",
+                running.len()
+            ));
         }
-        self.compose(&["up", "-d", "--no-deps", "ledger"]).await?;
-        self.wait_healthy().await?;
-        self.check_env("ledger", "WORKERS", &workers.to_string())
-            .await
+        for c in &running {
+            let env = self.env_of(&c.id).await?;
+            let found = env_value(&env, "WORKERS");
+            if found != Some(workers.to_string().as_str()) {
+                return Err(format!(
+                    "worker container {} runs with WORKERS={}, not {workers}",
+                    c.id,
+                    found.unwrap_or("(unset)")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every running container of `services` healthy, and each service with at least one
+    /// (`worker` with exactly its shape's count), within [`HEALTH_LIMIT`].
+    async fn wait_services_healthy(&self, services: &[&str]) -> Result<(), String> {
+        let want = self.worker_containers() as usize;
+        let start = Instant::now();
+        loop {
+            let listed = self.containers(services).await?;
+            let mut waiting = vec![];
+            for s in services {
+                let running: Vec<&Container> = listed
+                    .iter()
+                    .filter(|c| c.service == *s && c.state == "running")
+                    .collect();
+                let count_ok = if *s == "worker" {
+                    running.len() == want
+                } else {
+                    !running.is_empty()
+                };
+                if !count_ok || running.iter().any(|c| c.health != "healthy") {
+                    waiting.push(*s);
+                }
+            }
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            if start.elapsed() > HEALTH_LIMIT {
+                return Err(format!(
+                    "not healthy within {} s: {}",
+                    HEALTH_LIMIT.as_secs(),
+                    waiting.join(", ")
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     /// Notes each consumer's Docker restart count: a run counts its own restarts.
@@ -388,23 +579,6 @@ impl Deployed {
                 .insert(name.to_string(), n);
         }
         Ok(())
-    }
-
-    async fn wait_healthy(&self) -> Result<(), String> {
-        let url = format!("{}/health", self.intake_url());
-        let http = reqwest::Client::new();
-        let start = Instant::now();
-        loop {
-            if let Ok(r) = http.get(&url).timeout(Duration::from_secs(3)).send().await {
-                if r.status() == 200 {
-                    return Ok(());
-                }
-            }
-            if start.elapsed() > HEALTH_LIMIT {
-                return Err(format!("the ledger is not healthy at {url}"));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
     }
 
     /// The connector and its task run and the replication slot is active.
@@ -444,8 +618,8 @@ impl Deployed {
         }
     }
 
-    /// `docker compose down -v` and `up -d`, then the ledger healthy and `init` exited 0
-    /// (`POST /stack/reset`). The products the harness wrote are removed.
+    /// `docker compose down -v` and `up -d`, then `migrate` and `init` exited 0 and `api`
+    /// healthy (`POST /stack/reset`). The products the harness wrote are removed.
     pub async fn reset(&self, progress: &ResetProgress) -> Result<(), String> {
         progress.step("docker compose down -v");
         self.compose(&["down", "-v", "--remove-orphans"]).await?;
@@ -456,34 +630,41 @@ impl Deployed {
         }
         progress.step("docker compose up -d");
         self.compose(&["up", "-d"]).await?;
-        progress.step("waiting for the ledger's health and init's exit");
+        progress.step("waiting for migrate's and init's exit and api's health");
         self.wait_ready().await
     }
 
-    /// The ledger healthy and `init` exited 0.
+    /// `migrate` and `init` exited 0, and `api` healthy.
     pub async fn wait_ready(&self) -> Result<(), String> {
+        for one_shot in ["migrate", "init"] {
+            self.wait_exited_ok(one_shot).await?;
+        }
+        self.wait_services_healthy(&["api"]).await
+    }
+
+    /// A one-shot service's container exited 0, within [`HEALTH_LIMIT`].
+    async fn wait_exited_ok(&self, service: &str) -> Result<(), String> {
         let start = Instant::now();
         loop {
-            if let Ok(id) = self.container("init").await {
+            if let Ok(id) = self.container(service).await {
                 let s = self
                     .inspect(&id, "{{.State.Status}} {{.State.ExitCode}}")
                     .await?;
                 match s.split_once(' ') {
-                    Some(("exited", "0")) => break,
+                    Some(("exited", "0")) => return Ok(()),
                     Some(("exited", code)) => {
                         return Err(format!(
-                            "init exited with code {code}: see `docker compose logs init`"
+                            "{service} exited with code {code}: see `docker compose logs {service}`"
                         ));
                     }
                     _ => {}
                 }
             }
             if start.elapsed() > HEALTH_LIMIT {
-                return Err("init did not finish".into());
+                return Err(format!("{service} did not finish"));
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        self.wait_healthy().await
     }
 
     fn clear_products(&self) -> Result<(), String> {
@@ -513,18 +694,35 @@ impl Deployed {
                 .unwrap_or_else(|p| p.into_inner())
                 .product = path;
         }
-        if graceful {
-            self.compose(&["stop", "-t", "30", "ledger"]).await?;
-        } else {
-            self.compose(&["kill", "ledger"]).await?;
-        }
-        self.compose(&["up", "-d", "--no-deps", "ledger"]).await?;
-        self.wait_healthy().await?;
+        // `stop` waits each service's own stop_grace_period (compose.yaml)
+        let first = if graceful { "stop" } else { "kill" };
+        let mut args = vec![first];
+        args.extend(LEDGER_SERVICES);
+        self.compose(&args).await?;
+        let mut args = vec!["up", "-d", "--no-deps"];
+        args.extend(LEDGER_SERVICES);
+        self.compose(&args).await?;
+        self.wait_services_healthy(&LEDGER_SERVICES).await?;
+        // every ledger container runs the new product: no two products at once
         let s = self.ledger_settings();
-        self.check_env("ledger", "PRODUCT_PATH", &s.product).await?;
-        // the run's workers, checked after each restart (a difference stops the run)
-        self.check_env("ledger", "WORKERS", &s.workers.to_string())
-            .await
+        for c in self.containers(&LEDGER_SERVICES).await? {
+            if c.state != "running" {
+                continue;
+            }
+            let env = self.env_of(&c.id).await?;
+            let found = env_value(&env, "PRODUCT_PATH");
+            if found != Some(s.product.as_str()) {
+                return Err(format!(
+                    "{} container {} runs with PRODUCT_PATH={}, not {}",
+                    c.service,
+                    c.id,
+                    found.unwrap_or("(unset)"),
+                    s.product
+                ));
+            }
+        }
+        // the run's worker shape, checked after each restart (a difference stops the run)
+        self.check_shape(s.shape.workers, s.shape.containers).await
     }
 
     async fn restart_service(&self, name: &str) -> Result<(), String> {
@@ -877,8 +1075,8 @@ mod tests {
             "127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094"
         );
         assert_eq!(net.brokers(), "kafka-1:9092,kafka-2:9092,kafka-3:9092");
-        assert_eq!(net.intake_url(), "http://ledger:8080");
-        assert_eq!(net.operator_url(), "http://ledger:8081");
+        assert_eq!(net.intake_url(), "http://api:8080");
+        assert_eq!(net.operator_url(), "http://api:8081");
         assert_eq!(host.intake_url(), "http://127.0.0.1:18080");
         assert_eq!(
             net.admin_db_url(),
@@ -921,6 +1119,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compose_ps_json_is_read_in_either_form() {
+        let one = r#"{"ID":"w1","Service":"worker","State":"running","Health":"healthy"}"#;
+        let two = r#"{"ID":"w2","Service":"worker","State":"exited","Health":""}"#;
+        let want = vec![
+            Container {
+                id: "w1".into(),
+                service: "worker".into(),
+                state: "running".into(),
+                health: "healthy".into(),
+            },
+            Container {
+                id: "w2".into(),
+                service: "worker".into(),
+                state: "exited".into(),
+                health: String::new(),
+            },
+        ];
+        assert_eq!(parse_ps(&format!("{one}\n{two}\n")).unwrap(), want);
+        assert_eq!(parse_ps(&format!("[{one},{two}]")).unwrap(), want);
+        assert_eq!(parse_ps("").unwrap(), vec![]);
+        assert!(parse_ps("nope").is_err());
     }
 
     #[test]

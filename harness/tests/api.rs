@@ -12,7 +12,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures::future::BoxFuture;
 use harness::api::{self, Access};
-use harness::control::{Backend, Phase, ResetProgress, Run, RunControl, RunState, Summary};
+use harness::control::{
+    Backend, Phase, ResetProgress, Run, RunControl, RunState, Summary, WorkerShape,
+};
 use harness::measure::now_ms;
 use harness::profile::{Profile, StackKind};
 use harness::verify::{Check, Finding};
@@ -29,8 +31,8 @@ struct Fake {
     kind: StackKind,
     not_fresh: Mutex<Vec<String>>,
     release: AtomicBool,
-    /// The profile and workers the last run was given.
-    given: Mutex<Option<(Profile, u32)>>,
+    /// The profile and worker shape the last run was given.
+    given: Mutex<Option<(Profile, WorkerShape)>>,
     reset_gate: AtomicBool,
 }
 
@@ -67,10 +69,10 @@ impl Backend for Fake {
     fn execute(
         self: Arc<Self>,
         profile: Profile,
-        workers: u32,
+        shape: WorkerShape,
         run: Arc<Run>,
     ) -> BoxFuture<'static, Result<Summary, String>> {
-        *self.given.lock().unwrap() = Some((profile.clone(), workers));
+        *self.given.lock().unwrap() = Some((profile.clone(), shape));
         Box::pin(async move {
             run.set(RunState::Running);
             run.set_day(profile.first_day);
@@ -374,15 +376,23 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
     let id = v["run_id"].as_str().unwrap().to_string();
     a.until(&id, "running").await;
     // the overrides reach the run's effective parameters
-    let (profile, workers) = a.fake.given.lock().unwrap().clone().unwrap();
+    let (profile, shape) = a.fake.given.lock().unwrap().clone().unwrap();
     assert_eq!(
         (
             profile.seed,
             profile.accounts,
             profile.commands_per_day,
-            workers
+            shape
         ),
-        (7, 50, 3, 8)
+        (
+            7,
+            50,
+            3,
+            WorkerShape {
+                workers: 8,
+                containers: 1
+            }
+        )
     );
     a.fake.release.store(true, Ordering::SeqCst);
     let st = a.until(&id, "passed").await;
@@ -395,7 +405,8 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
     assert_eq!(
         r["params"],
         json!({
-            "profile": "ci", "seed": 7, "workers": 8, "accounts": 50, "commands_per_day": 3,
+            "profile": "ci", "seed": 7, "workers": 8, "worker_containers": 1,
+            "workers_total": 8, "accounts": 50, "commands_per_day": 3,
             "shape": { "open": { "rate": 250.0 } }
         })
     );
@@ -1026,4 +1037,95 @@ async fn without_a_ui_directory_only_the_api_is_served() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(send(&app, get_own("/profiles")).await.0, StatusCode::OK);
+}
+
+/// Plan 11: the worker shape. `worker_containers` is 1–8, and the total of workers
+/// (`workers` × `worker_containers`) at most 128.
+#[tokio::test]
+async fn a_worker_shape_out_of_range_is_refused() {
+    let a = api(StackKind::Deployed);
+    for o in [
+        json!({ "worker_containers": 0 }),
+        json!({ "worker_containers": 9 }),
+        json!({ "workers": 64, "worker_containers": 3 }),
+        json!({ "workers": 17, "worker_containers": 8 }),
+    ] {
+        let (s, v) = a
+            .post("/runs", json!({ "profile": "smoke", "overrides": o }))
+            .await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_override"),
+            "{o}"
+        );
+        assert!(v["message"].is_string(), "{v}");
+    }
+    let (_, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke", "overrides": { "workers": 64, "worker_containers": 3 } }),
+        )
+        .await;
+    let m = v["message"].as_str().unwrap();
+    assert!(m.contains("192") && m.contains("128"), "{m}");
+}
+
+#[tokio::test]
+async fn a_deployed_runs_params_carry_its_worker_shape() {
+    let a = api(StackKind::Deployed);
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke", "overrides": { "workers": 32, "worker_containers": 4 } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.until(&id, "running").await;
+    let (_, shape) = a.fake.given.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        shape,
+        WorkerShape {
+            workers: 32,
+            containers: 4
+        }
+    );
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+    let (s, r) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["params"]["workers"], 32);
+    assert_eq!(r["params"]["worker_containers"], 4);
+    assert_eq!(r["params"]["workers_total"], 128);
+}
+
+#[tokio::test]
+async fn a_local_stack_runs_one_worker_container_only() {
+    let a = api(StackKind::Local);
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "worker_containers": 2 } }),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::BAD_REQUEST, "bad_override"),
+        "{v}"
+    );
+    assert!(
+        v["message"].as_str().unwrap().contains("worker_containers"),
+        "{v}"
+    );
+    // one is the local stack's shape: accepted
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "worker_containers": 1 } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
 }

@@ -69,14 +69,16 @@ up:
 	else \
 		echo "docker compose -f deploy/stack/compose.yaml --profile load up -d $(UP_FLAGS)"; $(COMPOSE) --profile load up -d $(UP_FLAGS); \
 	fi
-	@echo "waiting for the ledger's health and init's exit"
-	@i=0; until [ "$$($(COMPOSE) ps -a --format '{{.State}} {{.ExitCode}}' init)" = "exited 0" ]; do \
-		case "$$($(COMPOSE) ps -a --format '{{.State}}' init)" in exited) \
-			echo "init failed: docker compose -f deploy/stack/compose.yaml logs init"; exit 1;; esac; \
-		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "init did not finish"; exit 1; }; sleep 1; \
+	@echo "waiting for migrate's and init's exit and api's health"
+	@for one in migrate init; do \
+		i=0; until [ "$$($(COMPOSE) ps -a --format '{{.State}} {{.ExitCode}}' $$one)" = "exited 0" ]; do \
+			case "$$($(COMPOSE) ps -a --format '{{.State}}' $$one)" in exited) \
+				echo "$$one failed: docker compose -f deploy/stack/compose.yaml logs $$one"; exit 1;; esac; \
+			i=$$((i + 1)); [ $$i -lt 300 ] || { echo "$$one did not finish"; exit 1; }; sleep 1; \
+		done; \
 	done
-	@i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q ledger) 2>/dev/null)" = healthy ]; do \
-		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "the ledger is not healthy"; exit 1; }; sleep 1; \
+	@i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q api) 2>/dev/null)" = healthy ]; do \
+		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "api is not healthy"; exit 1; }; sleep 1; \
 	done
 	@mkdir -p runs
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
@@ -100,7 +102,8 @@ up:
 	fi
 
 # The stack with the `metrics` profile (deploy/stack/METRICS.md), and `load` unless HOST_LOAD=1:
-# run after `make up` (or instead of it); the ledger and consumers restart with their /metrics.
+# run after `make up` (or instead of it); the ledger's roles and the consumers restart with their
+# /metrics.
 metrics:
 	@if [ "$(HOST_LOAD)" = 1 ]; then with_load=0; else with_load=1; fi; \
 	env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
@@ -118,9 +121,9 @@ down:
 	@if [ -f "$(PIDFILE)" ]; then kill "$$(cat "$(PIDFILE)")" 2>/dev/null || true; rm -f "$(PIDFILE)"; fi
 	$(COMPOSE) --profile load down -v --remove-orphans
 
-# preflight, smoke and soak need a stack: its ledger running
+# preflight, smoke and soak need a stack: its ledger's api running
 stack-up:
-	@[ -n "$$($(COMPOSE) ps --status running -q ledger 2>/dev/null)" ] || \
+	@[ -n "$$($(COMPOSE) ps --status running -q api 2>/dev/null)" ] || \
 		{ echo "the stack is not up: run \`make up\` first"; exit 1; }
 
 preflight: stack-up
@@ -144,8 +147,9 @@ soak: stack-up preflight
 		$(IMAGE_LOAD) run harness/profiles/soak.toml; \
 	fi
 
+# the image, built through the service that carries its `build:` (api)
 build:
-	$(COMPOSE) build ledger
+	$(COMPOSE) build api
 
 clean:
 	scripts/docker-cleanup.sh --force

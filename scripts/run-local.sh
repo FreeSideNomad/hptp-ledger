@@ -305,20 +305,22 @@ main() {
     say "starting the stack and its load service"
     stack up -d --no-build
 
-    say "waiting for the ledger and the stack's one-shot init"
-    i=0
-    until [ "$(stack ps -a --format '{{.State}} {{.ExitCode}}' init)" = "exited 0" ]; do
-        case "$(stack ps -a --format '{{.State}}' init)" in
-        exited) fail "init failed; see: docker compose -f $STACK_FILE logs init" ;;
-        esac
-        i=$((i + 1))
-        [ "$i" -lt 300 ] || fail "init did not finish in 300 s; see: docker compose -f $STACK_FILE logs init"
-        sleep 1
+    say "waiting for the ledger's migrations, the stack's one-shot init and the ledger's api"
+    for one in migrate init; do
+        i=0
+        until [ "$(stack ps -a --format '{{.State}} {{.ExitCode}}' "$one")" = "exited 0" ]; do
+            case "$(stack ps -a --format '{{.State}}' "$one")" in
+            exited) fail "$one failed; see: docker compose -f $STACK_FILE logs $one" ;;
+            esac
+            i=$((i + 1))
+            [ "$i" -lt 300 ] || fail "$one did not finish in 300 s; see: docker compose -f $STACK_FILE logs $one"
+            sleep 1
+        done
     done
     i=0
-    until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q ledger)" 2>/dev/null)" = healthy ]; do
+    until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q api)" 2>/dev/null)" = healthy ]; do
         i=$((i + 1))
-        [ "$i" -lt 300 ] || fail "the ledger is not healthy after 300 s; see: docker compose -f $STACK_FILE logs ledger"
+        [ "$i" -lt 300 ] || fail "api is not healthy after 300 s; see: docker compose -f $STACK_FILE logs api"
         sleep 1
     done
 
