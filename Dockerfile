@@ -4,6 +4,11 @@
 # second context:
 #   docker build --build-context engine=../transaction-rules-0.2 -t hptp-ledger .
 # No HEALTHCHECK: each compose service has its own (the consumers serve no /health).
+# The docker CLI and its compose plugin, for the `load` service (hptp-load serve on the
+# deployed stack drives `docker compose` through the host's socket): static binaries from
+# Docker's official CLI image, pinned by digest (the index: BuildKit picks the build's arch).
+FROM docker:28.5.1-cli@sha256:9190b0613792e658a7783cf14b2d5ace5941bb68ede7276922ea36ee457d76ad AS docker-cli
+
 FROM rust:1.85-bookworm AS build
 # the workspace's path dependency is ../transaction-rules-0.2: only what its build reads
 # (its manifest, its sources, and GUIDE.md, which its docs include), not its target directory
@@ -28,6 +33,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /usr/local/bin/hptp /usr/local/bin/hptp-ledger /usr/local/bin/hptp-archiver \
      /usr/local/bin/hptp-gl /usr/local/bin/hptp-readstore /usr/local/bin/hptp-recon \
      /usr/local/bin/hptp-load /usr/local/bin/
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose \
+     /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY products /app/products
 WORKDIR /app
 ENV PRODUCT_PATH=/app/products/everyday_savings.v2.json \

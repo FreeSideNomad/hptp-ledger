@@ -1188,11 +1188,16 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `git -C dir args`: its output, or `None` when git is missing (the image has none), the
+/// directory is not a clone, or git fails. `safe.directory=*`: a clone mounted into a container
+/// belongs to another user.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
-        .arg("-C")
+        .args(["-c", "safe.directory=*", "-C"])
         .arg(dir)
         .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
     out.status
@@ -1200,16 +1205,20 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The git commits of hptp-ledger, transaction-rules (beside it) and the harness's own tree,
-/// as built; null where not found.
+/// The git commits of hptp-ledger (`HPTP_REPO_DIR`, else the tree built from), transaction-rules
+/// (beside it) and the harness's own tree; null where not found, git missing (the image) included.
 pub fn commits() -> Value {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    commits_at(&crate::stack::repo_dir())
+}
+
+/// [`commits`] of the repository at `repo`.
+pub fn commits_at(repo: &Path) -> Value {
     let rules = repo.join("../transaction-rules-0.2");
     json!({
-        "hptp_ledger": git(&repo, &["rev-parse", "HEAD"]),
-        "hptp_ledger_dirty": git(&repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+        "hptp_ledger": git(repo, &["rev-parse", "HEAD"]),
+        "hptp_ledger_dirty": git(repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
         "transaction_rules": git(&rules, &["rev-parse", "HEAD"]),
-        "harness_tree": git(&repo, &["rev-parse", "HEAD:harness"]),
+        "harness_tree": git(repo, &["rev-parse", "HEAD:harness"]),
     })
 }
 
@@ -1464,6 +1473,28 @@ pub async fn drive_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_commits_are_null_outside_a_clone() {
+        let dir = std::env::temp_dir().join(format!("commits-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = commits_at(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for k in ["hptp_ledger", "hptp_ledger_dirty", "harness_tree"] {
+            assert!(c[k].is_null(), "{k}: {c}");
+        }
+        // a directory that does not exist: null too, never an error
+        assert!(commits_at(Path::new("/nonexistent/hptp-ledger"))["hptp_ledger"].is_null());
+    }
+
+    #[test]
+    fn the_commits_of_this_clone_are_found() {
+        let c = commits_at(&crate::stack::repo_dir_from(None));
+        assert!(
+            c["hptp_ledger"].as_str().is_some_and(|h| h.len() == 40),
+            "{c}"
+        );
+    }
 
     #[test]
     fn the_scrape_interval_is_read_from_the_configuration() {

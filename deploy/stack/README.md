@@ -12,25 +12,45 @@ The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throug
 | `ledger` | `hptp all`: the ledger service, on the simulated clock | 18080 (commands), 18081 (operator) |
 | `init` | one-shot, once the ledger has migrated: the repair role `ledger_repair` and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
 | `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
+| `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
 
-The platform services run the image `ghcr.io/freesidenomad/hptp-ledger:latest`, built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up`.
+The platform services and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest`, built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
+
+## The `load` service
+
+`load` runs the harness from the image, so the stack and its runs need only Docker:
+- **The Docker socket.** It mounts `/var/run/docker.sock` and drives the stack with `docker compose` (faults: `kill`, `stop`, `up -d --no-deps`; `POST /stack/reset`: `down -v`, `up -d`). That is full control of the host's Docker: acceptable for a local test stack only. It runs as root, because the socket belongs to root (`root:root 660` in Docker Desktop's VM, `root:docker` on Linux), so on Linux the files it writes in `runs/` and `products/` here belong to root.
+- **The clone at its own path.** `HPTP_REPO_DIR` (the Makefile and `scripts/run-local.sh` set it to the clone) is mounted at that same path, and is the container's working directory: compose, run inside the container, hands the stack's relative bind mounts to the Docker daemon as host paths. The profiles, the products and this directory are read from it, and runs are written to its `runs/`.
+- **The stack's network.** `HPTP_STACK_NETWORK=1`: the harness reaches `kafka-N:9092`, `postgres:5432`, `ledger:8080` and `:8081`, `connect:8083`, `minio:9000` and `mongodb:27017` rather than the 127.0.0.1 ports (the default, for `hptp-load` on the host).
+- **Its address.** It listens on `0.0.0.0:8090` inside its container (`--allow-remote`), published on `127.0.0.1:8090` only. The port is the same inside and out (`LOAD_PORT` in `.env`): the API refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`.
+- **A profile, so a reset leaves it running.** It is in the compose profile `load`: `make up` starts it with `--profile load`, while the harness's own `down -v` and `up -d` name no profile and so leave it running (compose reports the stack's network as still in use, keeps it, and `up -d` joins it again). `make down` removes it with the rest.
 
 ## Starting and stopping
 
 From the repository root:
 
 ```bash
-make up          # docker compose up -d --build, wait for the ledger and init, then
-                 # hptp-load serve --stack deployed on 127.0.0.1:8090 (pid in runs/)
+make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
+                 # exists), wait for init, the ledger and load: the control API on 127.0.0.1:8090
 make preflight   # the brokers' settings, and the topic events once it exists
-make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (a few minutes)
+make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (about 5 minutes)
 make soak        # the same with soak.toml: 1,000 accounts, every fault, over half an hour
-make down        # the control API stopped, then docker compose down -v
+make down        # docker compose --profile load down -v
 ```
 
-Without make: `docker compose -f deploy/stack/compose.yaml up -d`, then `cargo run --release -p harness --bin hptp-load -- run harness/profiles/smoke.toml`.
+`make preflight`, `smoke` and `soak` run `hptp-load` from the image, in a one-off container of the `load` service (`docker compose --profile load run --rm --no-deps --entrypoint hptp-load load ...`). With `HOST_LOAD=1` they, and the control API of `make up`, run `hptp-load` on the host instead (built with cargo; the stack's 127.0.0.1 ports).
 
-**One run per stack.** The simulated clock never moves back and a run's data stays in the stores, so a run needs a fresh stack: `make down` then `make up`, or `POST /stack/reset` on the control API (`docker compose down -v`, `up -d`). A run refuses a stack whose clock is set, which has a transit, or whose archive is not empty.
+Without make, from the repository root:
+
+```bash
+export HPTP_REPO_DIR=$PWD
+docker compose -f deploy/stack/compose.yaml --profile load up -d
+docker compose -f deploy/stack/compose.yaml --profile load run --rm --no-deps \
+    --entrypoint hptp-load load run harness/profiles/smoke.toml
+docker compose -f deploy/stack/compose.yaml --profile load down -v
+```
+
+**One run per stack.** The simulated clock never moves back and a run's data stays in the stores, so a run needs a fresh stack: `make down` then `make up`, or `POST /stack/reset` on the control API (`docker compose down -v`, `up -d`, leaving `load` running). A run refuses a stack whose clock is set, which has a transit, or whose archive is not empty.
 
 ## Settings
 
@@ -41,6 +61,8 @@ Without make: `docker compose -f deploy/stack/compose.yaml up -d`, then `cargo r
 The ledger's `PRODUCT_PATH` also comes from the environment: the harness sets it when it restarts the ledger with another product. `make` pins it to the default product (a `PRODUCT_PATH` in the caller's shell is ignored); `make up STACK_PRODUCT_PATH=/app/products/<file>` starts the ledger with another. The repository's `products/` is mounted read-only at `/app/products`; `products/` here, where the harness writes the poisoned product of the day-end failure, at `/app/stack-products`.
 
 A shell variable of the same name overrides `.env`, for compose and for `hptp-load` alike.
+
+`hptp-load` itself reads two more: `HPTP_REPO_DIR`, the clone its profiles (`harness/profiles`), products (`products/`), this directory and its git commits are read from (default: the tree it was built from; `HPTP_STACK_DIR` still overrides this directory alone); and `HPTP_STACK_NETWORK=1`, which reaches the stack on its network rather than its 127.0.0.1 ports (and requires `HPTP_REPO_DIR`). Where git is missing, as in the image, a run's commits are null.
 
 ## Preflight
 

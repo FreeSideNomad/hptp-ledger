@@ -1,10 +1,12 @@
 # The deployed stack for the load harness (plan 10 spec, "The two stacks"): three KRaft
 # brokers, Kafka Connect, PostgreSQL with pgmq, MinIO, MongoDB, a one-shot init, and the ledger
-# service and its four consumers from one image (`hptp <role>`). Every port is on 127.0.0.1.
+# service and its four consumers from one image (`hptp <role>`), and in the profile `load` the
+# load harness's control API from that image too. Every port is on 127.0.0.1.
 #
-#   make up                      # or: docker compose -f deploy/stack/compose.yaml up -d
-#   make preflight smoke
-#   make down                    # docker compose ... down -v: the next run needs a new stack
+#   make up                      # the stack and `load` (or: HPTP_REPO_DIR=$PWD docker compose
+#                                #   -f deploy/stack/compose.yaml --profile load up -d)
+#   make preflight smoke         # hptp-load in the image, on the stack's network
+#   make down                    # ... --profile load down -v: the next run needs a new stack
 #
 # Settings shared by the containers are in .env beside this file; `GL_FIRST_DAY` there is the
 # profile's first day. `PRODUCT_PATH` (the ledger's) and `WORKERS` come from the environment:
@@ -299,6 +301,51 @@ services:
       AWS_ACCESS_KEY_ID: ${MINIO_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
       AWS_REGION: us-east-1
+
+  # The load harness's control API, `hptp-load serve --stack deployed`, from the same image, in
+  # the compose profile `load`: `make up` starts it (`--profile load`); a plain `up`/`down`
+  # leaves it alone, so the harness's own `POST /stack/reset` (`down -v`, `up -d`, run from
+  # inside this container) recreates the stack without stopping itself. `make down` removes it.
+  #
+  # It drives the stack with `docker compose` through the host's Docker socket: FULL CONTROL OF
+  # THE HOST'S DOCKER, acceptable for a local test stack only. It runs as root because the
+  # socket is root's (`root:root 660` on Docker Desktop, `root:docker` on Linux).
+  #
+  # The clone is mounted at its own host path (HPTP_REPO_DIR, which `make up` sets): compose,
+  # run in here, hands the stack's relative bind mounts to the Docker host as host paths. Runs
+  # are written to the clone's runs/. Inside the network the harness reaches kafka-N:9092,
+  # postgres:5432, ledger:8080/8081, connect:8083, minio:9000, mongodb:27017
+  # (HPTP_STACK_NETWORK=1). It listens on 0.0.0.0 in here (--allow-remote), published on
+  # 127.0.0.1 only, on the same port inside and out (its Host check names the port).
+  load:
+    image: ghcr.io/freesidenomad/hptp-ledger:latest
+    pull_policy: never
+    profiles: ["load"]
+    command:
+      - load
+      - --stack
+      - deployed
+      - --addr
+      - 0.0.0.0:${LOAD_PORT:-8090}
+      - --allow-remote
+    user: root
+    restart: "no"
+    depends_on:
+      <<: *after-init
+    working_dir: ${HPTP_REPO_DIR:-/hptp-repo-dir-unset}
+    environment:
+      HPTP_REPO_DIR: ${HPTP_REPO_DIR:-}
+      HPTP_STACK_NETWORK: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ../..:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}
+    ports: ["127.0.0.1:${LOAD_PORT:-8090}:${LOAD_PORT:-8090}"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'curl -fsS -H "Host: 127.0.0.1:${LOAD_PORT:-8090}" http://127.0.0.1:${LOAD_PORT:-8090}/profiles >/dev/null'
+      interval: 2s
+      retries: 30
 
 volumes:
   pgdata:

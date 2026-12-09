@@ -16,7 +16,7 @@
 //! `--allow-remote` is given: the API has no authentication.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,7 +97,7 @@ impl Args {
 }
 
 fn default_profiles() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles")
+    harness::stack::profiles_dir()
 }
 
 fn line(state: RunState, s: &Snapshot) -> String {

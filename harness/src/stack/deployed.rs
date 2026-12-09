@@ -38,14 +38,66 @@ const HEALTH_LIMIT: Duration = Duration::from_secs(180);
 /// A consumer restarted by Docker this many times during a run has stopped (a crash loop).
 const RESTART_LOOP: i64 = 5;
 
-/// The stack's directory: `HPTP_STACK_DIR`, or the repository's `deploy/stack`.
+/// Each address the harness reaches: its `.env` setting (the port on 127.0.0.1, from the host),
+/// and the service and port inside the stack's network (compose.yaml's container ports; Kafka's
+/// listener `DOCKER`).
+pub const ADDRESSES: [(&str, &str, u16); 9] = [
+    ("LEDGER_PORT", "ledger", 8080),
+    ("OPERATOR_PORT", "ledger", 8081),
+    ("POSTGRES_PORT", "postgres", 5432),
+    ("KAFKA_1_PORT", "kafka-1", 9092),
+    ("KAFKA_2_PORT", "kafka-2", 9092),
+    ("KAFKA_3_PORT", "kafka-3", 9092),
+    ("CONNECT_PORT", "connect", 8083),
+    ("MINIO_PORT", "minio", 9000),
+    ("MONGODB_PORT", "mongodb", 27017),
+];
+
+/// How the harness reaches the stack: from the host on its 127.0.0.1 ports (the default), or
+/// from a container on the stack's network (`HPTP_STACK_NETWORK=1`: the `load` service).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Host,
+    Network,
+}
+
+impl Reach {
+    /// `HPTP_STACK_NETWORK`: `1` or `true` is [`Reach::Network`]; unset, empty or `0` the host.
+    pub fn from_var(var: Option<&str>) -> Result<Reach, String> {
+        match var.map(str::trim) {
+            None | Some("" | "0" | "false") => Ok(Reach::Host),
+            Some("1" | "true") => Ok(Reach::Network),
+            Some(v) => Err(format!("HPTP_STACK_NETWORK={v}: 1 or 0")),
+        }
+    }
+
+    fn from_env() -> Result<Reach, String> {
+        Reach::from_var(std::env::var("HPTP_STACK_NETWORK").ok().as_deref())
+    }
+}
+
+/// The address of `setting` (one of [`ADDRESSES`]): `127.0.0.1:<its .env port>` from the host,
+/// `<service>:<port>` on the stack's network.
+pub fn address(reach: Reach, settings: &BTreeMap<String, String>, setting: &str) -> String {
+    match reach {
+        Reach::Host => format!(
+            "127.0.0.1:{}",
+            settings.get(setting).map_or("", |p| p.as_str())
+        ),
+        Reach::Network => ADDRESSES
+            .iter()
+            .find(|(s, ..)| *s == setting)
+            .map(|(_, service, port)| format!("{service}:{port}"))
+            .unwrap_or_else(|| panic!("{setting} is not an address")),
+    }
+}
+
+/// The stack's directory: `HPTP_STACK_DIR`, or the repository's `deploy/stack` (see
+/// [`super::repo_dir`]).
 pub fn stack_dir() -> PathBuf {
     std::env::var_os("HPTP_STACK_DIR")
         .filter(|d| !d.is_empty())
-        .map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/stack"),
-            PathBuf::from,
-        )
+        .map_or_else(|| super::repo_dir().join("deploy/stack"), PathBuf::from)
 }
 
 /// `KEY=VALUE` lines; `#` comments and blank lines skipped, quotes around a value removed.
@@ -128,6 +180,7 @@ struct LedgerSettings {
 
 pub struct Deployed {
     dir: PathBuf,
+    reach: Reach,
     settings: BTreeMap<String, String>,
     ledger: Mutex<LedgerSettings>,
     /// Each consumer's Docker restart count when the run began.
@@ -135,12 +188,24 @@ pub struct Deployed {
 }
 
 impl Deployed {
-    /// The stack of [`stack_dir`], as its `.env` describes it. Nothing is started.
+    /// The stack of [`stack_dir`], as its `.env` describes it, reached as `HPTP_STACK_NETWORK`
+    /// says. Nothing is started.
     pub fn open() -> Result<Deployed, String> {
-        Deployed::at(stack_dir())
+        let reach = Reach::from_env()?;
+        if reach == Reach::Network && std::env::var_os("HPTP_REPO_DIR").is_none_or(|d| d.is_empty())
+        {
+            // compose resolves the stack's bind mounts on the Docker host: the clone must be
+            // mounted at its host path, and HPTP_REPO_DIR must name it
+            return Err(
+                "HPTP_STACK_NETWORK=1 needs HPTP_REPO_DIR: the clone's path on the \
+                        Docker host, mounted at the same path in this container"
+                    .into(),
+            );
+        }
+        Deployed::at(stack_dir(), reach)
     }
 
-    pub fn at(dir: PathBuf) -> Result<Deployed, String> {
+    pub fn at(dir: PathBuf, reach: Reach) -> Result<Deployed, String> {
         let env = dir.join(".env");
         let text = std::fs::read_to_string(&env).map_err(|e| format!("{}: {e}", env.display()))?;
         let mut settings = parse_env(&text);
@@ -155,6 +220,7 @@ impl Deployed {
         };
         Ok(Deployed {
             dir,
+            reach,
             settings,
             ledger: Mutex::new(LedgerSettings {
                 product: DEFAULT_PRODUCT.into(),
@@ -171,11 +237,9 @@ impl Deployed {
             .ok_or_else(|| format!("{name} is not set in {}", self.dir.join(".env").display()))
     }
 
-    fn local(&self, port: &str) -> String {
-        format!(
-            "127.0.0.1:{}",
-            self.settings.get(port).map_or("", |p| p.as_str())
-        )
+    /// Where one of [`ADDRESSES`] is, from where the harness runs.
+    fn local(&self, setting: &str) -> String {
+        address(self.reach, &self.settings, setting)
     }
 
     /// The ledger's intake workers as the next compose call sets them.
@@ -434,7 +498,7 @@ impl Deployed {
         graceful: bool,
     ) -> Result<(), String> {
         if let Some(p) = product {
-            let repo_products = Path::new(env!("CARGO_MANIFEST_DIR")).join("../products");
+            let repo_products = super::repo_products();
             let path = container_path(p, &repo_products, &self.products_dir())?;
             self.ledger
                 .lock()
@@ -682,7 +746,7 @@ mod tests {
 
     #[test]
     fn the_stacks_env_file_sets_what_the_harness_reads() {
-        let d = Deployed::at(stack_dir()).expect("deploy/stack/.env");
+        let d = Deployed::at(stack_dir(), Reach::Host).expect("deploy/stack/.env");
         for name in [
             "GL_FIRST_DAY",
             "POSTGRES_USER",
@@ -707,6 +771,68 @@ mod tests {
         }
         assert_eq!(d.brokers().split(',').count(), 3);
         assert!(d.intake_url().starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn the_stack_is_reached_on_its_host_ports_or_on_its_network() {
+        assert_eq!(Reach::from_var(None), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("")), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("0")), Ok(Reach::Host));
+        assert_eq!(Reach::from_var(Some("1")), Ok(Reach::Network));
+        assert_eq!(Reach::from_var(Some("true")), Ok(Reach::Network));
+        assert!(Reach::from_var(Some("yes")).is_err());
+
+        let host = Deployed::at(stack_dir(), Reach::Host).unwrap();
+        let net = Deployed::at(stack_dir(), Reach::Network).unwrap();
+        assert_eq!(
+            host.brokers(),
+            "127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094"
+        );
+        assert_eq!(net.brokers(), "kafka-1:9092,kafka-2:9092,kafka-3:9092");
+        assert_eq!(net.intake_url(), "http://ledger:8080");
+        assert_eq!(net.operator_url(), "http://ledger:8081");
+        assert_eq!(host.intake_url(), "http://127.0.0.1:18080");
+        assert_eq!(
+            net.admin_db_url(),
+            "postgres://postgres:postgres@postgres:5432/ledger"
+        );
+        assert_eq!(
+            net.repair_db_url(),
+            "postgres://ledger_repair:repair@postgres:5432/ledger"
+        );
+        assert_eq!(
+            net.gl_db_url(),
+            "postgres://postgres:postgres@postgres:5432/gl"
+        );
+        assert!(net.mongo().uri.contains("@mongodb:27017/"));
+        assert!(net.mongo().reader_uri.contains("@mongodb:27017/"));
+        assert_eq!(net.local("CONNECT_PORT"), "connect:8083");
+        assert_eq!(net.local("MINIO_PORT"), "minio:9000");
+        // the products are the same files either way
+        assert_eq!(net.products_dir(), host.products_dir());
+    }
+
+    #[test]
+    fn the_network_addresses_are_compose_yamls_container_ports() {
+        let compose = std::fs::read_to_string(stack_dir().join("compose.yaml")).unwrap();
+        for (setting, service, port) in ADDRESSES {
+            if let Some(n) = service.strip_prefix("kafka-") {
+                // the brokers' listener for the stack's network, advertised as kafka-N:9092
+                assert!(
+                    compose.contains(&format!("DOCKER://kafka-{n}:{port}")),
+                    "{service}:{port}"
+                );
+                assert!(
+                    compose.contains(&format!("${{{setting}}}:9094")),
+                    "{setting}"
+                );
+            } else {
+                assert!(
+                    compose.contains(&format!("\"127.0.0.1:${{{setting}}}:{port}\"")),
+                    "{setting} -> {service}:{port}"
+                );
+            }
+        }
     }
 
     #[test]

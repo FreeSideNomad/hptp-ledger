@@ -16,7 +16,16 @@ To run the whole stack on a Mac, you need Docker Desktop (with Compose) and git:
 curl -fsSL https://raw.githubusercontent.com/FreeSideNomad/hptp-ledger/main/scripts/run-local.sh | bash
 ```
 
-It clones `~/hptp-ledger` (or updates it), pulls the latest image, starts the stack and prints its URLs. It builds nothing, so you don't need Rust. To stop the stack, run `make down` in `~/hptp-ledger`.
+It clones `~/hptp-ledger` (or updates it), pulls the latest image, starts the stack and the load harness's control API (`http://127.0.0.1:8090`), checks the stack's Kafka settings and prints its URLs. Everything runs from the image: it builds nothing, so you don't need Rust or the transaction-rules engine. Then, in `~/hptp-ledger`:
+
+```bash
+make smoke      # the smoke profile, from the image (about 5 minutes)
+make down       # stop and remove the stack
+```
+
+`HPTP_SMOKE=1` makes the script run the smoke profile itself.
+
+The control API runs in the stack's `load` service, which mounts `/var/run/docker.sock`: it restarts services and resets the stack itself, so it has full control of this machine's Docker. That is acceptable for a local test stack only; don't run it on a shared host.
 
 The one-liner works once the load-harness work (plan 10) is merged to `main` and the image workflow has published the new `ghcr.io/freesidenomad/hptp-ledger:latest`. [`scripts/run-local.sh`](scripts/run-local.sh) lists its settings, for example `HPTP_DIR` and `HPTP_REF`.
 
@@ -74,17 +83,20 @@ The image holds every binary behind one entry point, `hptp <role>`: `all` is the
 
 ## Load testing
 
-The load harness (`harness/`, binary `hptp-load`) drives the whole platform through simulated days and checks every output against a reference model. Its `ci` profile runs on containers it starts itself, as part of `cargo test`. The longer profiles run on the deployed stack in `deploy/stack`, through the `Makefile`:
+The load harness (`harness/`, binary `hptp-load`) drives the whole platform through simulated days and checks every output against a reference model. Its `ci` profile runs on containers it starts itself, as part of `cargo test`. The longer profiles run on the deployed stack in `deploy/stack`, through the `Makefile`, with `hptp-load` from the image: only Docker is needed.
 
 ```bash
 make up         # the stack (three Kafka brokers, Debezium, PostgreSQL, MinIO, MongoDB,
-                # the service and its consumers), then the control API on 127.0.0.1:8090
-make smoke      # preflight, then the smoke profile (a few minutes, no faults)
+                # the service and its consumers) and its `load` service, the control API
+                # on 127.0.0.1:8090
+make smoke      # preflight, then the smoke profile (about 5 minutes, no faults)
 make soak       # the soak profile: every fault, over half an hour
 make down       # everything removed: each run needs a new stack
 ```
 
-`make help` lists the targets. [`deploy/stack/README.md`](deploy/stack/README.md) describes the stack, its settings and how to run `hptp-load` against it.
+`make up` builds the image only when `../transaction-rules-0.2` is beside the clone, and otherwise uses the pulled one. `make smoke`, `make soak` and `make preflight` run `hptp-load` in a one-off container of the `load` service on the stack's network; the runs are written to `runs/`. `HOST_LOAD=1` runs `hptp-load` on this machine instead (built with cargo; see Building). `make help` lists the targets.
+
+The `load` service mounts `/var/run/docker.sock` (and the clone, at its own path) because the harness drives the stack with `docker compose`: kills and restarts for faults, `down -v` and `up -d` for `POST /stack/reset`. That is full control of the host's Docker, acceptable for a local test stack only. [`deploy/stack/README.md`](deploy/stack/README.md) describes the stack, its settings and how to run `hptp-load` against it.
 
 ## Design
 

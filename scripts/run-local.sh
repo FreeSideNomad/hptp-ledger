@@ -4,10 +4,15 @@
 #   curl -fsSL https://raw.githubusercontent.com/FreeSideNomad/hptp-ledger/main/scripts/run-local.sh | bash
 #
 # It clones the repository into $HPTP_DIR (default ~/hptp-ledger), or fast-forwards a clean
-# clone, pulls the published images, starts the stack without building anything, waits for
-# it, checks its Kafka settings, and prints where it runs. Safe to run again. Runs under sh,
-# bash and zsh. Stop the stack with `make down` (or `docker compose -f deploy/stack/compose.yaml
-# down -v`) in $HPTP_DIR.
+# clone, pulls the published images, starts the stack and its `load` service (the load
+# harness's control API) without building anything, waits for them, checks the stack's Kafka
+# settings, and prints where it runs. Only Docker (with Compose) and git are needed: the
+# harness runs from the image. Safe to run again. Runs under sh, bash and zsh. Stop the stack
+# with `make down` (or `docker compose -f deploy/stack/compose.yaml --profile load down -v`)
+# in $HPTP_DIR.
+#
+# The `load` service mounts /var/run/docker.sock: it restarts and resets the stack itself, so
+# it has full control of this machine's Docker. Acceptable for a local test stack only.
 #
 # Settings (environment):
 #   HPTP_DIR            the clone                    (default ~/hptp-ledger)
@@ -15,7 +20,7 @@
 #   HPTP_REF            the branch                   (default main)
 #   HPTP_PULL_TIMEOUT   seconds allowed per image pull (default 600)
 #   HPTP_PULL_PLATFORM  0: use the hptp-ledger image already on this machine, don't pull it
-#   HPTP_SERVE          0: don't start the control API even when cargo is installed
+#   HPTP_SMOKE          1: run the smoke profile once the stack is up (about 5 minutes)
 #
 # This script never changes Docker's own configuration.
 
@@ -26,7 +31,7 @@ HPTP_REPO=${HPTP_REPO:-https://github.com/FreeSideNomad/hptp-ledger.git}
 HPTP_REF=${HPTP_REF:-main}
 HPTP_PULL_TIMEOUT=${HPTP_PULL_TIMEOUT:-600}
 HPTP_PULL_PLATFORM=${HPTP_PULL_PLATFORM:-1}
-HPTP_SERVE=${HPTP_SERVE:-1}
+HPTP_SMOKE=${HPTP_SMOKE:-0}
 PLATFORM_IMAGE=ghcr.io/freesidenomad/hptp-ledger:latest
 STACK_FILE=deploy/stack/compose.yaml
 STACK_PRODUCT_PATH=/app/products/everyday_savings.v2.json
@@ -34,8 +39,14 @@ STACK_PRODUCT_PATH=/app/products/everyday_savings.v2.json
 say() { printf '==> %s\n' "$*"; }
 fail() { printf 'run-local: %s\n' "$*" >&2; exit 1; }
 
-# `docker compose` for the stack, with the ledger's product pinned as the Makefile pins it
-stack() { env PRODUCT_PATH="$STACK_PRODUCT_PATH" docker compose -f "$STACK_FILE" "$@"; }
+# `docker compose` for the stack and its `load` service, with the ledger's product pinned and
+# the clone named as the Makefile does (the `load` container mounts it at this same path)
+stack() {
+    env PRODUCT_PATH="$STACK_PRODUCT_PATH" HPTP_REPO_DIR="$HPTP_DIR" \
+        docker compose -f "$STACK_FILE" --profile load "$@"
+}
+# hptp-load in a one-off container of the `load` service, on the stack's network
+load() { stack run --rm --no-deps --entrypoint hptp-load load "$@"; }
 
 # Run a command for at most $1 seconds (macOS has no `timeout`); 124 when it was stopped.
 with_limit() {
@@ -99,6 +110,8 @@ else
     git clone --quiet --branch "$HPTP_REF" "$HPTP_REPO" "$HPTP_DIR"
     cd "$HPTP_DIR"
 fi
+# the clone's absolute path: the `load` container mounts it at the same path
+HPTP_DIR=$(pwd -P)
 [ -f "$STACK_FILE" ] || fail "$HPTP_DIR has no $STACK_FILE: this version of hptp-ledger has no local stack yet"
 
 # ---- 3. the images (each pull with a time limit), then the stack, without building
@@ -123,7 +136,7 @@ printf '%s\n' "$images" | while read -r image; do
     fi
 done
 
-say "starting the stack"
+say "starting the stack and its load service"
 stack up -d --no-build
 
 say "waiting for the ledger and the stack's one-shot init"
@@ -143,20 +156,16 @@ until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q led
     sleep 1
 done
 
+i=0
+until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q load)")" = healthy ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "the load service is not healthy after 60 s; see: docker compose -f $STACK_FILE --profile load logs load"
+    sleep 1
+done
+
 # ---- 4. preflight, from the image, on the stack's own network
 say "preflight: the Kafka broker and topic settings"
-docker run --rm --network hptp-stack_default --entrypoint hptp-load "$PLATFORM_IMAGE" \
-    preflight --brokers kafka-1:9092,kafka-2:9092,kafka-3:9092 || fail "preflight found differences (above)"
-
-# The control API (hptp-load serve) runs on this machine: it drives docker compose itself.
-control=""
-# Building it needs cargo and the transaction-rules engine beside the clone (see README.md).
-if [ "$HPTP_SERVE" != 0 ] && command -v cargo >/dev/null 2>&1 && command -v make >/dev/null 2>&1 \
-    && [ -d ../transaction-rules-0.2 ]; then
-    say "starting the control API (builds hptp-load with cargo the first time)"
-    make up UP_FLAGS=--no-build >/dev/null
-    control="http://127.0.0.1:8090"
-fi
+load preflight || fail "preflight found differences (above)"
 
 # ---- 5. where it runs
 port() { sed -n "s/^$1=//p" deploy/stack/.env; }
@@ -164,11 +173,12 @@ echo
 say "the stack is up"
 echo "    ledger command API   http://127.0.0.1:$(port LEDGER_PORT)"
 echo "    ledger operator API  http://127.0.0.1:$(port OPERATOR_PORT)"
-if [ -n "$control" ]; then
-    echo "    load control API     $control   (make smoke runs the smoke profile)"
-else
-    echo "    load control API     not started: it needs Rust and the transaction-rules engine"
-    echo "                         (README.md, Building); then run 'make up UP_FLAGS=--no-build' in $HPTP_DIR"
-fi
+echo "    load control API     http://127.0.0.1:$(port LOAD_PORT)   (GET /stack, POST /runs)"
 echo
+echo "Run the smoke profile (about 5 minutes; one run per stack):  cd $HPTP_DIR && make smoke"
 echo "Stop it with:  cd $HPTP_DIR && make down"
+if [ "$HPTP_SMOKE" = 1 ]; then
+    echo
+    say "the smoke profile (about 5 minutes)"
+    load run harness/profiles/smoke.toml || fail "the smoke run did not pass (above; results in $HPTP_DIR/runs)"
+fi
