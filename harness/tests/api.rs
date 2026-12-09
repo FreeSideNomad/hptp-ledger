@@ -735,8 +735,8 @@ async fn the_current_run_is_listed_with_the_past_ones_newest_first() {
     let first = a.start().await;
     a.control.stop(&first).unwrap();
     a.until(&first, "stopped").await;
-    // a later start second, so the ids differ by time
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // started within the same second: the list is ordered by `started_at`, which keeps
+    // sub-second time, and the id takes a suffix
     let second = a.start().await;
     a.until(&second, "running").await;
     let (s, list) = a.get("/runs").await;

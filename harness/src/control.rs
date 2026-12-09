@@ -796,8 +796,14 @@ impl RunControl {
         let (profile, params) = overrides.apply(profile, seed, backend.default_workers());
         if let Some(a) = overrides.accounts {
             // the fault schedule must still find its cohorts among the accounts
-            crate::faults::Schedule::from(&profile, &crate::generate::Generator::new(&profile))
-                .map_err(|e| ControlError::BadOverride(format!("accounts {a}: {e}")))?;
+            // (generating the plans is CPU work: off the runtime's threads)
+            let p = profile.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::faults::Schedule::from(&p, &crate::generate::Generator::new(&p)).map(|_| ())
+            })
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))?
+            .map_err(|e| ControlError::BadOverride(format!("accounts {a}: {e}")))?;
         }
         let started = Timestamp::now();
         let run_id = self.new_id(started, &profile.name);

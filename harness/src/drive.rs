@@ -1365,14 +1365,17 @@ impl Driver {
         kills: &[(Kill, When)],
     ) -> Result<(), DriveError> {
         // openings, then the ids of those accepted, from `account_opened`
-        // open loop: a fixed arrival schedule from the intake's start
-        *self.arrivals.lock().expect("the arrivals") = match self.profile.load {
-            Load::Open { rate } => Some(Arrivals::new(Instant::now(), rate)),
-            Load::Closed { .. } => None,
-        };
+        // open loop: the openings' own arrival schedule, from the intake's start
+        self.schedule_arrivals();
         let r = self.intake_steps(control, day, kills).await;
         *self.arrivals.lock().expect("the arrivals") = None;
         r
+    }
+
+    /// Open loop: a fresh arrival schedule from now (closed loop: none).
+    fn schedule_arrivals(&self) {
+        *self.arrivals.lock().expect("the arrivals") =
+            Arrivals::for_load(&self.profile.load, Instant::now());
     }
 
     async fn intake_steps(
@@ -1431,8 +1434,10 @@ impl Driver {
             }
         }
 
-        // each account's commands in order, many accounts at once
+        // each account's commands in order, many accounts at once, on their own schedule from
+        // now: the wait for the openings' ids is not counted against them
         control.set_phase(Phase::Intake);
+        self.schedule_arrivals();
         let mut directed: BTreeMap<u32, Vec<Planned>> = BTreeMap::new();
         for d in self.generator.directed(day) {
             directed.entry(d.account).or_default().extend(d.commands);
@@ -1798,6 +1803,14 @@ pub struct Arrivals {
 }
 
 impl Arrivals {
+    /// The schedule of a phase starting at `start`: open loop only.
+    pub fn for_load(load: &Load, start: Instant) -> Option<Arrivals> {
+        match load {
+            Load::Open { rate } => Some(Arrivals::new(start, *rate)),
+            Load::Closed { .. } => None,
+        }
+    }
+
     pub fn new(start: Instant, rate: f64) -> Arrivals {
         Arrivals {
             next: start,
@@ -1875,6 +1888,21 @@ mod tests {
         // the schedule does not move to now: the third slot is t + 20 ms
         assert_eq!(a.take(), t + ms(20));
         assert_eq!(latency(t + ms(30), t + ms(20)), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_commands_first_slot_is_their_phases_start_not_the_intakes() {
+        let load = Load::Open { rate: 100.0 };
+        let intake = Instant::now();
+        let mut openings = Arrivals::for_load(&load, intake).unwrap();
+        assert_eq!(openings.take(), intake);
+        assert_eq!(openings.take(), intake + Duration::from_millis(10));
+        // the openings' ids took 3 s: the commands' schedule starts then
+        let commands_start = intake + Duration::from_secs(3);
+        let mut commands = Arrivals::for_load(&load, commands_start).unwrap();
+        assert_eq!(commands.take(), commands_start);
+        assert_eq!(commands.take(), commands_start + Duration::from_millis(10));
+        assert!(Arrivals::for_load(&Load::Closed { c: 4 }, intake).is_none());
     }
 
     #[test]
