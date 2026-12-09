@@ -217,7 +217,9 @@ fn product_names() -> BTreeMap<String, Value> {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !file.ends_with(".json") || file == "names.json" {
+        // `names.json` is this guard's own record; `gl-rules.json` is the GL's posting rules
+        // (plan 10), not a product.
+        if !file.ends_with(".json") || file == "names.json" || file == "gl-rules.json" {
             continue;
         }
         let p: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
