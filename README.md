@@ -27,7 +27,11 @@ The ledger is the source of truth. Each consumer detects when it has fallen out 
 
 ## Building
 
-This repository needs version 0.2 of the [transaction-rules](https://github.com/FreeSideNomad/transaction-rules) engine checked out beside it as `../transaction-rules-0.2`. Version 0.2 is not yet published, so for now the workspace builds only where that checkout exists.
+This repository needs version 0.2 of the [transaction-rules](https://github.com/FreeSideNomad/transaction-rules) engine checked out beside it as `../transaction-rules-0.2`, on its `engine-0.2` branch:
+
+```bash
+git clone -b engine-0.2 https://github.com/FreeSideNomad/transaction-rules.git ../transaction-rules-0.2
+```
 
 You also need Rust 1.85 or later and Docker.
 
