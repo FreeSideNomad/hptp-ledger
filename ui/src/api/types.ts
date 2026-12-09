@@ -118,11 +118,20 @@ export interface Results {
     accept_p99_ms: number | null; publish_p99_ms: number | null; ordinary_roll_s: number | null;
   };
   published_per_s: Series;
-  // also written (control.rs `finish`), not read by the UI: run_id, status, profile, stack,
-  // commits, criteria, performance, figures (with negative_publish_latencies and notes since
-  // 3c7bfe5), sent, accepted, faults, findings, error, snapshot, notes
+  /** The error that ended a run (a string, e.g. an opening that failed); `null` when it ended
+   *  without one (a run can fail its checks with `null`). Seen in the recording of plan 10 ce57557. */
+  error?: string | null;
+  // also written (control.rs `finish`), not read by the UI: see RESULTS_IGNORED_KEYS
   [key: string]: unknown;
 }
+
+/** The keys of results.json beyond the ones `Results` types, as the harness writes them
+ *  (control.rs `finish`; checked against a recording of ce57557 in test/recording.test.tsx).
+ *  `stack` is `{kind, limits}` with `limits` a string ("none") when no limits are set;
+ *  `commits` fields are `null` when unknown; `figures` has `judged`, `notes`,
+ *  `negative_publish_latencies`, `published_by_type`, `rejection_share`. */
+export const RESULTS_IGNORED_KEYS: readonly string[] = ["accepted", "commits", "criteria", "error", "faults",
+  "figures", "findings", "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status"];
 
 /** `run_id` comes with `run_active` only (3c7bfe5): the run not ended. */
 export interface ApiError { error: string; message: string; run_id?: string }

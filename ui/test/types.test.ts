@@ -3,8 +3,7 @@ import * as t from "../src/api/types";
 import { fixture } from "./fixtures";
 
 // results.json fields the UI does not read (control.rs `finish`): accepted and ignored
-const RESULTS_IGNORED = ["accepted", "commits", "criteria", "error", "faults", "figures", "findings",
-  "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status"];
+const RESULTS_IGNORED = [...t.RESULTS_IGNORED_KEYS];
 
 // One entry per route of plan 10's table (and of asks 1-4): fixture file, guard.
 const cases: Array<[string, string, (v: unknown) => boolean]> = [
