@@ -73,5 +73,21 @@ export function intakeSeries(series: Series): Array<[number, number]> {
 
 /** Colours of the selected runs, in selection order (the demo's palette). */
 export const SEL_COLORS = ["#00e5ff", "#ff2fd0", "#a6ff00", "#ffc400", "#b388ff", "#ff6b3d"] as const;
+/** The one colour function: keyed on the run's index in the full `selected` list. */
+export const selColor = (index: number): string => SEL_COLORS[index % SEL_COLORS.length]!;
+
+const shapeText = (shape: Results["params"]["shape"]): string => {
+  const s = shape as { closed?: { c: number }; open?: { rate: number } };
+  return s.closed ? `closed ${s.closed.c}` : s.open ? `open ${s.open.rate}/s` : JSON.stringify(shape);
+};
+
+/** Reader-facing name of a comparable group: the parts of comparableKey, in words. */
+export function groupLabel(run: Comparable, axis: Axis): string {
+  const p = run.params;
+  const metrics = `metrics ${run.metrics.on ? "on" : "off"}`;
+  return (axis === "workers"
+    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics]
+    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics]).join(" · ");
+}
 /** Colour of a dot that is in no selection: its group's. */
 export const GROUP_COLORS = ["#6f78c8", "#c88f6f", "#6fc8a2", "#c86fb0", "#a2c86f"] as const;

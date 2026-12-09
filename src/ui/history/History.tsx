@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { historyStore, useHistory } from "../../store/history";
-import { METRICS, comparableKey, hasCompareFields, metricDef } from "./groups";
+import { METRICS, comparableKey, groupLabel, hasCompareFields, metricDef } from "./groups";
 import type { ScatterPoint } from "./ScatterChart";
 import { ScatterChart } from "./ScatterChart";
 import { RunTable } from "./RunTable";
@@ -33,7 +33,7 @@ export function History() {
   const settled = shown.filter((r) => !isEnded(r.state) || results[r.run_id] || failed[r.run_id]);
   const leftOut = settled.length - charted.length;
   const points = (axis: "workers" | "volume"): ScatterPoint[] => charted.map(({ id, res }) => ({
-    id, label: id, group: comparableKey(res, axis),
+    id, label: id, group: comparableKey(res, axis), groupLabel: groupLabel(res, axis),
     x: axis === "workers" ? res.params.workers : res.ledger_rows_end,
     y: res.headline[def.key],
   }));
@@ -55,7 +55,7 @@ export function History() {
         {profiles.map((p) => pill(p, p === profile, () => historyStore.getState().setFilter("profile", p)))}
         <button type="button" className="pill" onClick={() => selected.forEach(select)}>clear selection</button>
       </div>
-      {leftOut > 0 && <p className="mono-muted">{leftOut} runs left out (no comparison fields)</p>}
+      {leftOut > 0 && <p className="mono-muted">{leftOut} {leftOut === 1 ? "run" : "runs"} left out (no comparison fields)</p>}
       <div className="cards">
         <ScatterChart title={`${def.label} against workers`} xLabel="workers" yLabel={def.label} xScale="log2"
           points={points("workers")} format={def.format} selected={selected} onSelect={select} />

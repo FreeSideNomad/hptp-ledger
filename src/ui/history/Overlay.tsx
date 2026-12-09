@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { MAX_SELECTED, useHistory } from "../../store/history";
-import { SEL_COLORS, hasCompareFields, intakeSeries } from "./groups";
+import { hasCompareFields, intakeSeries, selColor } from "./groups";
 import { fmt } from "../live/format";
 
 const axis = { stroke: "#9a9fcc", grid: { stroke: "#23234a", width: 1 }, ticks: { stroke: "#23234a" } };
@@ -22,6 +22,7 @@ export function Overlay() {
   const selected = useHistory((s) => s.selected).slice(0, MAX_SELECTED);
   const results = useHistory((s) => s.results);
   const ids = selected.filter((id) => hasCompareFields(results[id]));
+  const colorOf = (id: string) => selColor(selected.indexOf(id));
   const key = ids.join(",");
   const data = useMemo(
     () => overlayData(ids.map((id) => intakeSeries(results[id]!.published_per_s))),
@@ -42,7 +43,7 @@ export function Overlay() {
       cursor: { show: false },
       scales: { x: { time: false }, y: { range: (_u, _min, max) => [0, Math.max(10, max * 1.1)] } },
       axes: [{ ...axis }, { ...axis, size: 56, values: (_u, v) => v.map((x) => fmt(x)) }],
-      series: [{}, ...ids.map((id, i) => ({ label: id, stroke: SEL_COLORS[i % SEL_COLORS.length]!, width: 1.6, spanGaps: false }))],
+      series: [{}, ...ids.map((id) => ({ label: id, stroke: colorOf(id), width: 1.6, spanGaps: false }))],
     }, latest.current as uPlot.AlignedData, host.current);
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
       if (host.current && plot.current) plot.current.setSize({ width: host.current.clientWidth || 600, height: 180 });
@@ -59,7 +60,9 @@ export function Overlay() {
         ? <div className="empty">select runs in the table or on a chart</div>
         : <div ref={host} role="img" aria-label="published per second of the selected runs over seconds of intake" />}
       <div className="legend-row">
-        {ids.map((id, i) => <span key={id} style={{ color: SEL_COLORS[i % SEL_COLORS.length] }}>━ {id}</span>)}
+        {selected.map((id) => ids.includes(id)
+          ? <span key={id} style={{ color: colorOf(id) }}>━ {id}</span>
+          : <span key={id} style={{ color: colorOf(id), opacity: 0.6 }}>{id} · no series</span>)}
       </div>
       <div className="mono-muted">Barriers and idle days (more than 30 s of zero) are left out.</div>
     </section>

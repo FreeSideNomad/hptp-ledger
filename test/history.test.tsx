@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { Results, RunListItem } from "../src/api/types";
 import { harness } from "../src/api/harness";
 import { createHistoryStore, historyStore } from "../src/store/history";
-import { comparableKey, intakeSeries } from "../src/ui/history/groups";
+import { comparableKey, intakeSeries, selColor } from "../src/ui/history/groups";
 import { fixture } from "./fixtures";
 
 const uplotCalls: Array<{ opts: any; data: any[][] }> = [];
@@ -159,7 +159,7 @@ describe("History", () => {
       results: { "run-a": mk({ workers: 2 }), "run-b": mk({ workers: 4 }), "run-old": { params: { profile: "smoke" } } as unknown as Results },
     });
     render(<History />);
-    expect(screen.getByText("1 runs left out (no comparison fields)")).toBeTruthy();
+    expect(screen.getByText("1 run left out (no comparison fields)")).toBeTruthy();
     const dots = screen.getAllByRole("button", { name: /^run-a/ });
     expect(dots).toHaveLength(2); // one per chart
     expect(screen.queryAllByRole("button", { name: /^run-old/ })).toHaveLength(0);
@@ -167,6 +167,20 @@ describe("History", () => {
     expect((screen.getByRole("checkbox", { name: /run-a/ }) as HTMLInputElement).checked).toBe(true);
     fireEvent.click(screen.getByRole("checkbox", { name: /run-b/ }));
     expect(historyStore.getState().selected).toEqual(["run-a", "run-b"]);
+  });
+  test("the left-out count is singular for one run and plural for more", () => {
+    const old = { params: { profile: "smoke" } } as unknown as Results;
+    historyStore.setState({ runs: [item("run-a"), item("o1"), item("o2")], results: { "run-a": mk({}), o1: old, o2: old } });
+    render(<History />);
+    expect(screen.getByText("2 runs left out (no comparison fields)")).toBeTruthy();
+  });
+  test("a scatter legend names each line by its comparable group", () => {
+    historyStore.setState({
+      runs: [item("a"), item("b")],
+      results: { a: mk({ workers: 2, accounts: 1_000_000 }), b: mk({ workers: 8, accounts: 1_000_000 }) },
+    });
+    render(<History />);
+    expect(screen.getAllByText(/smoke · 1\.00M acc · k20 · closed 16 · metrics on/).length).toBe(1);
   });
   test("the metric pills change the charted metric", () => {
     historyStore.setState({ runs: [item("run-a")], results: { "run-a": mk({}) } });
@@ -194,6 +208,17 @@ describe("Overlay", () => {
     historyStore.setState({ runs: ids.map((i) => item(i)), results: Object.fromEntries(ids.map((i) => [i, mk({})])), selected: ids });
     render(<Overlay />);
     expect(uplotCalls.at(-1)!.data).toHaveLength(7);
+  });
+  test("colours follow the index in the full selection; a run without compare fields is listed as no series", () => {
+    historyStore.setState({
+      runs: [item("a"), item("old"), item("c")],
+      results: { a: mk({}), old: { params: { profile: "smoke" } } as unknown as Results, c: mk({}) },
+      selected: ["a", "old", "c"],
+    });
+    render(<Overlay />);
+    const strokes = uplotCalls.at(-1)!.opts.series.slice(1).map((x: any) => x.stroke);
+    expect(strokes).toEqual([selColor(0), selColor(2)]);
+    expect(screen.getByText(/old · no series/)).toBeTruthy();
   });
   test("nothing selected says so", () => {
     render(<Overlay />);

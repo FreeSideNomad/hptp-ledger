@@ -12,6 +12,9 @@ const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--
 const W = 1240;
 const CONSUMER_X = [20, 270, 520, 770, 1020];
 
+/** Height of a store node from its row count: padding, title and sub line, rows, and the "metrics off" line. */
+const storeH = (rows: number) => 18 + 36 + rows * 18 + 20;
+
 const lagColor = (n: number | null) => (n !== null && n > 50000 ? T.magenta : n !== null && n > 5000 ? T.amber : T.lime);
 const isNull = (...s: Samples[]) => s.every((x) => !x);
 
@@ -23,7 +26,7 @@ export function Diagram() {
   const workers = workerIds(v);
   const rows = Math.max(1, Math.ceil(workers.length / 4));
   const dy = (rows - 1) * 80;
-  const H = 760 + dy;
+  const H = 640 + dy + storeH(4) + 20;
 
   const acceptedRate = snap ? lastValue(snap.throughput.accepted_per_s) : null;
   const publishedRate = snap ? lastValue(snap.throughput.published_per_s) : null;
@@ -145,20 +148,20 @@ export function Diagram() {
           <Row k="unexpected" v={snap ? fmt(snap.findings.unexpected) : DASH} color={snap && snap.findings.unexpected > 0 ? T.magenta : undefined} bold />
         </Node>
 
-        <Node name="MinIO archive bucket" title="MinIO" sub="archive bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[0]!, y: storeY, w: 200, h: 94 }} off={off("archiver.objects", "archiver.bytes")}>
+        <Node name="MinIO archive bucket" title="MinIO" sub="archive bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[0]!, y: storeY, w: 200, h: storeH(2) }} off={off("archiver.objects", "archiver.bytes")}>
           <Row k="objects" v={val("archiver.objects", fmt)} />
           <Row k="bytes" v={val("archiver.bytes", fmtBytes)} />
         </Node>
-        <Node name="GL schema + bucket" title="GL" sub="schema gl + GL bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[1]!, y: storeY, w: 200, h: 94 }} off={off("gl.lines", "gl.manifests")}>
+        <Node name="GL schema + bucket" title="GL" sub="schema gl + GL bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[1]!, y: storeY, w: 200, h: storeH(2) }} off={off("gl.lines", "gl.manifests")}>
           <Row k="gl.line rows" v={val("gl.lines", fmt)} />
           <Row k="manifests" v={val("gl.manifests", fmt)} />
         </Node>
-        <Node name="MongoDB" title="MongoDB" sub="readstore" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[2]!, y: storeY, w: 200, h: 112 }} off={off("readstore.writes")}>
+        <Node name="MongoDB" title="MongoDB" sub="readstore" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[2]!, y: storeY, w: 200, h: storeH(4) }} off={off("readstore.writes")}>
           {["accounts", "postings", "rejections", "position_history"].map((c) => (
             <Row key={c} k={c} v={q("readstore.writes") ? fmt(writes.get(c) ?? 0) : DASH} />
           ))}
         </Node>
-        <Node name="reports bucket" title="reports" sub="reports bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[3]!, y: storeY, w: 200, h: 94 }} off={off("recon.reports", "recon.checks")}>
+        <Node name="reports bucket" title="reports" sub="reports bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[3]!, y: storeY, w: 200, h: storeH(2) }} off={off("recon.reports", "recon.checks")}>
           <Row k="reports" v={val("recon.reports", fmt)} />
           <Row k="checks" v={val("recon.checks", fmt)} />
         </Node>

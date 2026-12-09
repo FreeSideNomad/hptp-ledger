@@ -1,7 +1,7 @@
 import { DASH, fmt, fmtMs, fmtRate, fmtSeconds } from "../live/format";
 import { MAX_SELECTED } from "../../store/history";
 import { useHistory } from "../../store/history";
-import { SEL_COLORS, hasCompareFields } from "./groups";
+import { hasCompareFields, selColor } from "./groups";
 
 /** One row per run of GET /runs, joined with the cached results; runs without the ask 3 fields show dashes. */
 export function RunTable() {
@@ -24,7 +24,7 @@ export function RunTable() {
             const res = results[r.run_id];
             const ok = hasCompareFields(res) ? res : null;
             const si = selected.indexOf(r.run_id);
-            const color = si >= 0 ? SEL_COLORS[si % SEL_COLORS.length] : undefined;
+            const color = si >= 0 ? selColor(si) : undefined;
             return (
               <tr key={r.run_id} className={si >= 0 ? "sel" : undefined}>
                 <td className="l">

@@ -43,7 +43,7 @@ a { color: var(--cyan); }
 .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: var(--font-mono); }
 .kpi .label { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-muted); }
 .kpi .value { font-size: 24px; font-weight: 700; margin-top: 4px; text-shadow: 0 0 10px currentColor; }
-.kpi .src { font-size: 10.5px; color: var(--text-muted); }
+.kpi .src { font-size: 10.5px; color: var(--text-muted); overflow-wrap: anywhere; word-break: break-word; }
 
 .live-body { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
 .panel-slot { flex: 1 1 280px; max-width: 340px; }
@@ -111,6 +111,7 @@ a { color: var(--cyan); }
 .pill { font-family: var(--font-mono); font-size: 12px; border-radius: 8px; padding: 8px 11px; min-height: 36px; cursor: pointer; border: 1px solid #2a2a55; background: var(--panel); color: var(--text-main); }
 .pill[aria-pressed="true"] { color: var(--text-cyan); border-color: var(--cyan); box-shadow: 0 0 10px #00e5ff55; }
 .history .cards { margin-top: 0; }
+.history .chart-card { flex: none; }
 .scatter { flex: 1 1 520px; min-width: 0; }
 .plot { position: relative; height: 300px; margin: 18px 8px 40px 64px; border-left: 1px solid #2a2a55; border-bottom: 1px solid #2a2a55; }
 .plot .grid { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--bar-bg); }

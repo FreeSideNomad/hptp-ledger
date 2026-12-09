@@ -1,7 +1,7 @@
-import { SEL_COLORS, GROUP_COLORS } from "./groups";
+import { GROUP_COLORS, selColor } from "./groups";
 import { fmt } from "../live/format";
 
-export interface ScatterPoint { id: string; label: string; x: number; y: number; group: string }
+export interface ScatterPoint { id: string; label: string; x: number; y: number; group: string; groupLabel?: string }
 
 export interface ScatterProps {
   title: string;
@@ -35,8 +35,9 @@ export function ScatterChart(p: ScatterProps) {
   const gColor = (g: string) => GROUP_COLORS[(groupIdx.get(g) ?? 0) % GROUP_COLORS.length]!;
 
   const xTicks = p.xScale === "log2"
-    ? [...new Set(xs)].sort((a, b) => a - b).map((x) => ({ x, label: fmt(x) }))
-    : [0, 0.25, 0.5, 0.75, 1].map((f) => ({ x: f * (hi / 1), label: fmt(f * hi) }));
+    ? [...new Set(xs)].sort((a, b) => a - b).map((x) => ({ pct: xPct(x), label: fmt(x) }))
+    : [0, 0.25, 0.5, 0.75, 1].map((f) => ({ pct: f * 100, label: fmt(f * hi) }));
+  const lines = [...groups].filter(([, g]) => g.length >= 2);
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => ({ p: f * 100, label: p.format(f * yMax) }));
 
   return (
@@ -50,10 +51,10 @@ export function ScatterChart(p: ScatterProps) {
           </div>
         ))}
         {xTicks.map((t) => (
-          <div key={t.x} className="xtick" style={{ left: `${p.xScale === "log2" ? xPct(t.x) : (t.x / hi) * 100}%` }}>{t.label}</div>
+          <div key={t.pct} className="xtick" style={{ left: `${t.pct}%` }}>{t.label}</div>
         ))}
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" className="lines">
-          {[...groups].filter(([, g]) => g.length >= 2).map(([name, g]) => (
+          {lines.map(([name, g]) => (
             <polyline key={name} data-group={name} vectorEffect="non-scaling-stroke"
               points={[...g].sort((a, b) => a.x - b.x).map((q) => `${xPct(q.x)},${100 - yPct(q.y)}`).join(" ")}
               style={{ fill: "none", stroke: gColor(name), strokeWidth: 2, opacity: 0.7 }} />
@@ -61,7 +62,7 @@ export function ScatterChart(p: ScatterProps) {
         </svg>
         {p.points.map((q) => {
           const si = p.selected.indexOf(q.id);
-          const color = si >= 0 ? SEL_COLORS[si % SEL_COLORS.length]! : gColor(q.group);
+          const color = si >= 0 ? selColor(si) : gColor(q.group);
           return (
             <button key={q.id} type="button" className="dot" aria-pressed={si >= 0}
               aria-label={`${q.label}: ${p.yLabel} ${p.format(q.y)}, ${p.xLabel} ${fmt(q.x)}`}
@@ -70,6 +71,9 @@ export function ScatterChart(p: ScatterProps) {
           );
         })}
         <div className="xlabel">{p.xLabel} →</div>
+      </div>
+      <div className="legend-row" aria-label="lines">
+        {lines.map(([name, g]) => <span key={name} style={{ color: gColor(name) }}>━ {g[0]!.groupLabel ?? name}</span>)}
       </div>
     </section>
   );

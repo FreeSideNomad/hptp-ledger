@@ -79,14 +79,16 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       .catch((e) => { if (alive.current) setNotice({ code: "profiles", message: errText(e) }); });
   }, [api]);
 
-  const refreshStack = async () => {
+  const refreshStack = async (): Promise<StackState | null> => {
     try {
       const s = await api.stack();
       if (alive.current) { setStack(s); setNoStackApi(false); setStackError(null); }
+      return s;
     } catch (e) {
-      if (!alive.current) return;
+      if (!alive.current) return null;
       if (e instanceof HarnessError && e.status === 404) { setNoStackApi(true); setStack(null); setStackError(null); }
       else setStackError(errText(e));
+      return null;
     }
   };
   useEffect(() => { void refreshStack(); }, [api, running]);
@@ -135,7 +137,12 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
   };
   const reset = async () => {
     setNotice(null);
-    try { await api.resetStack(); await refreshStack(); }
+    try {
+      await api.resetStack();
+      const s = await refreshStack();
+      // the reset was accepted but GET /stack does not show it yet: look once more so polling starts
+      if (s && s.reset == null) setTimeout(() => { if (alive.current) void refreshStack(); }, 1000);
+    }
     catch (e) { if (alive.current) setNotice({ code: "reset", message: errText(e) }); }
   };
 

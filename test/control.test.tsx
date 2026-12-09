@@ -172,6 +172,18 @@ describe("ControlPanel during a run", () => {
 });
 
 describe("ControlPanel reset polling and seed", () => {
+  test("a reset that GET /stack does not show yet is looked at once more after 1 s", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null };
+    api.resetStack = mock(async () => {});
+    const r = await mount();
+    await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
+    const before = api.stack.mock.calls.length;
+    fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
+    await waitFor(() => expect(api.stack.mock.calls.length).toBe(before + 1));
+    stackAns = { ...stackAns, reset: { state: "running", step: "down -v" } };
+    expect(await r.findByText(/down -v/, undefined, { timeout: 2000 })).toBeTruthy();
+    expect(api.stack.mock.calls.length).toBeGreaterThanOrEqual(before + 2);
+  });
   test("polling goes on through a failed poll and stops when the reset is done", async () => {
     stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
     let n = 0;
