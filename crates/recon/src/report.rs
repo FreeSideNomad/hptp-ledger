@@ -1,6 +1,6 @@
 //! The day-end report and a late arrival, and the ledger check that goes into both.
 use crate::posting::{LineKey, Posting};
-use crate::state::PositionBreak;
+use crate::state::{LedgerRead, PositionBreak};
 use completeness::AccountProgress;
 use jiff::civil::Date;
 use ledger::repair::AccountSnapshot;
@@ -169,33 +169,43 @@ pub(crate) fn lines<'a>(postings: impl Iterator<Item = &'a Posting>) -> (Vec<Lin
     (lines, totals)
 }
 
-/// The version-and-hash part of the ledger check: a ledger behind the version applied, or the
-/// same version with another hash.
+/// The version-and-hash part of the ledger check, for a read sent with the account's progress
+/// as it is now.
 pub fn compare_last(progress: &AccountProgress, s: &AccountSnapshot) -> Option<LedgerBreak> {
+    compare_read(progress, progress.last, s)
+}
+
+/// The version-and-hash part of the ledger check of a read sent when `sent` was the version
+/// applied: a ledger behind `sent`, or a version whose hash differs from the one received for
+/// it. Events applied while the read was in flight are not a break: the ledger answered before
+/// or as they were committed.
+pub fn compare_read(
+    progress: &AccountProgress,
+    sent: i64,
+    s: &AccountSnapshot,
+) -> Option<LedgerBreak> {
     let account_id = progress.account_id;
-    if s.version < progress.last {
+    if s.version < sent {
         return Some(LedgerBreak {
             account_id,
             kind: LedgerBreakKind::Version,
-            detail: format!("ledger at version {}, applied {}", s.version, progress.last),
+            detail: format!("ledger at version {}, applied {sent}", s.version),
         });
     }
-    if s.version == progress.last {
-        let held = progress
-            .hashes
-            .get(&s.version)
-            .and_then(|k| k.hash.as_ref());
-        if let Some(h) = held {
-            if s.last_hash.as_ref() != Some(h) {
-                return Some(LedgerBreak {
-                    account_id,
-                    kind: LedgerBreakKind::Hash,
-                    detail: format!(
-                        "version {}: ledger hash {:?}, received {h}",
-                        s.version, s.last_hash
-                    ),
-                });
-            }
+    let held = progress
+        .hashes
+        .get(&s.version)
+        .and_then(|k| k.hash.as_ref());
+    if let Some(h) = held {
+        if s.last_hash.as_ref() != Some(h) {
+            return Some(LedgerBreak {
+                account_id,
+                kind: LedgerBreakKind::Hash,
+                detail: format!(
+                    "version {}: ledger hash {:?}, received {h}",
+                    s.version, s.last_hash
+                ),
+            });
         }
     }
     None
@@ -208,10 +218,10 @@ pub(crate) fn ledger_breaks(
     transit: i32,
     day: Date,
     held: Option<&BTreeMap<i64, Posting>>,
-    read: Option<&AccountSnapshot>,
+    read: &LedgerRead,
 ) -> Vec<LedgerBreak> {
     let account_id = progress.account_id;
-    let Some(s) = read else {
+    let Some(s) = &read.snapshot else {
         return vec![LedgerBreak {
             account_id,
             kind: LedgerBreakKind::Account,
@@ -250,6 +260,6 @@ pub(crate) fn ledger_breaks(
             detail,
         });
     }
-    breaks.extend(compare_last(progress, s));
+    breaks.extend(compare_read(progress, read.sent, s));
     breaks
 }

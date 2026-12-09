@@ -34,7 +34,11 @@ fn report() -> Ours {
     feed(&mut r, &a);
     feed(&mut r, &b);
     let counted = r.counted(T1, D1);
-    let reads = BTreeMap::from([(1, Some(a.snapshot(D1, D2))), (2, Some(b.snapshot(D1, D2)))]);
+    let read = |id: i64, c: &Chain| recon::state::LedgerRead {
+        sent: r.applied(id),
+        snapshot: Some(c.snapshot(D1, D2)),
+    };
+    let reads = BTreeMap::from([(1, read(1, &a)), (2, read(2, &b))]);
     Ours::of(&r.report(T1, D1, &reads).unwrap(), counted)
 }
 
@@ -219,7 +223,11 @@ fn a_day_closed_after_the_gl_check_is_a_late_arrival() {
     let late = Chain::new(3, T1).open(D1).deposit(dec!(5), D1).close(D1);
     feed(&mut rc, &late);
     assert_eq!(rc.late_due(), vec![(T1, D1, 3)]);
-    let mut arrival = rc.late(T1, D1, 3, Some(&late.snapshot(D1, D2)));
+    let read = recon::state::LedgerRead {
+        sent: rc.applied(3),
+        snapshot: Some(late.snapshot(D1, D2)),
+    };
+    let mut arrival = rc.late(T1, D1, 3, &read);
     arrival.kind = k.late_kind(T1, D1).map(str::to_string);
     let v: serde_json::Value = serde_json::from_slice(&arrival.to_bytes()).unwrap();
     assert_eq!(v["kind"], "day_closed_after_gl");

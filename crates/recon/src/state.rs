@@ -58,6 +58,16 @@ pub enum Handled {
     StillDiverged,
 }
 
+/// The ledger's read of an account for a day or a late arrival, and the version applied when
+/// the read was sent: the ledger is checked against what was applied then, not against events
+/// applied while the read was in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LedgerRead {
+    pub sent: i64,
+    /// `None`: the ledger has no such account.
+    pub snapshot: Option<AccountSnapshot>,
+}
+
 /// What a ledger read did for a repair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resumed {
@@ -150,6 +160,11 @@ impl Recon {
 
     pub fn progress(&self, account_id: i64) -> Option<&AccountProgress> {
         self.tracker.get(account_id)
+    }
+
+    /// The account's last version applied: what a ledger read sent now is checked against.
+    pub fn applied(&self, account_id: i64) -> i64 {
+        self.tracker.get(account_id).map_or(0, |p| p.last)
     }
 
     pub fn reported(&self) -> &BTreeMap<i32, Date> {
@@ -547,7 +562,7 @@ impl Recon {
         &mut self,
         transit: i32,
         day: Date,
-        reads: &BTreeMap<i64, Option<AccountSnapshot>>,
+        reads: &BTreeMap<i64, LedgerRead>,
     ) -> Option<crate::report::DayReport> {
         use crate::report::{Accounts, DayReport, ledger_breaks, lines};
         if !self.is_ready(transit, day) {
@@ -587,7 +602,7 @@ impl Recon {
             if let Some(b) = a.and_then(|a| a.position_breaks.get(&day)) {
                 position_breaks.extend(b.iter().cloned());
             }
-            breaks.extend(ledger_breaks(p, transit, day, held, reads[id].as_ref()));
+            breaks.extend(ledger_breaks(p, transit, day, held, &reads[id]));
         }
         let (lines, totals) = lines(postings.into_iter());
         position_breaks.sort();
@@ -653,7 +668,7 @@ impl Recon {
         transit: i32,
         day: Date,
         account_id: i64,
-        read: Option<&AccountSnapshot>,
+        read: &LedgerRead,
     ) -> crate::report::LateArrival {
         use crate::report::{LateArrival, ledger_breaks, lines};
         self.late.remove(&(transit, day, account_id));

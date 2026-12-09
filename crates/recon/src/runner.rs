@@ -3,12 +3,11 @@
 use crate::check::{Checker, Ours, Source};
 use crate::error::ReconError;
 use crate::reader::{self, Answer, Purpose, Read};
-use crate::state::{Recon, Resumed};
+use crate::state::{LedgerRead, Recon, Resumed};
 use crate::store::{Checkpoint, Store};
 use completeness::{REPAIR_PAUSE, REPAIR_READS};
 use jiff::Timestamp;
 use jiff::civil::Date;
-use ledger::repair::AccountSnapshot;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::message::Message;
@@ -56,9 +55,10 @@ pub fn first_day(get: impl Fn(&str) -> Option<String>) -> Result<Date, ReconErro
 struct DayRead {
     /// Every partition's high watermark when the day became ready.
     marks: BTreeMap<i32, i64>,
-    /// The accounts read, once the marks are reached.
-    requested: Option<BTreeSet<i64>>,
-    reads: BTreeMap<i64, Option<AccountSnapshot>>,
+    /// The accounts read, once the marks are reached, each with its version applied when its
+    /// read was sent.
+    requested: Option<BTreeMap<i64, i64>>,
+    reads: BTreeMap<i64, LedgerRead>,
 }
 
 pub struct Runner {
@@ -75,7 +75,8 @@ pub struct Runner {
     from_reader: UnboundedReceiver<Answer>,
     repairing: BTreeSet<i64>,
     days: BTreeMap<(i32, Date), DayRead>,
-    late: BTreeSet<(i32, Date, i64)>,
+    /// Late arrivals read, each with its version applied when its read was sent.
+    late: BTreeMap<(i32, Date, i64), i64>,
     /// After a start with no checkpoint: no late arrival is marked until every partition is
     /// read up to these marks (the accounts read meanwhile were in the reports listed).
     quiet_until: Option<BTreeMap<i32, i64>>,
@@ -153,7 +154,7 @@ impl Runner {
             from_reader,
             repairing: BTreeSet::new(),
             days: BTreeMap::new(),
-            late: BTreeSet::new(),
+            late: BTreeMap::new(),
             quiet_until: None,
             outbox,
             audited,
@@ -274,15 +275,20 @@ impl Runner {
         for (t, d) in keys {
             let day = &self.days[&(t, d)];
             if day.requested.is_none() && self.reached(&day.marks) {
-                let counted: BTreeSet<i64> = self.recon.counted(t, d).into_iter().collect();
-                for id in &counted {
+                let counted: BTreeMap<i64, i64> = self
+                    .recon
+                    .counted(t, d)
+                    .into_iter()
+                    .map(|id| (id, self.recon.applied(id)))
+                    .collect();
+                for id in counted.keys() {
                     self.send(*id, d, Purpose::Day { transit: t, day: d }, None, 1);
                 }
                 self.days.get_mut(&(t, d)).expect("held").requested = Some(counted);
             }
             let day = &self.days[&(t, d)];
             if let Some(req) = &day.requested {
-                if req.iter().all(|id| day.reads.contains_key(id)) {
+                if req.keys().all(|id| day.reads.contains_key(id)) {
                     let day = self.days.remove(&(t, d)).expect("held");
                     let counted = self.recon.counted(t, d);
                     if let Some(report) = self.recon.report(t, d, &day.reads) {
@@ -294,7 +300,8 @@ impl Runner {
             }
         }
         for (t, d, id) in self.recon.late_due() {
-            if self.late.insert((t, d, id)) {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.late.entry((t, d, id)) {
+                e.insert(self.recon.applied(id));
                 self.send(id, d, Purpose::Late { transit: t, day: d }, None, 1);
             }
         }
@@ -366,9 +373,12 @@ impl Runner {
                 let Some(d) = self.days.get_mut(&(transit, day)) else {
                     return;
                 };
+                let Some(sent) = d.requested.as_ref().and_then(|r| r.get(&id)).copied() else {
+                    return;
+                };
                 match result {
-                    Ok(s) => {
-                        d.reads.insert(id, s);
+                    Ok(snapshot) => {
+                        d.reads.insert(id, LedgerRead { sent, snapshot });
                     }
                     Err(e) => {
                         tracing::error!(account_id = id, "day read failed: {e}");
@@ -378,10 +388,13 @@ impl Runner {
                 }
             }
             Purpose::Late { transit, day } => {
-                self.late.remove(&(transit, day, id));
+                let Some(sent) = self.late.remove(&(transit, day, id)) else {
+                    return;
+                };
                 match result {
-                    Ok(s) => {
-                        let mut arrival = self.recon.late(transit, day, id, s.as_ref());
+                    Ok(snapshot) => {
+                        let read = LedgerRead { sent, snapshot };
+                        let mut arrival = self.recon.late(transit, day, id, &read);
                         arrival.kind = self.checker.late_kind(transit, day).map(str::to_string);
                         let text = String::from_utf8(arrival.to_bytes()).expect("JSON is UTF-8");
                         self.outbox.push((arrival.path(), text));
