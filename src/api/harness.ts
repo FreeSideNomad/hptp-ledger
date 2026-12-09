@@ -57,7 +57,8 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
     results: (id: string): Promise<Results> => call("GET", `/runs/${id}/results`, isResults),
     stop: (id: string): Promise<Status> => call("POST", `/runs/${id}/stop`, isStatus, {}),
     stack: (): Promise<StackState> => call("GET", "/stack", isStackState),
-    resetStack: (): Promise<StackState> => call("POST", "/stack/reset", isStackState, {}),
+    /** `202` at once; the body is not used (progress is in `stack()`). */
+    resetStack: async (): Promise<void> => { await call("POST", "/stack/reset", (_v: unknown): _v is unknown => true, {}); },
 
     /** Starts a run; resolves to its id. `seed` and `overrides` are left out when undefined. */
     async start(profile: string, seed?: number, overrides?: Overrides): Promise<string> {

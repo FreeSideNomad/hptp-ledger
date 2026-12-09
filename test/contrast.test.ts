@@ -28,3 +28,22 @@ test("every text colour of the theme has 4.5:1 on both panel colours", () => {
     expect(contrast(hex, p), `${name} ${hex} on ${p}`).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+test("the control panel's own pairings have 4.5:1", () => {
+  const v = (k: string) => vars[k]!;
+  const pairs: Array<[string, string, string]> = [
+    ["pressed pill: text-cyan on #00242a", v("text-cyan"), "#00242a"],
+    ["hint: text-muted on panel", v("text-muted"), v("panel")],
+    ["hint: text-muted on panel-deep (stack box, seed)", v("text-muted"), v("panel-deep")],
+    ["cmd: text-cyan on panel", v("text-cyan"), v("panel")],
+    ["reasons: text-amber on panel", v("text-amber"), v("panel")],
+    ["notice: text-amber on panel", v("text-amber"), v("panel")],
+    ["start: text-lime on #142400", v("text-lime"), "#142400"],
+    ["stop: text-magenta on #2a0024", v("text-magenta"), "#2a0024"],
+    ["reset: text-amber on panel-deep", v("text-amber"), v("panel-deep")],
+    ["seed input: text-main on panel-deep", v("text-main"), v("panel-deep")],
+    ["pill: text-main on panel", v("text-main"), v("panel")],
+    ["seed error: text-magenta on panel", v("text-magenta"), v("panel")],
+  ];
+  for (const [name, fg, bg] of pairs) expect(contrast(fg, bg), name).toBeGreaterThanOrEqual(4.5);
+});

@@ -21,7 +21,7 @@ beforeEach(async () => {
     profiles: mock(async () => profiles),
     runs: mock(async (): Promise<RunListItem[]> => []),
     stack: mock(async () => stackAns),
-    resetStack: mock(async () => ({ ...stackAns, fresh: false, reset: { state: "running", step: "down -v" } } as StackState)),
+    resetStack: mock(async () => { stackAns = { ...stackAns, fresh: false, reset: { state: "running", step: "down -v" } }; }),
     start: mock(async () => "run-new"),
     stop: mock(async () => ({ ...status, state: "draining" } as Status)),
   };
@@ -32,7 +32,7 @@ beforeEach(async () => {
 afterEach(cleanup);
 
 const mount = async () => {
-  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} />);
+  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} pollMs={20} />);
   await waitFor(() => expect(api.profiles).toHaveBeenCalled());
   await r.findByRole("button", { name: "smoke" });
   return r;
@@ -168,6 +168,52 @@ describe("ControlPanel during a run", () => {
     await waitFor(() => expect(api.resetStack).toHaveBeenCalled());
     expect(await r.findByText(/down -v/)).toBeTruthy();
     expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("ControlPanel reset polling and seed", () => {
+  test("polling goes on through a failed poll and stops when the reset is done", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    let n = 0;
+    api.stack = mock(async () => {
+      n++;
+      if (n === 2) throw new HarnessError("http_500", "HTTP 500", 500);
+      if (n >= 4) return { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "healthy" } } as StackState;
+      return stackAns;
+    });
+    const r = await mount();
+    expect(await r.findByText(/reset done: healthy/)).toBeTruthy();
+    const calls = api.stack.mock.calls.length;
+    expect(calls).toBeGreaterThanOrEqual(4);
+    await new Promise((res) => setTimeout(res, 100));
+    expect(api.stack.mock.calls.length).toBe(calls);
+  });
+  test("polling stops on unmount", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    const r = await mount();
+    await waitFor(() => expect(api.stack.mock.calls.length).toBeGreaterThan(2));
+    r.unmount();
+    const calls = api.stack.mock.calls.length;
+    await new Promise((res) => setTimeout(res, 100));
+    expect(api.stack.mock.calls.length).toBe(calls);
+  });
+  test("a non-404 stack failure shows its text in the stack box", async () => {
+    api.stack = mock(async () => { throw new HarnessError("http_500", "HTTP 500", 500); });
+    const r = await mount();
+    expect(await r.findByText(/stack state unavailable: HTTP 500/)).toBeTruthy();
+  });
+  test("an invalid seed shows a reason and disables Start; a valid one does not", async () => {
+    const r = await mount();
+    const start = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
+    for (const bad of ["-1", "1.5", "abc", "1e3", "9007199254740992"]) {
+      fireEvent.change(r.getByLabelText("seed"), { target: { value: bad } });
+      expect(start().disabled, bad).toBe(true);
+      expect(r.getByRole("alert").textContent).toMatch(/seed must be a whole number/);
+    }
+    fireEvent.change(r.getByLabelText("seed"), { target: { value: "9007199254740991" } });
+    expect(start().disabled).toBe(false);
+    expect(r.queryByRole("alert")).toBeNull();
+    expect(r.getByText(/larger u64 seeds are not supported/)).toBeTruthy();
   });
 });
 

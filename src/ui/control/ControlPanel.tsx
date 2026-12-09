@@ -39,10 +39,22 @@ function Pills<T extends number>({ label, options, value, onPick, disabled, hint
     </div>
   );
 }
+function KindPills({ value, onPick, disabled }: { value: "closed" | "open" | null; onPick: (k: "closed" | "open" | null) => void; disabled: boolean }) {
+  return (
+    <div role="group" aria-label="load shape" className="ctl-group">
+      <div className="lbl">load shape <span className="hint">{value === null ? "profile" : ""}</span></div>
+      <div className="pills">
+        {(["closed", "open"] as const).map((k) => (
+          <button key={k} type="button" className="pill" aria-pressed={value === k} disabled={disabled} onClick={() => onPick(value === k ? null : k)}>{k} loop</button>
+        ))}
+      </div>
+    </div>
+  );
+}
 const plain = (xs: number[]): Array<[number, string]> => xs.map((x) => [x, String(x)]);
 
 /** The run control panel: profile, override pills, Start/Stop, the three criteria and the stack. */
-export function ControlPanel({ api = harness, store = runStore }: { api?: ControlApi; store?: StoreApi<RunState> }) {
+export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }: { api?: ControlApi; store?: StoreApi<RunState>; pollMs?: number }) {
   const runId = useStore(store, (s) => s.runId);
   const status = useStore(store, (s) => s.status);
   const running = runId !== null && !(status && isEnded(status.state));
@@ -56,6 +68,7 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
   const [seed, setSeed] = useState("");
   const [stack, setStack] = useState<StackState | null>(null);
   const [noStackApi, setNoStackApi] = useState(false);
+  const [stackError, setStackError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
@@ -69,9 +82,11 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
   const refreshStack = async () => {
     try {
       const s = await api.stack();
-      if (alive.current) { setStack(s); setNoStackApi(false); }
+      if (alive.current) { setStack(s); setNoStackApi(false); setStackError(null); }
     } catch (e) {
-      if (alive.current && e instanceof HarnessError && e.status === 404) { setNoStackApi(true); setStack(null); }
+      if (!alive.current) return;
+      if (e instanceof HarnessError && e.status === 404) { setNoStackApi(true); setStack(null); setStackError(null); }
+      else setStackError(errText(e));
     }
   };
   useEffect(() => { void refreshStack(); }, [api, running]);
@@ -79,12 +94,12 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
   const resetting = stack?.reset?.state === "running";
   useEffect(() => {
     if (!resetting) return;
-    const t = setTimeout(() => void refreshStack(), 1000);
-    return () => clearTimeout(t);
-  }, [resetting, stack]);
+    const t = setInterval(() => void refreshStack(), pollMs); // keeps going through failed polls
+    return () => clearInterval(t);
+  }, [resetting, pollMs, api]);
 
   const seedNum = seed.trim() === "" ? undefined : Number(seed);
-  const seedBad = seedNum !== undefined && !(Number.isInteger(seedNum) && seedNum >= 0);
+  const seedBad = seed.trim() !== "" && !(/^\d+$/.test(seed.trim()) && Number.isSafeInteger(seedNum));
   const prof = profiles.find((p) => p.name === profile);
 
   const overrides = (): Overrides | undefined => {
@@ -120,7 +135,7 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
   };
   const reset = async () => {
     setNotice(null);
-    try { const s = await api.resetStack(); if (alive.current) setStack(s); }
+    try { await api.resetStack(); await refreshStack(); }
     catch (e) { if (alive.current) setNotice({ code: "reset", message: errText(e) }); }
   };
 
@@ -140,7 +155,7 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
         ? <button type="button" className="reset-btn" disabled={running || resetting} onClick={reset}>Reset stack</button>
         : !stack.fresh && <code className="cmd">{RESET_COMMAND}</code>}
     </div>
-  ) : <div className="hint">stack: …</div>;
+  ) : stackError ? <div className="stack-box"><div className="hint">stack state unavailable: {stackError}</div></div> : <div className="hint">stack: …</div>;
 
   return (
     <aside className="control" aria-label="Run control">
@@ -166,8 +181,8 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
           <Pills label="workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
           <Pills label="accounts" options={ACCOUNTS} value={accounts} onPick={setAccounts} disabled={lock} hint={`profile: ${prof ? fmt(prof.accounts) : "—"}`} />
           <Pills label="commands per account per day" options={plain(COMMANDS)} value={cmds} onPick={setCmds} disabled={lock} hint="profile" />
-          <Pills label="load shape" options={[[0, "closed loop"], [1, "open loop"]]} value={shape === null ? null : shape.kind === "closed" ? 0 : 1}
-            onPick={(v) => setShape(v === null ? null : v === 0 ? { kind: "closed", value: CLOSED_C[0]! } : { kind: "open", value: OPEN_RATES[0]![0] })} disabled={lock} hint="profile" />
+          <KindPills value={shape?.kind ?? null} disabled={lock}
+            onPick={(k) => setShape(k === null ? null : k === "closed" ? { kind: "closed", value: CLOSED_C[0]! } : { kind: "open", value: OPEN_RATES[0]![0] })} />
           {shape?.kind === "closed" && <Pills label="C" options={plain(CLOSED_C)} value={shape.value} onPick={(v) => v !== null && setShape({ kind: "closed", value: v })} disabled={lock} hint="" />}
           {shape?.kind === "open" && <Pills label="rate" options={OPEN_RATES} value={shape.value} onPick={(v) => v !== null && setShape({ kind: "open", value: v })} disabled={lock} hint="" />}
         </>
@@ -175,7 +190,9 @@ export function ControlPanel({ api = harness, store = runStore }: { api?: Contro
 
       <div className="ctl-group">
         <label className="lbl" htmlFor="ctl-seed">seed <span className="hint">optional</span></label>
+        <div className="hint">whole number 0 to 9007199254740991; larger u64 seeds are not supported from the UI</div>
         <input id="ctl-seed" aria-label="seed" className="seed" inputMode="numeric" value={seed} disabled={lock} onChange={(e) => setSeed(e.target.value)} aria-invalid={seedBad} />
+        {seedBad && <div className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>seed must be a whole number from 0 to 9007199254740991</div>}
       </div>
 
       <div className="actions">
