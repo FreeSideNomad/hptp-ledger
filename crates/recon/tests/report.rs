@@ -406,3 +406,60 @@ fn a_late_arrivals_read_is_checked_against_the_version_applied_when_it_was_sent(
     );
     assert!(r.repairs_due(seen()).is_empty());
 }
+
+/// The ledger answers the version applied when the read was sent with a wrong hash while a
+/// later version has since been applied: the hash is checked at the answered version.
+#[test]
+fn a_wrong_hash_at_the_version_applied_when_the_read_was_sent_is_a_break() {
+    let mut r = recon();
+    let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+    feed(&mut r, &a);
+    let sent = r.applied(1);
+    let mut snapshot = a.snapshot(D1, D2);
+    snapshot.last_hash = Some("wrong".into());
+    let a = a.deposit(dec!(1), D2);
+    feed(&mut r, &a);
+    assert_eq!(r.applied(1), sent + 1);
+    let read = LedgerRead {
+        sent,
+        snapshot: Some(snapshot),
+    };
+    let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+    assert_eq!(report.ledger_breaks.len(), 1, "{:?}", report.ledger_breaks);
+    assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Hash);
+    assert!(!report.balanced);
+}
+
+/// The ledger answers the in-flight version (`sent + 1`): its hash is checked too.
+#[test]
+fn the_in_flight_version_is_hash_checked() {
+    for wrong in [false, true] {
+        let mut r = recon();
+        let a = Chain::new(1, T1).open(D1).deposit(dec!(5), D1).close(D1);
+        feed(&mut r, &a);
+        let sent = r.applied(1);
+        let a = a.deposit(dec!(1), D2);
+        feed(&mut r, &a);
+        assert_eq!(r.applied(1), sent + 1);
+        let mut snapshot = a.snapshot(D1, D2);
+        assert_eq!(snapshot.version, sent + 1);
+        if wrong {
+            snapshot.last_hash = Some("wrong".into());
+        }
+        let read = LedgerRead {
+            sent,
+            snapshot: Some(snapshot),
+        };
+        let report = r.report(T1, D1, &BTreeMap::from([(1, read)])).unwrap();
+        if wrong {
+            assert_eq!(report.ledger_breaks.len(), 1, "{:?}", report.ledger_breaks);
+            assert_eq!(report.ledger_breaks[0].kind, LedgerBreakKind::Hash);
+        } else {
+            assert!(
+                report.ledger_breaks.is_empty(),
+                "{:?}",
+                report.ledger_breaks
+            );
+        }
+    }
+}

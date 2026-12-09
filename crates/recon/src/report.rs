@@ -178,7 +178,8 @@ pub fn compare_last(progress: &AccountProgress, s: &AccountSnapshot) -> Option<L
 /// The version-and-hash part of the ledger check of a read sent when `sent` was the version
 /// applied: a ledger behind `sent`, or a version whose hash differs from the one received for
 /// it. Events applied while the read was in flight are not a break: the ledger answered before
-/// or as they were committed.
+/// or as they were committed. The hash is looked up in `progress` at report time, not
+/// snapshotted at send, so a version whose hash was pruned is not hash-checked.
 pub fn compare_read(
     progress: &AccountProgress,
     sent: i64,
