@@ -1147,11 +1147,27 @@ dependencies = [
 name = "harness"
 version = "0.1.0"
 dependencies = [
+ "futures",
+ "harness-model",
+ "intake",
  "jiff",
+ "ledger",
+ "mongodb",
+ "object_store",
  "rand_chacha 0.9.0",
+ "rdkafka",
+ "reqwest 0.12.28",
  "rust_decimal",
  "serde",
+ "serde_json",
+ "service",
+ "sha2 0.11.0",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "tokio-postgres",
  "toml",
+ "tracing",
  "uuid",
 ]
 
