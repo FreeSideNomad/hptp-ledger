@@ -10,8 +10,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-mod support;
-
 use harness::drive::{
     self, AnswerHook, DriveError, Driver, ModelOp, RunControl, RunOutcome, RunState,
 };
@@ -291,12 +289,11 @@ fn an_unanswered_opening_is_a_finding_and_the_run_goes_on(
         .take_while(|d| *d <= profile.last_day)
         .collect();
     assert_eq!(v2_days, want);
-    // and reconciliation's read race, a platform bug left as it is (support::recon_read_race)
-    let race = support::recon_read_race(&outcome.findings);
+    // and nothing else
     let other: Vec<&Finding> = outcome
         .findings
         .iter()
-        .filter(|f| !ghost.caused(f) && !support::is_in(&race, f))
+        .filter(|f| !ghost.caused(f))
         .collect();
     assert!(other.is_empty(), "{other:?}");
 }

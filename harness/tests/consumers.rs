@@ -12,8 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-mod support;
-
 use harness::drive::{self, AnswerHook, Driver, RunControl, RunOutcome, RunState};
 use harness::generate::{AccountPlan, Generator};
 use harness::observe::Observer;
@@ -176,11 +174,10 @@ fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome,
     for f in &outcome.findings {
         eprintln!("finding: {f}");
     }
-    let race = support::recon_read_race(&outcome.findings);
     let other: Vec<&Finding> = outcome
         .findings
         .iter()
-        .filter(|f| !ghost.caused(f) && !support::is_in(&race, f))
+        .filter(|f| !ghost.caused(f))
         .collect();
     assert!(other.is_empty(), "{other:#?}");
     for check in [Check::V2, Check::V3, Check::V4] {
@@ -227,15 +224,7 @@ fn scope<'a>(profile: &Profile, outcome: &'a RunOutcome, model: &'a Model) -> Sc
 
 /// Exactly one finding, of `check`, once the ghost's are left out.
 fn one(check: Check, found: Vec<Finding>, ghost: &Ghost) {
-    let race: Vec<Finding> = support::recon_read_race(&found)
-        .into_iter()
-        .cloned()
-        .collect();
-    let race: Vec<&Finding> = race.iter().collect();
-    let found: Vec<Finding> = found
-        .into_iter()
-        .filter(|f| !ghost.caused(f) && !support::is_in(&race, f))
-        .collect();
+    let found: Vec<Finding> = found.into_iter().filter(|f| !ghost.caused(f)).collect();
     assert_eq!(found.len(), 1, "{check:?}: {found:#?}");
     assert_eq!(found[0].check, check, "{found:#?}");
 }
@@ -251,11 +240,7 @@ fn each_check_finds_its_fault(
     let scope = scope(profile, outcome, model);
     let read = outcome.outputs.as_ref().expect("the outputs read");
     let all = verify::outputs(&scope, read);
-    let race = support::recon_read_race(&all);
-    let clean: Vec<&Finding> = all
-        .iter()
-        .filter(|f| !ghost.caused(f) && !support::is_in(&race, f))
-        .collect();
+    let clean: Vec<&Finding> = all.iter().filter(|f| !ghost.caused(f)).collect();
     assert!(clean.is_empty(), "{clean:#?}");
     let (t, d) = (transits(profile)[0], profile.first_day + 1.day());
 
@@ -380,23 +365,9 @@ async fn the_ci_profile_passes_without_faults() {
     for f in &outcome.findings {
         eprintln!("ci finding: {f}");
     }
-    // nothing but reconciliation's read race (support::recon_read_race), a platform bug left
-    // as it is; once fixed the run passes
-    let race = support::recon_read_race(&outcome.findings);
-    eprintln!("ci: {} findings of reconciliation's read race", race.len());
-    let other: Vec<&Finding> = outcome
-        .findings
-        .iter()
-        .filter(|f| !support::is_in(&race, f))
-        .collect();
-    assert!(other.is_empty(), "{other:#?}");
-    let want = if race.is_empty() {
-        RunState::Passed
-    } else {
-        RunState::Failed
-    };
-    assert_eq!(outcome.state, want);
-    assert_eq!(control.state(), want);
+    assert!(outcome.findings.is_empty(), "{:#?}", outcome.findings);
+    assert_eq!(outcome.state, RunState::Passed);
+    assert_eq!(control.state(), RunState::Passed);
 }
 
 /// The `ci` step alone, with the platform's warnings printed: for diagnosing it
