@@ -43,9 +43,9 @@ impl From<store::Error> for Error {
     }
 }
 
-/// Wait until `topic` exists with partitions (Debezium creates `events` with the first event),
-/// as the archiver does: a consumer that subscribes before then may find the topic only at
-/// librdkafka's next metadata refresh. False if `stop` turns true (or its sender is gone) first.
+/// Wait until `topic` exists with a leader for every partition (Debezium creates `events` with
+/// the first event), as the archiver does: a consumer that subscribes before then may find the
+/// topic only at librdkafka's next metadata refresh. False if `stop` turns true (or its sender is gone) first.
 async fn topic_exists(
     kafka: &StreamConsumer,
     topic: &str,
@@ -57,7 +57,15 @@ async fn topic_exists(
         }
         match kafka.fetch_metadata(Some(topic), Duration::from_secs(5)) {
             Ok(m) => match m.topics().first() {
-                Some(t) if t.error().is_none() && !t.partitions().is_empty() => return true,
+                Some(t)
+                    if t.error().is_none()
+                        && !t.partitions().is_empty()
+                        && t.partitions()
+                            .iter()
+                            .all(|p| p.error().is_none() && p.leader() >= 0) =>
+                {
+                    return true;
+                }
                 _ => tracing::info!("waiting for the topic {topic}"),
             },
             Err(e) => tracing::warn!(error = %e, "Kafka metadata"),
@@ -85,6 +93,9 @@ pub async fn run(
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id)
         .set("auto.offset.reset", "earliest")
+        // if the subscribe still saw the topic without its partitions, the group would get none
+        // until the next metadata refresh: 5 minutes by default
+        .set("topic.metadata.refresh.interval.ms", "5000")
         .set("enable.auto.commit", "true")
         .set("enable.auto.offset.store", "false")
         .create()?;

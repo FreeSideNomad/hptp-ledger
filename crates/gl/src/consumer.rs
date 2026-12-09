@@ -100,6 +100,9 @@ pub async fn start<L: LedgerRead>(
         .set("group.id", &config.group)
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
+        // if the subscribe still saw the topic without its partitions, the group would get none
+        // until the next metadata refresh: 5 minutes by default
+        .set("topic.metadata.refresh.interval.ms", "5000")
         .create()?;
     if !topic_exists(&kafka, stop).await {
         return Ok(None);
@@ -115,15 +118,23 @@ pub async fn start<L: LedgerRead>(
     }))
 }
 
-/// Wait until `TOPIC` exists with partitions (Debezium creates it with the first event), as the
-/// archiver does: a consumer that subscribes before then may find the topic only at
-/// librdkafka's next metadata refresh. False if `stop` is set first.
+/// Wait until `TOPIC` exists with a leader for every partition (Debezium creates it with the
+/// first event), as the archiver does: a consumer that subscribes before then may find the
+/// topic only at librdkafka's next metadata refresh. False if `stop` is set first.
 async fn topic_exists(kafka: &StreamConsumer, stop: &AtomicBool) -> bool {
     while !stop.load(Ordering::Relaxed) {
         // short, as the read store's: a stop is noticed between tries
         match kafka.fetch_metadata(Some(TOPIC), Duration::from_secs(5)) {
             Ok(m) => match m.topics().first() {
-                Some(t) if t.error().is_none() && !t.partitions().is_empty() => return true,
+                Some(t)
+                    if t.error().is_none()
+                        && !t.partitions().is_empty()
+                        && t.partitions()
+                            .iter()
+                            .all(|p| p.error().is_none() && p.leader() >= 0) =>
+                {
+                    return true;
+                }
                 _ => tracing::info!("waiting for the topic {TOPIC}"),
             },
             Err(e) => tracing::warn!(error = %e, "Kafka metadata"),
