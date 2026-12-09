@@ -139,6 +139,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/ledger/src/clock.rs", "*"),
     // stamps the migrations table, not a date
     ("crates/ledger/src/db.rs", "clock_timestamp"),
+    // a monotonic timer for a metric, not a date
+    ("crates/service/src/workers.rs", "now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -202,7 +204,11 @@ fn the_clock_scan_sees_the_clock() {
     let files: BTreeSet<&str> = found.iter().map(|s| s.split(':').next().unwrap()).collect();
     assert_eq!(
         files,
-        BTreeSet::from(["crates/ledger/src/clock.rs", "crates/ledger/src/db.rs"]),
+        BTreeSet::from([
+            "crates/ledger/src/clock.rs",
+            "crates/ledger/src/db.rs",
+            "crates/service/src/workers.rs"
+        ]),
         "{found:?}"
     );
     assert!(found.iter().any(|s| s.ends_with("to_zoned")));

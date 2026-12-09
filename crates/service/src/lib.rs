@@ -3,6 +3,7 @@
 pub mod app;
 pub mod config;
 pub mod db;
+pub mod metrics;
 pub mod operator;
 pub mod shutdown;
 pub mod sweep;

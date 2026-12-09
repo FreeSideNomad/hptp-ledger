@@ -247,6 +247,7 @@ async fn spawn_service(db_url: &str, product: &Path) -> (Service, Urls) {
         workers: WORKERS,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(1),
+        metrics_addr: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(service::app::serve(config, command, operator, async {

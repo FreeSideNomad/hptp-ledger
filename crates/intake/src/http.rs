@@ -37,11 +37,28 @@ pub struct Api {
 
 /// The command API, for clients: open an account, deposit, withdraw.
 pub fn command_router(api: Api) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/accounts", post(open))
         .route("/accounts/{id}/deposits", post(deposit))
         .route("/accounts/{id}/withdrawals", post(withdrawal))
-        .with_state(api)
+        .with_state(api);
+    count_statuses(router)
+}
+
+/// Count every answer under `hptp_intake_requests_total{status}`, by its HTTP status code
+/// (without a recorder installed this does nothing).
+pub fn count_statuses(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        async |req: axum::extract::Request, next: axum::middleware::Next| {
+            let response = next.run(req).await;
+            metrics::counter!(
+                "hptp_intake_requests_total",
+                "status" => response.status().as_u16().to_string()
+            )
+            .increment(1);
+            response
+        },
+    ))
 }
 
 /// The operator API: list, retry and cancel TSQ entries. A cancel publishes a rejection for

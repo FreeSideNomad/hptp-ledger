@@ -81,8 +81,9 @@ pub async fn serve(
     let handler = api.handler.clone();
     let (stop, stopped) = watch::channel(false);
     let mut tasks = JoinSet::new();
-    for _ in 0..config.workers {
+    for n in 1..=config.workers {
         tasks.spawn(workers::supervise(
+            n,
             url.clone(),
             handler.clone(),
             reliable_command::worker::Config::default(),

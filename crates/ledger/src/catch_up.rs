@@ -56,7 +56,7 @@ pub async fn catch_up(
         row.last_hash.clone(),
         now,
     );
-    dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
+    dayend::book(&tx, rt, &mut ev, row.id, &rolled.days, "catch_up").await?;
     let (announced, publish) = dayend::announcement(
         Announcer::Sweep,
         row.day_end_failed,

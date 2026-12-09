@@ -83,3 +83,22 @@ fn neither_the_token_nor_the_database_url_is_in_the_debug_output() {
     // the other settings are shown
     assert!(shown.contains("workers: 4"), "{shown}");
 }
+
+#[test]
+fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+    assert_eq!(Config::from_env(env(&[])).unwrap().metrics_addr, None);
+    assert_eq!(
+        Config::from_env(env(&[("METRICS_ADDR", "")]))
+            .unwrap()
+            .metrics_addr,
+        None
+    );
+    assert_eq!(
+        Config::from_env(env(&[("METRICS_ADDR", "0.0.0.0:9100")]))
+            .unwrap()
+            .metrics_addr,
+        Some("0.0.0.0:9100".parse().unwrap())
+    );
+    let e = Config::from_env(env(&[("METRICS_ADDR", "nine-thousand")])).unwrap_err();
+    assert!(e.contains("METRICS_ADDR"), "{e}");
+}

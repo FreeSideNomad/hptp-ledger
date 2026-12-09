@@ -28,6 +28,9 @@ pub struct Config {
     pub clock: Clock,
     /// `SWEEP_INTERVAL_SECS`, default 60, at least 1: the pause between sweep passes.
     pub sweep_interval: Duration,
+    /// `METRICS_ADDR`, optional (unset or empty: no endpoint): where `GET /metrics` is served,
+    /// on its own listener.
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl fmt::Debug for Config {
@@ -42,6 +45,7 @@ impl fmt::Debug for Config {
             .field("workers", &self.workers)
             .field("clock", &self.clock)
             .field("sweep_interval", &self.sweep_interval)
+            .field("metrics_addr", &self.metrics_addr)
             .finish()
     }
 }
@@ -87,6 +91,10 @@ impl Config {
         if sweep_secs == 0 {
             return Err("SWEEP_INTERVAL_SECS must be at least 1".into());
         }
+        let metrics_addr = match var("METRICS_ADDR").filter(|v| !v.is_empty()) {
+            None => None,
+            Some(v) => Some(v.parse().map_err(|e| format!("METRICS_ADDR={v:?}: {e}"))?),
+        };
         Ok(Config {
             database_url: required("DATABASE_URL")?,
             product_path: required("PRODUCT_PATH")?.into(),
@@ -96,6 +104,7 @@ impl Config {
             workers,
             clock,
             sweep_interval: Duration::from_secs(sweep_secs),
+            metrics_addr,
         })
     }
 }

@@ -25,6 +25,7 @@ async fn main() -> Result<(), String> {
     };
     let command = bind(config.command_addr).await?;
     let operator = bind(config.operator_addr).await?;
+    service::metrics::install(config.metrics_addr).await?;
     tracing::info!(?config, "listening");
     service::app::serve(config, command, operator, shutdown).await
 }

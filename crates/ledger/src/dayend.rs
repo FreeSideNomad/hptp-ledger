@@ -243,18 +243,30 @@ pub fn pending_or_flag(
     }
 }
 
-/// Book rolled days: per day, its ledger entries and their events, then `day_closed`.
+/// Count `days` rolled days under `hptp_rolls_total{by}`: `by` is `command` (an account's first
+/// command after midnight) or `catch_up` (the sweep, the operator's roll). Without a recorder
+/// installed this does nothing.
+pub fn count_rolled_days(days: usize, by: &'static str) {
+    if days > 0 {
+        metrics::counter!("hptp_rolls_total", "by" => by).increment(days as u64);
+    }
+}
+
+/// Book rolled days: per day, its ledger entries and their events, then `day_closed`. `by` says
+/// who rolled them, for [`count_rolled_days`].
 pub async fn book(
     c: &impl GenericClient,
     rt: &AccountTypeRuntime,
     ev: &mut AccountEvents,
     account_id: i64,
     days: &[RolledDay],
+    by: &'static str,
 ) -> Result<(), LedgerError> {
     for d in days {
         store::insert_ledger(c, account_id, d.booking_date, None, &d.postings).await?;
         ev.postings(rt.product(), d.booking_date, None, &d.postings)?;
         ev.day_closed(rt.product(), d.booking_date, d.day, &d.positions, d.late);
     }
+    count_rolled_days(days.len(), by);
     Ok(())
 }
