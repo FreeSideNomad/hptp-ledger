@@ -22,8 +22,32 @@ const ROLES: &[Role] = &[
     Role {
         name: "all",
         binary: "hptp-ledger",
-        args: &[],
-        about: "the ledger service: migrations at start, the APIs, the workers and the sweep",
+        args: &["all"],
+        about: "the ledger service in one process: migrations at start, the APIs, the workers and the sweep",
+    },
+    Role {
+        name: "migrate",
+        binary: "hptp-ledger",
+        args: &["migrate"],
+        about: "apply the ledger's schema, then exit (one-shot)",
+    },
+    Role {
+        name: "api",
+        binary: "hptp-ledger",
+        args: &["api"],
+        about: "the command and operator APIs (any number of replicas)",
+    },
+    Role {
+        name: "worker",
+        binary: "hptp-ledger",
+        args: &["worker"],
+        about: "the intake workers and /health (any number of replicas)",
+    },
+    Role {
+        name: "sweep",
+        binary: "hptp-ledger",
+        args: &["sweep"],
+        about: "the sweep (one replica)",
     },
     Role {
         name: "archiver",

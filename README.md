@@ -83,6 +83,16 @@ This starts PostgreSQL 17 with pgmq and the ledger service. The command API is o
 
 The image holds every binary behind one entry point, `hptp <role>`: `all` is the ledger service, and `archiver`, `gl`, `readstore`, `recon` and `load` are the others (`docker run --rm hptp-ledger help` lists them).
 
+The ledger binary splits into roles, `hptp <role>`:
+
+| Role | Runs | Replicas |
+|---|---|---|
+| `migrate` | applies the schema, then exits | one-shot |
+| `api` | the command API (8080) and operator API (8081) | N |
+| `worker` | the intake workers, with `/health` | N containers, each `WORKERS` workers |
+| `sweep` | the sweep | one |
+| `all` | everything above in one process (the default; the local run) | one |
+
 ## Load testing
 
 The load harness (`harness/`, binary `hptp-load`) drives the whole platform through simulated days and checks every output against a reference model. Its `ci` profile runs on containers it starts itself, as part of `cargo test`. The longer profiles run on the deployed stack in `deploy/stack`, through the `Makefile`, with `hptp-load` from the image: only Docker is needed.

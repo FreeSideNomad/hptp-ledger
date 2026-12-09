@@ -4,8 +4,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-const ROLES: [&str; 7] = [
+const ROLES: [&str; 11] = [
     "all",
+    "migrate",
+    "api",
+    "worker",
+    "sweep",
     "archiver",
     "gl",
     "readstore",
@@ -30,6 +34,10 @@ fn help_lists_every_role() {
         );
     }
     assert!(text.contains("hptp-ledger"), "{text}");
+    assert!(
+        !text.lines().any(|l| l.trim_start().starts_with("ledger")),
+        "no ledger role in:\n{text}"
+    );
 }
 
 #[test]
@@ -66,7 +74,9 @@ fn fake(binary: &str) -> (PathBuf, PathBuf) {
 fn a_role_runs_its_binary_with_the_arguments_and_the_environment() {
     for (role, binary, prefix) in [
         ("gl", "hptp-gl", ""),
-        ("all", "hptp-ledger", ""),
+        ("all", "hptp-ledger", "all "),
+        ("worker", "hptp-ledger", "worker "),
+        ("migrate", "hptp-ledger", "migrate "),
         ("load", "hptp-load", "serve "),
     ] {
         let (dir, out) = fake(binary);
