@@ -22,11 +22,13 @@ const q = (node: string, field: string, promql: string | ((d: number) => string)
 
 const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`;
 
+// The `worker` label repeats in every worker container (each labels its workers 1..W), so the
+// worker queries keep `instance`; `workers.busy` is unaggregated and carries it already.
 export const QUERIES: readonly Query[] = [
   q("intake", "by_status", "sum by (status) (rate(hptp_intake_requests_total[10s]))"),
-  q("workers", "commands_per_s", "sum by (worker) (rate(hptp_worker_commands_total[10s]))"),
+  q("workers", "commands_per_s", "sum by (instance, worker) (rate(hptp_worker_commands_total[10s]))"),
   q("workers", "busy", "rate(hptp_worker_handle_seconds_sum[10s])"),
-  q("workers", "p99_s", "histogram_quantile(0.99, sum by (worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))"),
+  q("workers", "p99_s", "histogram_quantile(0.99, sum by (instance, worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))"),
   q("rolls", "by", "sum by (by) (rate(hptp_rolls_total[10s]))"),
   q("postgres", "commits_per_s", 'rate(pg_stat_database_xact_commit{datname="ledger"}[10s])'),
   q("postgres", "live_rows", 'pg_stat_user_tables_n_live_tup{schemaname="public",relname=~"account|ledger_entry|command_outcome"}'),

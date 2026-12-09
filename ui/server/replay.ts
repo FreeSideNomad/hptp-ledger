@@ -20,6 +20,11 @@ function latest<T extends { t_ms: number }>(list: T[], t: number): T | undefined
   return pick;
 }
 
+/** The form a worker query had before plan 11 grouped by `instance` too (`sum by (worker...`):
+ *  recordings made before then hold only that form. Their answers carry no `instance` and read as
+ *  one worker container, which they were. */
+export const preContainersQuery = (query: string): string => query.replaceAll("by (instance, worker", "by (worker");
+
 const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 const notRecorded = (what: string) =>
   Response.json({ error: "not_recorded", message: `replay has no answer for ${what}` }, { status: 404 });
@@ -44,7 +49,8 @@ export async function loadReplay(dir: string) {
     },
     prom(query: string): Response {
       const t = elapsed();
-      const row = latest(prom.filter((r) => r.query === query), t);
+      const old = preContainersQuery(query);
+      const row = latest(prom.filter((r) => r.query === query), t) ?? latest(prom.filter((r) => r.query === old), t);
       if (!row) return notRecorded(`query ${query}`);
       return Response.json(row.body);
     },

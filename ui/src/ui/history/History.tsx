@@ -5,7 +5,7 @@ import type { ScatterPoint } from "./ScatterChart";
 import { ScatterChart } from "./ScatterChart";
 import { RunTable } from "./RunTable";
 import { Overlay } from "./Overlay";
-import { isEnded } from "../../api/types";
+import { isEnded, workerShape } from "../../api/types";
 
 /** The run history screen: metric and profile pills, two scatters, the overlay and the table. */
 export function History() {
@@ -37,7 +37,7 @@ export function History() {
   const leftOut = settled.length - charted.length;
   // a run whose ledger_rows_end is null (not read at the end) is left off the volume chart only
   const points = (axis: "workers" | "volume"): ScatterPoint[] => plotted.flatMap(({ id, res }) => {
-    const x = axis === "workers" ? res.params.workers : res.ledger_rows_end;
+    const x = axis === "workers" ? workerShape(res.params).total : res.ledger_rows_end; // workers in all
     return x === null ? [] : [{
       id, label: id, group: comparableKey(res, axis), groupLabel: groupLabel(res, axis), x, y: res.headline[def.key]!,
     }];

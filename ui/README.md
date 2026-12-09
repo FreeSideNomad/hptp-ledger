@@ -68,7 +68,9 @@ into `<dir>`, one JSON-lines file per kind. Use the UI as normal, then stop it w
 - the metrics stream of a run id by replaying only that run's rows of `stream.jsonl` (rows without
   a `run` belong to every run), rebased to that run's first row: each is sent when its `t_ms`
   spacing from that first row has passed since the client connected;
-- a Prometheus query the same way as a plain request, matched on the `query` parameter.
+- a Prometheus query the same way as a plain request, matched on the `query` parameter; a worker
+  query not recorded as sent (`sum by (instance, worker ...`) falls back to its form before plan 11
+  (`sum by (worker ...`), so recordings of one worker container still replay.
 
 Hand-written fixtures, one per route of the control API, are in `test/fixtures/`; recordings of
 real runs go beside them in `test/fixtures/<profile>-<date>/`.

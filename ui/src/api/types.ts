@@ -1,5 +1,6 @@
 // Types of the harness's control API, written by hand from what plan 10 serializes at
-// hptp-ledger commit 3c7bfe5 (harness/src/api.rs, control.rs, measure.rs, verify.rs).
+// hptp-ledger commit 3c7bfe5 (harness/src/api.rs, control.rs, measure.rs, verify.rs), and the
+// worker containers of plan 11 as 1a25318 serializes them (control.rs `Overrides`, `Params`).
 // serde's rules as the Rust code uses them: an Option with skip_serializing_if is absent when
 // None (optional here); an Option without it is null (`| null` here); jiff Timestamp is an
 // RFC 3339 string with up to nine fractional digits; jiff Date is "YYYY-MM-DD"; a tuple is an
@@ -91,7 +92,10 @@ export interface RunListItem {
 }
 
 export interface Overrides {
+  /** Workers per worker container. */
   workers?: number;
+  /** Worker containers, 1–8 (plan 11; the deployed stack only). */
+  worker_containers?: number;
   accounts?: number;
   commands_per_day?: number;
   shape?: Shape;
@@ -106,9 +110,20 @@ export interface StackState {
   current_run: string | null; // the run not ended, if any (3c7bfe5)
 }
 
+/** The most intake workers a run may have in all, `workers` × `worker_containers`
+ *  (control.rs `MAX_WORKERS_TOTAL`); the harness's `bad_override` is the authority. */
+export const MAX_WORKERS_TOTAL = 128;
+
 export interface Results {
   params: {
-    profile: string; seed: number; workers: number; accounts: number;
+    profile: string; seed: number;
+    /** Workers per worker container. */
+    workers: number;
+    /** Absent in runs before plan 11 (read as 1): use `workerShape`. */
+    worker_containers?: number;
+    /** `workers` × `worker_containers`; absent before plan 11 (read as `workers`): use `workerShape`. */
+    workers_total?: number;
+    accounts: number;
     commands_per_day: number; shape: Shape;
   };
   ledger_rows_end: number | null; // null when the ledger could not be read at the end
@@ -132,6 +147,13 @@ export interface Results {
  *  `negative_publish_latencies`, `published_by_type`, `rejection_share`. */
 export const RESULTS_IGNORED_KEYS: readonly string[] = ["accepted", "commits", "criteria", "error", "faults",
   "figures", "findings", "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status"];
+
+/** A run's worker containers and its workers in all; results without the plan 11 fields
+ *  (older runs) are one container, `workers` in all. */
+export function workerShape(p: Results["params"]): { containers: number; total: number } {
+  const containers = p.worker_containers ?? 1;
+  return { containers, total: p.workers_total ?? p.workers * containers };
+}
 
 /** `run_id` comes with `run_active` only (3c7bfe5): the run not ended. */
 export interface ApiError { error: string; message: string; run_id?: string }
@@ -210,7 +232,8 @@ export const isStackState = (v: unknown): v is StackState => shapeOf({
 
 export const isResults = (v: unknown): v is Results => shapeOf({
   params: shapeOf({
-    profile: str, seed: num, workers: num, accounts: num, commands_per_day: num, shape: isShape,
+    profile: str, seed: num, workers: num, worker_containers: opt(num), workers_total: opt(num),
+    accounts: num, commands_per_day: num, shape: isShape,
   }),
   ledger_rows_end: nullable(num),
   metrics: shapeOf({ on: bool, scrape_interval_s: nullable(num) }),

@@ -4,7 +4,7 @@ import { useRun } from "../../store/run";
 import type { Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
-import { WorkerTiles, workerIds } from "./WorkerTiles";
+import { TILE_GRID, WorkerTiles, tilesHeight, workerCount, workerGroups } from "./WorkerTiles";
 import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, lastValue, sum, where, type Samples } from "./format";
 
 const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
@@ -23,9 +23,9 @@ export function Diagram() {
   const v = useProm((s) => s.values);
   const snap: Snapshot | undefined = useRun((s) => s.snapshots.at(-1));
 
-  const workers = workerIds(v);
-  const rows = Math.max(1, Math.ceil(workers.length / 4));
-  const dy = (rows - 1) * 80;
+  // workers are (instance, worker) pairs: each worker container labels its workers 1..W
+  const groups = workerGroups(v);
+  const dy = tilesHeight(groups) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
   const H = 640 + dy + storeH(4) + 20;
 
   const acceptedRate = snap ? lastValue(snap.throughput.accepted_per_s) : null;
@@ -103,7 +103,8 @@ export function Diagram() {
           <Row k="parked (TSQ)" v={snap ? fmt(snap.queue.parked) : DASH} />
         </Node>
 
-        <Node name="intake workers" title={`intake workers × ${off("workers.commands_per_s", "workers.busy", "workers.p99_s") ? DASH : workers.length}`} sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
+        <Node name="intake workers" title={`intake workers × ${off("workers.commands_per_s", "workers.busy", "workers.p99_s") ? DASH : workerCount(groups)}`}
+          sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
           off={off("workers.commands_per_s", "workers.busy", "workers.p99_s")}>
           <WorkerTiles values={v} />
         </Node>

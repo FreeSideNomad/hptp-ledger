@@ -6,6 +6,7 @@ import { cleanup, render, waitFor, within } from "@testing-library/react";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startServer } from "../server/serve";
+import { preContainersQuery } from "../server/replay";
 import { createHarness } from "../src/api/harness";
 import * as t from "../src/api/types";
 import { QUERIES, buildQuery, poll } from "../src/prom/queries";
@@ -141,8 +142,10 @@ for (const dir of recordings) describe(`recording ${dir}: structure against type
 
   test("prom: every answer is a successful vector, every recorded query is one the UI sends, and every UI query is recorded", () => {
     const norm = (q: string) => q.replace(/\[\d+s\]/g, "[Ns]");
-    const ui = new Set(QUERIES.map((q) => norm(buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 }))));
+    // a recording made before plan 11 holds the worker queries without `instance` (replay falls back to them)
     const rec = new Set(P.map((r) => norm(r.query)));
+    const ui = new Set(QUERIES.map((q) => norm(buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })))
+      .map((q) => (rec.has(q) ? q : preContainersQuery(q))));
     expect([...rec].filter((q) => !ui.has(q))).toEqual([]);
     expect([...ui].filter((q) => !rec.has(q))).toEqual([]);
     for (const r of P) {

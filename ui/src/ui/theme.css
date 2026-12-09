@@ -132,3 +132,11 @@ a { color: var(--cyan); }
 .table-card .hi { color: var(--text-cyan); font-weight: 700; }
 .table-card input[type="checkbox"] { width: 18px; height: 18px; }
 .res-passed { color: var(--text-lime); } .res-failed { color: var(--text-magenta); } .res-stopped { color: var(--text-amber); }
+/* worker containers (plan 11): one labelled group per instance; compact tiles above 16 workers in all.
+   Row pitches match TILE_GRID and GROUP_HEAD in WorkerTiles.tsx. */
+.wgroup { margin-bottom: 2px; }
+.wgroup-h { height: 14px; font-size: 9px; line-height: 14px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.workers.compact { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px; }
+.wtile.compact { padding: 1px 2px; font-size: 8px; line-height: 1.2; border-radius: 4px; overflow: hidden; white-space: nowrap; }
+.wtile.compact .bar { height: 3px; margin-top: 2px; }
+.wtile.compact .bar > div { height: 3px; }

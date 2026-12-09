@@ -171,3 +171,27 @@ describe("plan 10's review fixes (3c7bfe5)", () => {
     expect(t.isResults(r)).toBe(true);
   });
 });
+
+describe("plan 11's worker containers (1a25318)", () => {
+  test("results params with worker_containers and workers_total are accepted and read as written", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    r.params.workers = 4; r.params.worker_containers = 4; r.params.workers_total = 16;
+    expect(t.isResults(r)).toBe(true);
+    expect(t.workerShape(r.params)).toEqual({ containers: 4, total: 16 });
+  });
+  test("results params without them (an older or a local run) are accepted as one container, workers in all", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    delete r.params.worker_containers; delete r.params.workers_total;
+    r.params.workers = 8;
+    expect(t.isResults(r)).toBe(true);
+    expect(t.workerShape(r.params)).toEqual({ containers: 1, total: 8 });
+  });
+  test("a wrong type for either is rejected", async () => {
+    for (const k of ["worker_containers", "workers_total"]) {
+      const r = await fixture<any>("runs-id-results.json");
+      r.params[k] = "4";
+      expect([k, t.isResults(r)]).toEqual([k, false]);
+    }
+  });
+  test("the most workers in all is the harness's MAX_WORKERS_TOTAL", () => expect(t.MAX_WORKERS_TOTAL).toBe(128));
+});

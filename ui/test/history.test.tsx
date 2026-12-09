@@ -27,9 +27,10 @@ const base = (): Results => ({
   headline: { published_per_s_median: 800, published_per_s_p5: 400, accept_p99_ms: 14, publish_p99_ms: 130, ordinary_roll_s: 1.8 },
   published_per_s: [[1, 5], [2, 6]],
 });
-const mk = (over: { workers?: number; accounts?: number; rows?: number; med?: number; series?: Array<[number, number]>; metricsOn?: boolean }): Results => {
+const mk = (over: { workers?: number; containers?: number; accounts?: number; rows?: number; med?: number; series?: Array<[number, number]>; metricsOn?: boolean }): Results => {
   const r = base();
   if (over.workers) r.params.workers = over.workers;
+  if (over.containers) { r.params.worker_containers = over.containers; r.params.workers_total = r.params.workers * over.containers; }
   if (over.accounts) r.params.accounts = over.accounts;
   if (over.rows) r.ledger_rows_end = over.rows;
   if (over.med) r.headline.published_per_s_median = over.med;
@@ -59,6 +60,45 @@ describe("comparableKey", () => {
     expect(comparableKey(mk({ metricsOn: false }), "workers")).not.toBe(comparableKey(mk({}), "workers"));
     const open = base(); open.params.shape = { open: { rate: 100 } };
     expect(comparableKey(open, "volume")).not.toBe(comparableKey(base(), "volume"));
+  });
+});
+
+describe("worker containers (plan 11)", () => {
+  const four4 = () => mk({ workers: 4, containers: 4 }), one16 = () => mk({ workers: 16, containers: 1 });
+  test("4 containers × 4 and 1 container × 16 are in different groups on both axes", () => {
+    expect(comparableKey(four4(), "workers")).not.toBe(comparableKey(one16(), "workers"));
+    expect(comparableKey(four4(), "volume")).not.toBe(comparableKey(one16(), "volume"));
+  });
+  test("a run without worker_containers groups with one written as 1 container", () => {
+    const old = mk({ workers: 16 }), now = one16();
+    expect(comparableKey(old, "workers")).toBe(comparableKey(now, "workers"));
+    expect(comparableKey(old, "volume")).toBe(comparableKey(now, "volume"));
+  });
+  test("runs differing only in containers × workers per container share the workers-axis key with their own container count", () => {
+    expect(comparableKey(mk({ workers: 2, containers: 4 }), "workers")).toBe(comparableKey(four4(), "workers"));
+  });
+  test("the workers axis plots workers in all: 4 × 4 and 1 × 16 sit at the same x on two lines", () => {
+    historyStore.setState({
+      runs: [item("a"), item("b"), item("c"), item("d")],
+      results: { a: four4(), b: mk({ workers: 2, containers: 4 }), c: one16(), d: mk({ workers: 8, containers: 1 }) },
+    });
+    const { container } = render(<History />);
+    const chart = screen.getByRole("region", { name: /against workers/ });
+    const dot = (id: string) => within(chart).getByRole("button", { name: new RegExp(`^${id}:`) });
+    expect(dot("a").style.left).toBe(dot("c").style.left);
+    expect(dot("a").getAttribute("aria-label")).toContain("workers 16");
+    expect(within(chart).getAllByText(/^━/)).toHaveLength(2);
+    expect(within(chart).getByText(/4 containers/)).toBeTruthy();
+    expect(container.querySelectorAll("polyline").length).toBeGreaterThanOrEqual(2);
+  });
+  test("the table has a containers column; a run without the field shows 1", () => {
+    historyStore.setState({ runs: [item("a"), item("old")], results: { a: four4(), old: mk({ workers: 8 }) } });
+    render(<RunTable />);
+    const headers = screen.getAllByRole("columnheader").map((h) => h.textContent);
+    const col = headers.indexOf("containers");
+    expect(col).toBeGreaterThan(0);
+    const cell = (id: string) => screen.getByText(id, { selector: "td" }).closest("tr")!.querySelectorAll("td")[col]!.textContent;
+    expect([cell("a"), cell("old")]).toEqual(["4", "1"]);
   });
 });
 

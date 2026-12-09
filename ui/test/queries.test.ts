@@ -30,12 +30,12 @@ describe("queries", () => {
     expect(q("postgres.commits_per_s")).toBe('rate(pg_stat_database_xact_commit{datname="ledger"}[10s])');
     expect(q("debezium.events_per_s")).toBe("rate(debezium_metrics_TotalNumberOfEventsSeen[10s])");
   });
-  test("the worker queries are the spec's", () => {
+  test("the worker queries keep instance: worker labels repeat in every worker container", () => {
     const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
     const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);
-    expect(q("workers.commands_per_s")).toBe("sum by (worker) (rate(hptp_worker_commands_total[10s]))");
+    expect(q("workers.commands_per_s")).toBe("sum by (instance, worker) (rate(hptp_worker_commands_total[10s]))");
     expect(q("workers.busy")).toBe("rate(hptp_worker_handle_seconds_sum[10s])");
-    expect(q("workers.p99_s")).toBe("histogram_quantile(0.99, sum by (worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))");
+    expect(q("workers.p99_s")).toBe("histogram_quantile(0.99, sum by (instance, worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))");
     expect(q("intake.by_status")).toBe("sum by (status) (rate(hptp_intake_requests_total[10s]))");
     expect(q("rolls.by")).toBe("sum by (by) (rate(hptp_rolls_total[10s]))");
   });

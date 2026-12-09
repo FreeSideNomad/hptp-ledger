@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import { createStore } from "zustand";
 import { HarnessError } from "../src/api/harness";
 import type { Profile, StackState, Status } from "../src/api/types";
-import { ControlPanel, type ControlApi } from "../src/ui/control/ControlPanel";
+import { ControlPanel, WORKERS, type ControlApi } from "../src/ui/control/ControlPanel";
 import { createRunStore } from "../src/store/run";
 import { fixture } from "./fixtures";
 
@@ -82,6 +82,51 @@ describe("ControlPanel start", () => {
     const r = await mount();
     expect(within(r.getByRole("group", { name: "accounts" })).getByText(/profile: 200/)).toBeTruthy();
     expect(within(r.getByRole("group", { name: "workers" })).getByText(/profile/)).toBeTruthy();
+  });
+});
+
+describe("ControlPanel worker containers (plan 11)", () => {
+  const pick = (r: Awaited<ReturnType<typeof mount>>, group: string, name: string) =>
+    fireEvent.click(within(r.getByRole("group", { name: group })).getByRole("button", { name }));
+  test("the deployed stack offers 1, 2, 4 and 8 worker containers, and Start sends the one picked", async () => {
+    const r = await mount();
+    const g = within(await r.findByRole("group", { name: "worker containers" }));
+    expect(g.getAllByRole("button").map((b) => b.textContent)).toEqual(["1", "2", "4", "8"]);
+    pick(r, "workers", "16");
+    pick(r, "worker containers", "8");
+    expect(r.queryByText(/above 128/)).toBeNull();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, { workers: 16, worker_containers: 8 }]);
+  });
+  test("the local stack does not offer worker containers", async () => {
+    stackAns = { ...stackAns, stack: "local" };
+    const r = await mount();
+    await r.findByText(/local stack/);
+    expect(r.queryByRole("group", { name: "worker containers" })).toBeNull();
+  });
+  test("workers × worker containers above 128 is refused in the panel, with the reason", async () => {
+    WORKERS.push(32);
+    try {
+      const r = await mount();
+      await r.findByRole("group", { name: "worker containers" });
+      pick(r, "workers", "32");
+      pick(r, "worker containers", "8");
+      expect(r.getByText("workers 32 × worker containers 8 = 256 is above 128")).toBeTruthy();
+      const startBtn = r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
+      expect(startBtn.disabled).toBe(true);
+      fireEvent.click(startBtn);
+      expect(api.start).not.toHaveBeenCalled();
+      pick(r, "worker containers", "4"); // 32 × 4 = 128: allowed
+      expect(r.queryByText(/is above 128/)).toBeNull();
+      expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
+    } finally { WORKERS.pop(); }
+  });
+  test("with workers left to the stack's default the panel does not refuse", async () => {
+    const r = await mount();
+    await r.findByRole("group", { name: "worker containers" });
+    pick(r, "worker containers", "8");
+    expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 

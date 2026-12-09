@@ -2,13 +2,15 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 import { HarnessError, harness, type Harness } from "../../api/harness";
-import { isEnded, type Criterion, type Overrides, type Profile, type StackState } from "../../api/types";
+import { MAX_WORKERS_TOTAL, isEnded, type Criterion, type Overrides, type Profile, type StackState } from "../../api/types";
 import { runStore, type RunState } from "../../store/run";
 import { fmt } from "../live/format";
 
 export type ControlApi = Pick<Harness, "profiles" | "stack" | "resetStack" | "start" | "stop">;
 
 export const WORKERS = [1, 2, 4, 8, 16];
+/** Worker containers (plan 11), offered for the deployed stack only. */
+export const WORKER_CONTAINERS = [1, 2, 4, 8];
 export const ACCOUNTS: Array<[number, string]> = [[1000, "1k"], [10_000, "10k"], [100_000, "100k"], [1_000_000, "1M"]];
 export const COMMANDS = [10, 20, 50];
 export const CLOSED_C = [128, 256, 512, 1024];
@@ -53,6 +55,13 @@ function KindPills({ value, onPick, disabled }: { value: "closed" | "open" | nul
 }
 const plain = (xs: number[]): Array<[number, string]> => xs.map((x) => [x, String(x)]);
 
+/** Why the panel refuses a worker shape, or null. Only when both numbers are picked: with
+ *  `workers` left to the stack's default the harness checks it (its `bad_override` is the authority). */
+export function workersTotalError(workers: number | null, containers: number | null): string | null {
+  if (workers === null || containers === null || workers * containers <= MAX_WORKERS_TOTAL) return null;
+  return `workers ${workers} × worker containers ${containers} = ${workers * containers} is above ${MAX_WORKERS_TOTAL}`;
+}
+
 /** The run control panel: profile, override pills, Start/Stop, the three criteria and the stack. */
 export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }: { api?: ControlApi; store?: StoreApi<RunState>; pollMs?: number }) {
   const runId = useStore(store, (s) => s.runId);
@@ -64,6 +73,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [profile, setProfile] = useState<string | null>(null);
   const [workers, setWorkers] = useState<number | null>(null);
+  const [containers, setContainers] = useState<number | null>(null);
   const [accounts, setAccounts] = useState<number | null>(null);
   const [cmds, setCmds] = useState<number | null>(null);
   const [shape, setShape] = useState<ShapeSel>(null);
@@ -105,11 +115,16 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
   const seedNum = seed.trim() === "" ? undefined : Number(seed);
   const seedBad = seed.trim() !== "" && !(/^\d+$/.test(seed.trim()) && Number.isSafeInteger(seedNum));
   const prof = profiles.find((p) => p.name === profile);
+  // worker containers exist on the deployed stack only: not shown, and so never sent, otherwise
+  const deployed = stack?.stack === "deployed";
+  const pickedContainers = deployed ? containers : null;
+  const totalBad = workersTotalError(workers, pickedContainers);
 
   const overrides = (): Overrides | undefined => {
     if (noStackApi) return undefined;
     const o: Overrides = {};
     if (workers !== null) o.workers = workers;
+    if (pickedContainers !== null) o.worker_containers = pickedContainers;
     if (accounts !== null) o.accounts = accounts;
     if (cmds !== null) o.commands_per_day = cmds;
     if (shape) o.shape = shape.kind === "closed" ? { closed: { c: shape.value } } : { open: { rate: shape.value } };
@@ -117,7 +132,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
   };
 
   const start = async () => {
-    if (!profile || busy) return;
+    if (!profile || busy || totalBad) return;
     setBusy(true); setNotice(null);
     try {
       const id = await api.start(profile, seedNum, overrides());
@@ -195,6 +210,8 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       ) : (
         <>
           <Pills label="workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
+          {deployed && <Pills label="worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint="1" />}
+          {totalBad && <div className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{totalBad}</div>}
           <Pills label="accounts" options={ACCOUNTS} value={accounts} onPick={setAccounts} disabled={lock} hint={`profile: ${prof ? fmt(prof.accounts) : "—"}`} />
           <Pills label="commands per account per day" options={plain(COMMANDS)} value={cmds} onPick={setCmds} disabled={lock} hint="profile" />
           <KindPills value={shape?.kind ?? null} disabled={lock}
@@ -214,7 +231,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       <div className="actions">
         {lock
           ? <button type="button" className="stop-btn" onClick={stop}>■ STOP</button>
-          : <button type="button" className="start-btn" disabled={!profile || seedBad || busy || resetting} onClick={start}>▶ START RUN</button>}
+          : <button type="button" className="start-btn" disabled={!profile || seedBad || busy || resetting || totalBad !== null} onClick={start}>▶ START RUN</button>}
       </div>
 
       {notice && (

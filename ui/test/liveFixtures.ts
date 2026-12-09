@@ -34,3 +34,15 @@ export const promOn = (): PollResult => ({
   "recon.reports": [s(4)],
   "recon.checks": [s(9)],
 });
+
+/** promOn with its worker queries as `perContainer` workers (labelled 1..n) in each of `instances`. */
+export const promContainers = (instances: string[], perContainer: number): PollResult => {
+  const each = (f: (i: number, n: number) => number) => instances.flatMap((instance, i) =>
+    Array.from({ length: perContainer }, (_, w) => s(f(i, w + 1), { instance, job: "ledger", worker: String(w + 1) })));
+  return {
+    ...promOn(),
+    "workers.commands_per_s": each((i, n) => 100 * (i + 1) + n),
+    "workers.busy": each(() => 0.5),
+    "workers.p99_s": each((i, n) => 0.001 * (10 * (i + 1) + n)),
+  };
+};

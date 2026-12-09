@@ -2,6 +2,7 @@ import { DASH, fmt, fmtMs, fmtRate, fmtSeconds } from "../live/format";
 import { MAX_SELECTED } from "../../store/history";
 import { useHistory } from "../../store/history";
 import { hasCompareFields, selColor } from "./groups";
+import { workerShape } from "../../api/types";
 
 /** One row per run of GET /runs, joined with the cached results; runs without the ask 3 fields show dashes. */
 export function RunTable() {
@@ -16,7 +17,7 @@ export function RunTable() {
     <section className="card table-card" aria-label="Runs">
       <table>
         <thead><tr>
-          <th className="l">sel</th><th className="l">run</th><th>profile</th><th>W</th><th>accounts</th><th>k</th>
+          <th className="l">sel</th><th className="l">run</th><th>profile</th><th>W</th><th>containers</th><th>accounts</th><th>k</th>
           <th>ledger rows (end)</th><th>median /s</th><th>p5 /s</th><th>p99 accept</th><th>p99 publish</th><th>roll</th><th>metrics</th><th>result</th>
         </tr></thead>
         <tbody>
@@ -35,6 +36,7 @@ export function RunTable() {
                 <td className="l" style={{ color }}>{r.run_id}</td>
                 <td>{r.profile}</td>
                 <td>{ok ? ok.params.workers : DASH}</td>
+                <td>{ok ? workerShape(ok.params).containers : DASH}</td>
                 <td>{ok ? fmt(ok.params.accounts) : DASH}</td>
                 <td>{ok ? ok.params.commands_per_day : DASH}</td>
                 <td>{ok && ok.ledger_rows_end !== null ? ok.ledger_rows_end.toLocaleString("en-US") : DASH}</td>

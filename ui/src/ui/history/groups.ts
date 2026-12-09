@@ -1,4 +1,4 @@
-import type { Results, Series } from "../../api/types";
+import { workerShape, type Results, type Series } from "../../api/types";
 import { fmt, fmtMs } from "../live/format";
 
 export type Axis = "workers" | "volume";
@@ -8,14 +8,16 @@ export type Comparable = Pick<Results, "params" | "metrics">;
 
 /**
  * The key two runs share when they may be joined by a line (spec, "Comparable group").
- * workers axis: profile, accounts, k (commands per account per day), shape, metrics on.
- * volume axis: profile, workers, shape, metrics on.
+ * workers axis: profile, accounts, k (commands per account per day), shape, metrics on, worker containers.
+ * volume axis: profile, workers (per container), shape, metrics on, worker containers.
+ * The workers axis plots workers in all, so 4 containers × 4 and 1 × 16 sit at one x on two lines.
  */
 export function comparableKey(run: Comparable, axis: Axis): string {
   const p = run.params;
+  const { containers } = workerShape(p);
   const parts = axis === "workers"
-    ? [p.profile, p.accounts, p.commands_per_day, JSON.stringify(p.shape), run.metrics.on]
-    : [p.profile, p.workers, JSON.stringify(p.shape), run.metrics.on];
+    ? [p.profile, p.accounts, p.commands_per_day, JSON.stringify(p.shape), run.metrics.on, containers]
+    : [p.profile, p.workers, JSON.stringify(p.shape), run.metrics.on, containers];
   return parts.join("|");
 }
 
@@ -84,9 +86,11 @@ const shapeText = (shape: Results["params"]["shape"]): string => {
 export function groupLabel(run: Comparable, axis: Axis): string {
   const p = run.params;
   const metrics = `metrics ${run.metrics.on ? "on" : "off"}`;
+  const { containers } = workerShape(p);
+  const ctr = containers === 1 ? [] : [`${containers} containers`]; // one container reads as before
   return (axis === "workers"
-    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics]
-    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics]).join(" · ");
+    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics, ...ctr]
+    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics, ...ctr]).join(" · ");
 }
 /** Colour of a dot that is in no selection: its group's. */
 export const GROUP_COLORS = ["#6f78c8", "#c88f6f", "#6fc8a2", "#c86fb0", "#a2c86f"] as const;
