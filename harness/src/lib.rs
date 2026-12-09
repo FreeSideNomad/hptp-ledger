@@ -5,6 +5,7 @@ pub mod drive;
 pub mod faults;
 pub mod generate;
 pub mod observe;
+pub mod outputs;
 pub mod profile;
 pub mod stack;
 pub mod verify;

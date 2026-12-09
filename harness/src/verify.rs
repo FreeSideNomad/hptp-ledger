@@ -1,10 +1,16 @@
-//! The checks (spec, "Verifying a run"): their findings, the allowed list, and V2 and V3. V1 is
-//! the observer's own ([`crate::observe`]); V4 to V9 come with the consumers (Task 6).
+//! The checks (spec, "Verifying a run"): their findings, the allowed list, V2 and V3 at the
+//! barriers, and V4 to V9 after the drain. V1 is the observer's own ([`crate::observe`]).
+//!
+//! V4 to V9 are pure: they compare what [`crate::outputs`] read with the model. The model is the
+//! expectation and the ledger the truth the consumers are held to (spec): an account the ledger
+//! holds and the model never opened (a command whose answer never came) is V2's and V4's
+//! finding, once, and V6 to V9 hold the consumers to the ledger's own record of it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use harness_model::{EventType, Expected, Item, Model, Positions, PostingType, Reason};
+use jiff::ToSpan;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -12,6 +18,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::observe::Seen;
+use crate::outputs::{GlRead, LedgerRead, Outputs, ReadStoreRead, ReconRead, SOURCES, Totals};
 
 /// Which check found something (the control API's `Finding.check`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -97,6 +104,9 @@ impl fmt::Display for Finding {
 pub struct Allowed {
     /// (check, account) pairs allowed on any day.
     pub accounts: BTreeSet<(Check, i64)>,
+    /// (check, account, day): allowed on that day only (cohort A in a failed list on F and
+    /// F + 1).
+    pub account_days: BTreeSet<(Check, i64, Date)>,
 }
 
 impl Allowed {
@@ -105,8 +115,11 @@ impl Allowed {
     }
 
     pub fn allows(&self, f: &Finding) -> bool {
-        f.account
-            .is_some_and(|a| self.accounts.contains(&(f.check, a)))
+        f.account.is_some_and(|a| {
+            self.accounts.contains(&(f.check, a))
+                || f.day
+                    .is_some_and(|d| self.account_days.contains(&(f.check, a, d)))
+        })
     }
 
     /// Marks each finding the list allows as expected.
@@ -467,4 +480,821 @@ fn with_account(f: Finding, account: Option<i64>) -> Finding {
         Some(a) => f.account(a),
         None => f,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// V4 to V9, after the drain.
+// ---------------------------------------------------------------------------------------------
+
+/// What V4 to V9 compare against: the model, the ledger's ids of its accounts, and the run's
+/// transits and days.
+pub struct Scope<'a> {
+    pub model: &'a Model,
+    pub ids: &'a BTreeMap<Uuid, i64>,
+    pub transits: Vec<i32>,
+    pub first: Date,
+    pub last: Date,
+}
+
+impl Scope<'_> {
+    /// Every (transit, day) of the run.
+    pub fn keys(&self) -> Vec<(i32, Date)> {
+        let days: Vec<Date> = self
+            .first
+            .series(1.day())
+            .take_while(|d| *d <= self.last)
+            .collect();
+        self.transits
+            .iter()
+            .flat_map(|t| days.iter().map(move |d| (*t, *d)))
+            .collect()
+    }
+}
+
+/// One posting as the checks compare it; the amount normalised, so 5.0 and 5.00 are one key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Line {
+    pub booking_date: Date,
+    pub value_date: Date,
+    pub posting_type: String,
+    pub adjustment: bool,
+    pub amount: Decimal,
+    pub txn_id: Option<Uuid>,
+}
+
+/// One account as the consumers must hold it.
+#[derive(Clone, Debug)]
+pub struct TruthAccount {
+    pub transit: i32,
+    pub opened_on: Date,
+    /// The model holds it; otherwise it is the ledger's record (V4 reports it).
+    pub known: bool,
+    pub postings: Vec<Line>,
+    /// The model's last day closed (known accounts only).
+    pub closed_through: Option<Date>,
+}
+
+/// What the consumers must hold: the model's accounts, and the ledger's record of any account
+/// the model never opened.
+#[derive(Clone, Debug)]
+pub struct Truth {
+    pub accounts: BTreeMap<i64, TruthAccount>,
+    pub keys: Vec<(i32, Date)>,
+}
+
+/// An event's name and item for a posting (the index's "Events"), from the model's table.
+fn naming(posting_type: &str, adjustment: bool) -> (String, Option<String>) {
+    match lookup(&POSTING_TYPES, posting_type, PostingType::as_str) {
+        Some(pt) => (
+            pt.event(adjustment).as_str().to_string(),
+            if adjustment {
+                pt.item().map(|i| i.as_str().to_string())
+            } else {
+                None
+            },
+        ),
+        None => ("unknown".to_string(), None),
+    }
+}
+
+/// (event type, posting type, adjustment, item): a report's total key.
+pub type TotalKey = (String, String, bool, Option<String>);
+/// A total key and the value date: a report's line key.
+pub type LineKey = (String, String, bool, Option<String>, Date);
+
+fn add<K: Ord>(m: &mut BTreeMap<K, (u64, Decimal)>, k: K, amount: Decimal) {
+    let e = m.entry(k).or_default();
+    e.0 += 1;
+    e.1 += amount;
+}
+
+impl Truth {
+    pub fn new(scope: &Scope, ledger: &LedgerRead) -> Truth {
+        let mut accounts = BTreeMap::new();
+        let known: BTreeSet<Uuid> = scope.model.accounts().collect();
+        for (key, id) in scope.ids {
+            if known.contains(key) {
+                let (transit, opened_on) = scope.model.opened(*key);
+                let postings = scope
+                    .model
+                    .postings(*key)
+                    .iter()
+                    .map(|p| Line {
+                        booking_date: p.booking_date,
+                        value_date: p.value_date,
+                        posting_type: p.posting_type.as_str().to_string(),
+                        adjustment: p.adjustment,
+                        amount: p.amount.normalize(),
+                        txn_id: p.txn_id,
+                    })
+                    .collect();
+                accounts.insert(
+                    *id,
+                    TruthAccount {
+                        transit,
+                        opened_on,
+                        known: true,
+                        postings,
+                        closed_through: scope.model.state(*key).closed_through,
+                    },
+                );
+            } else if let Some(Some(s)) = ledger.accounts.get(id) {
+                let postings = s
+                    .postings
+                    .iter()
+                    .map(|p| Line {
+                        booking_date: p.booking_date,
+                        value_date: p.value_date,
+                        posting_type: p.posting_type.clone(),
+                        adjustment: p.adjustment,
+                        amount: p.amount.normalize(),
+                        txn_id: p.txn_id,
+                    })
+                    .collect();
+                accounts.insert(
+                    *id,
+                    TruthAccount {
+                        transit: s.transit_id,
+                        opened_on: s.opened_on,
+                        known: false,
+                        postings,
+                        closed_through: None,
+                    },
+                );
+            }
+        }
+        Truth {
+            accounts,
+            keys: scope.keys(),
+        }
+    }
+
+    /// The accounts counted in `transit` on `day`: those opened on or before it (index,
+    /// "Completeness").
+    pub fn counted(&self, transit: i32, day: Date) -> BTreeSet<i64> {
+        self.accounts
+            .iter()
+            .filter(|(_, a)| a.transit == transit && a.opened_on <= day)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn booked(&self, transit: i32, day: Date) -> impl Iterator<Item = &Line> {
+        self.accounts
+            .values()
+            .filter(move |a| a.transit == transit)
+            .flat_map(|a| a.postings.iter())
+            .filter(move |p| p.booking_date == day)
+    }
+
+    /// Count and sum per (posting type, adjustment) of the postings booked in `transit` on
+    /// `day`, of the types `kept` keeps.
+    pub fn totals(&self, transit: i32, day: Date, kept: impl Fn(&str) -> bool) -> Totals {
+        let mut m = Totals::new();
+        for p in self.booked(transit, day).filter(|p| kept(&p.posting_type)) {
+            add(&mut m, (p.posting_type.clone(), p.adjustment), p.amount);
+        }
+        m
+    }
+
+    /// A report's totals: per (event type, posting type, adjustment, item).
+    pub fn report_totals(&self, transit: i32, day: Date) -> BTreeMap<TotalKey, (u64, Decimal)> {
+        let mut m = BTreeMap::new();
+        for p in self.booked(transit, day) {
+            let (event, item) = naming(&p.posting_type, p.adjustment);
+            add(
+                &mut m,
+                (event, p.posting_type.clone(), p.adjustment, item),
+                p.amount,
+            );
+        }
+        m
+    }
+
+    /// A report's lines: its totals' keys with the value date.
+    pub fn report_lines(&self, transit: i32, day: Date) -> BTreeMap<LineKey, (u64, Decimal)> {
+        let mut m = BTreeMap::new();
+        for p in self.booked(transit, day) {
+            let (event, item) = naming(&p.posting_type, p.adjustment);
+            add(
+                &mut m,
+                (
+                    event,
+                    p.posting_type.clone(),
+                    p.adjustment,
+                    item,
+                    p.value_date,
+                ),
+                p.amount,
+            );
+        }
+        m
+    }
+}
+
+/// The differences of two count-and-sum maps, amounts compared as decimals.
+fn differ<K: Ord + Clone + fmt::Debug>(
+    want: &BTreeMap<K, (u64, Decimal)>,
+    got: &BTreeMap<K, (u64, Decimal)>,
+) -> Vec<String> {
+    let keys: BTreeSet<&K> = want.keys().chain(got.keys()).collect();
+    keys.into_iter()
+        .filter_map(|k| {
+            let w = want.get(k).copied().unwrap_or_default();
+            let g = got.get(k).copied().unwrap_or_default();
+            (w.0 != g.0 || w.1.normalize() != g.1.normalize()).then(|| {
+                format!(
+                    "{k:?}: expected {} for {}, found {} for {}",
+                    w.0,
+                    w.1.normalize(),
+                    g.0,
+                    g.1.normalize()
+                )
+            })
+        })
+        .collect()
+}
+
+/// The difference of two multisets, as text: what `want` has and `got` lacks, and the reverse.
+fn bag_differ<T: Ord + Clone + fmt::Debug>(want: &[T], got: &[T]) -> Option<String> {
+    let count = |items: &[T]| {
+        let mut m: BTreeMap<T, i64> = BTreeMap::new();
+        for i in items {
+            *m.entry(i.clone()).or_default() += 1;
+        }
+        m
+    };
+    let (w, g) = (count(want), count(got));
+    if w == g {
+        return None;
+    }
+    let less = |a: &BTreeMap<T, i64>, b: &BTreeMap<T, i64>| -> Vec<String> {
+        a.iter()
+            .filter_map(|(k, n)| {
+                let m = b.get(k).copied().unwrap_or(0);
+                (*n > m).then(|| format!("{} × {k:?}", n - m))
+            })
+            .collect()
+    };
+    Some(format!(
+        "missing [{}]; unexpected [{}]",
+        less(&w, &g).join(", "),
+        less(&g, &w).join(", ")
+    ))
+}
+
+fn ids(set: impl IntoIterator<Item = i64>) -> String {
+    let v: Vec<String> = set.into_iter().map(|i| i.to_string()).collect();
+    format!("[{}]", v.join(", "))
+}
+
+/// V4 (spec): the ledger, through contract 3, for every account. Its `version` and `last_hash`
+/// equal the last version observed and the hash of its original bytes; its positions,
+/// `open_day`, `failed_through` and postings from the first day equal the model's. An account
+/// the ledger holds and the model never opened is one finding.
+pub fn ledger(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = outputs
+        .ledger
+        .errors
+        .iter()
+        .map(|e| Finding::new(Check::V4, format!("reading the ledger: {e}")))
+        .collect();
+    let known: BTreeSet<Uuid> = scope.model.accounts().collect();
+    for key in known.iter().filter(|k| !scope.ids.contains_key(k)) {
+        findings.push(Finding::new(
+            Check::V4,
+            format!("the account opened by {key} has no ledger id: its opening was never observed"),
+        ));
+    }
+    for (key, id) in scope.ids {
+        let Some(read) = outputs.ledger.accounts.get(id) else {
+            continue; // its read failed: an error above
+        };
+        let Some(s) = read else {
+            findings.push(Finding::new(Check::V4, "not in the ledger").account(*id));
+            continue;
+        };
+        let mut diffs = Vec::new();
+        match outputs.observed.ends.get(id) {
+            Some((version, hash)) => {
+                if s.version != *version {
+                    diffs.push(format!(
+                        "version {}, the last observed is {version}",
+                        s.version
+                    ));
+                }
+                if s.last_hash.as_deref() != Some(hash.as_str()) {
+                    diffs.push(format!(
+                        "last_hash {:?}, the last observed version's is {hash}",
+                        s.last_hash
+                    ));
+                }
+            }
+            None => diffs.push("no event of it was observed".to_string()),
+        }
+        if !known.contains(key) {
+            findings.push(
+                Finding::new(
+                    Check::V4,
+                    format!(
+                        "the ledger holds an account the model never opened: opened on {} by \
+                         {key}, at version {}",
+                        s.opened_on, s.version
+                    ),
+                )
+                .account(*id)
+                .transit(s.transit_id),
+            );
+        } else {
+            let m = scope.model;
+            let (transit, opened_on) = m.opened(*key);
+            if (s.transit_id, s.opened_on) != (transit, opened_on) {
+                diffs.push(format!(
+                    "transit {} opened on {}, expected transit {transit} opened on {opened_on}",
+                    s.transit_id, s.opened_on
+                ));
+            }
+            let ledger: BTreeMap<&str, Decimal> =
+                s.positions.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            let model = m.positions(*key).by_name();
+            for (name, want) in model {
+                match ledger.get(name) {
+                    Some(got) if got == &want => {}
+                    got => diffs.push(format!("{name} {got:?}, expected {want}")),
+                }
+            }
+            for name in ledger.keys() {
+                if !model.iter().any(|(n, _)| n == name) {
+                    diffs.push(format!("a position {name} the model does not know"));
+                }
+            }
+            let state = m.state(*key);
+            if s.open_day != state.open_day {
+                diffs.push(format!(
+                    "open_day {}, expected {}",
+                    s.open_day, state.open_day
+                ));
+            }
+            if s.failed_through != state.failed_through {
+                diffs.push(format!(
+                    "failed_through {:?}, expected {:?}",
+                    s.failed_through, state.failed_through
+                ));
+            }
+            let want: Vec<Line> = m
+                .postings(*key)
+                .iter()
+                .filter(|p| p.booking_date >= scope.first)
+                .map(|p| Line {
+                    booking_date: p.booking_date,
+                    value_date: p.value_date,
+                    posting_type: p.posting_type.as_str().to_string(),
+                    adjustment: p.adjustment,
+                    amount: p.amount.normalize(),
+                    txn_id: p.txn_id,
+                })
+                .collect();
+            let got: Vec<Line> = s
+                .postings
+                .iter()
+                .map(|p| Line {
+                    booking_date: p.booking_date,
+                    value_date: p.value_date,
+                    posting_type: p.posting_type.clone(),
+                    adjustment: p.adjustment,
+                    amount: p.amount.normalize(),
+                    txn_id: p.txn_id,
+                })
+                .collect();
+            if let Some(d) = bag_differ(&want, &got) {
+                diffs.push(format!("postings: {d}"));
+            }
+        }
+        if !diffs.is_empty() {
+            findings.push(
+                Finding::new(Check::V4, diffs.join("; "))
+                    .account(*id)
+                    .transit(s.transit_id),
+            );
+        }
+    }
+    findings
+}
+
+/// V5 (spec): the set of (event, SHA-256) in the archive equals the set `observe` saw, the
+/// rewritten copy included; `archiver::audit::check` over every row finds nothing (the allowed
+/// rewrite is marked by [`Allowed`]).
+pub fn archive(outputs: &Outputs) -> Vec<Finding> {
+    let a = &outputs.archive;
+    let mut findings: Vec<Finding> = a
+        .errors
+        .iter()
+        .map(|e| Finding::new(Check::V5, format!("reading the archive: {e}")))
+        .collect();
+    let seen = &outputs.observed.copies;
+    let show = |set: Vec<&crate::observe::Copy>| {
+        let all: Vec<String> = set
+            .iter()
+            .map(|(acc, v, h)| format!("{acc}:{v} {}", crate::observe::hex(h)))
+            .collect();
+        if all.len() > 5 {
+            format!("{} … ({} in all)", all[..5].join(", "), all.len())
+        } else {
+            all.join(", ")
+        }
+    };
+    let missing: Vec<&crate::observe::Copy> = seen.difference(&a.events).collect();
+    if !missing.is_empty() {
+        findings.push(Finding::new(
+            Check::V5,
+            format!("observed, not archived: {}", show(missing)),
+        ));
+    }
+    let extra: Vec<&crate::observe::Copy> = a.events.difference(seen).collect();
+    if !extra.is_empty() {
+        findings.push(Finding::new(
+            Check::V5,
+            format!("archived, never observed: {}", show(extra)),
+        ));
+    }
+    for f in &a.audit {
+        let (account, detail) = match f {
+            archiver::audit::Finding::Rewritten {
+                account_id,
+                version,
+                hashes,
+            } => (
+                *account_id,
+                format!(
+                    "the audit: version {version} rewritten ({})",
+                    hashes.join(", ")
+                ),
+            ),
+            archiver::audit::Finding::Gap {
+                account_id,
+                after,
+                next,
+            } => (
+                *account_id,
+                format!("the audit: no version between {after} and {next}"),
+            ),
+            archiver::audit::Finding::BrokenLink {
+                account_id,
+                version,
+            } => (
+                *account_id,
+                format!("the audit: version {version}'s prev_hash links to nothing archived"),
+            ),
+        };
+        findings.push(Finding::new(Check::V5, detail).account(account));
+    }
+    findings
+}
+
+fn kept(posting_type: &str) -> bool {
+    readstore::body::KEPT_POSTING_TYPES.contains(&posting_type)
+}
+
+/// V6 (spec, contract 5's fields): each account's `progress` has the ledger's `last` and
+/// `failed_through`, the model's `closed_through`, its transit, and is not diverged; its
+/// postings are the kept postings; per (transit, booking day) the count and sum per (posting
+/// type, adjustment) equal the truth's for the kept types.
+pub fn read_store(truth: &Truth, rs: &ReadStoreRead, ledger: &LedgerRead) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = rs
+        .errors
+        .iter()
+        .map(|e| Finding::new(Check::V6, format!("reading the read store: {e}")))
+        .collect();
+    for (id, a) in &truth.accounts {
+        let Some(p) = rs.accounts.get(id) else {
+            findings.push(
+                Finding::new(Check::V6, "not in the read store")
+                    .account(*id)
+                    .transit(a.transit),
+            );
+            continue;
+        };
+        let mut diffs = Vec::new();
+        if p.transit_id != Some(a.transit) {
+            diffs.push(format!(
+                "transit_id {:?}, expected {}",
+                p.transit_id, a.transit
+            ));
+        }
+        if let Some(Some(s)) = ledger.accounts.get(id) {
+            if p.last != s.version {
+                diffs.push(format!("last {}, the ledger's is {}", p.last, s.version));
+            }
+            if p.failed_through != s.failed_through {
+                diffs.push(format!(
+                    "failed_through {:?}, the ledger's is {:?}",
+                    p.failed_through, s.failed_through
+                ));
+            }
+        }
+        if a.known && p.closed_through != a.closed_through {
+            diffs.push(format!(
+                "closed_through {:?}, expected {:?}",
+                p.closed_through, a.closed_through
+            ));
+        }
+        if let Some(d) = &p.diverged {
+            diffs.push(format!("diverged: {d:?}"));
+        }
+        let key = |day: Date, pt: &str, adj: bool, amount: Decimal| {
+            (day, pt.to_string(), adj, amount.normalize())
+        };
+        let want: Vec<_> = a
+            .postings
+            .iter()
+            .filter(|l| kept(&l.posting_type))
+            .map(|l| key(l.booking_date, &l.posting_type, l.adjustment, l.amount))
+            .collect();
+        let stored = rs.postings.get(id).map(Vec::as_slice).unwrap_or_default();
+        let got: Vec<_> = stored
+            .iter()
+            .map(|p| key(p.booking_date, &p.posting_type, p.adjustment, p.amount))
+            .collect();
+        if let Some(d) = bag_differ(&want, &got) {
+            diffs.push(format!("postings: {d}"));
+        }
+        if let Some(p) = stored.iter().find(|p| p.transit_id != a.transit) {
+            diffs.push(format!("a posting of transit {}", p.transit_id));
+        }
+        if !diffs.is_empty() {
+            findings.push(
+                Finding::new(Check::V6, diffs.join("; "))
+                    .account(*id)
+                    .transit(a.transit),
+            );
+        }
+    }
+    let unknown: BTreeSet<i64> = rs
+        .accounts
+        .keys()
+        .chain(rs.postings.keys())
+        .filter(|id| !truth.accounts.contains_key(id))
+        .copied()
+        .collect();
+    for id in unknown {
+        findings.push(
+            Finding::new(Check::V6, "an account the ledger's events never opened").account(id),
+        );
+    }
+    for (t, d) in &truth.keys {
+        let want = truth.totals(*t, *d, kept);
+        let got = rs.totals.get(&(*t, *d)).cloned().unwrap_or_default();
+        let diffs = differ(&want, &got);
+        if !diffs.is_empty() {
+            findings.push(
+                Finding::new(Check::V6, format!("totals: {}", diffs.join("; ")))
+                    .transit(*t)
+                    .day(*d),
+            );
+        }
+    }
+    findings
+}
+
+/// V7 (spec, contract 5): every (transit, day) has a manifest; each file's length and SHA-256
+/// match it; `accounts` are the accounts counted on the day; `accounts_failed` is empty (each
+/// listed account a finding of its own, for [`Allowed`]); the totals per (posting type,
+/// adjustment) of `details.parquet` equal the truth's.
+pub fn gl(truth: &Truth, gl: &GlRead) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = gl
+        .errors
+        .iter()
+        .map(|e| Finding::new(Check::V7, format!("reading the GL: {e}")))
+        .collect();
+    for (t, d) in &truth.keys {
+        let at = |f: Finding| f.transit(*t).day(*d);
+        let Some(Some(g)) = gl.days.get(&(*t, *d)) else {
+            findings.push(at(Finding::new(Check::V7, "no _manifest.json")));
+            continue;
+        };
+        for e in &g.errors {
+            findings.push(at(Finding::new(Check::V7, e.clone())));
+        }
+        if !g.damaged.is_empty() {
+            findings.push(at(Finding::new(
+                Check::V7,
+                format!("damaged: {}", g.damaged.join("; ")),
+            )));
+        }
+        let want = truth.counted(*t, *d);
+        let got: BTreeSet<i64> = g.accounts.iter().copied().collect();
+        if want != got {
+            findings.push(at(Finding::new(
+                Check::V7,
+                format!(
+                    "accounts: missing {}, unexpected {}",
+                    ids(want.difference(&got).copied()),
+                    ids(got.difference(&want).copied())
+                ),
+            )));
+        }
+        for a in &g.accounts_failed {
+            findings.push(at(Finding::new(Check::V7, "in accounts_failed").account(*a)));
+        }
+        if g.damaged.is_empty() {
+            let diffs = differ(&truth.totals(*t, *d, |_| true), &g.totals);
+            if !diffs.is_empty() {
+                findings.push(at(Finding::new(
+                    Check::V7,
+                    format!("totals: {}", diffs.join("; ")),
+                )));
+            }
+        }
+    }
+    findings
+}
+
+/// V8 (spec): every (transit, day) has `day-end.json`; its totals and lines equal the truth's;
+/// `accounts.counted` is the number counted; `accounts.failed`, `accounts.repaired`,
+/// `position_breaks` and `ledger_breaks` are empty (each entry a finding with its account, for
+/// [`Allowed`]); `balanced` is true.
+pub fn report(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
+    let mut findings: Vec<Finding> = recon
+        .errors
+        .iter()
+        .map(|e| Finding::new(Check::V8, format!("reading reconciliation's objects: {e}")))
+        .collect();
+    for (t, d) in &truth.keys {
+        let at = |f: Finding| f.transit(*t).day(*d);
+        let Some(r) = recon.days.get(&(*t, *d)).and_then(|r| r.report.as_ref()) else {
+            findings.push(at(Finding::new(Check::V8, "no day-end.json")));
+            continue;
+        };
+        if (r.transit_id, r.day) != (*t, *d) {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!("the report is of transit {} on {}", r.transit_id, r.day),
+            )));
+        }
+        let counted = truth.counted(*t, *d).len();
+        if r.accounts.counted as usize != counted {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!(
+                    "accounts.counted {}, expected {counted}",
+                    r.accounts.counted
+                ),
+            )));
+        }
+        for a in &r.accounts.failed {
+            findings.push(at(Finding::new(Check::V8, "in accounts.failed").account(*a)));
+        }
+        for a in &r.accounts.repaired {
+            findings.push(at(
+                Finding::new(Check::V8, "in accounts.repaired").account(*a)
+            ));
+        }
+        for b in &r.position_breaks {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!(
+                    "position break: {} on {} reported {:?}, recomputed {}",
+                    b.position, b.day, b.reported, b.recomputed
+                ),
+            )
+            .account(b.account_id)));
+        }
+        for b in &r.ledger_breaks {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!("ledger break ({:?}): {}", b.kind, b.detail),
+            )
+            .account(b.account_id)));
+        }
+        if !r.balanced {
+            findings.push(at(Finding::new(Check::V8, "not balanced")));
+        }
+        let mut got = BTreeMap::new();
+        for x in &r.totals {
+            let e: &mut (u64, Decimal) = got
+                .entry((
+                    x.event_type.clone(),
+                    x.posting_type.clone(),
+                    x.adjustment,
+                    x.item.clone(),
+                ))
+                .or_default();
+            e.0 += x.count;
+            e.1 += x.amount;
+        }
+        let diffs = differ(&truth.report_totals(*t, *d), &got);
+        if !diffs.is_empty() {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!("totals: {}", diffs.join("; ")),
+            )));
+        }
+        let mut got = BTreeMap::new();
+        for x in &r.lines {
+            let e: &mut (u64, Decimal) = got
+                .entry((
+                    x.event_type.clone(),
+                    x.posting_type.clone(),
+                    x.adjustment,
+                    x.item.clone(),
+                    x.value_date,
+                ))
+                .or_default();
+            e.0 += x.count;
+            e.1 += x.amount;
+        }
+        let diffs = differ(&truth.report_lines(*t, *d), &got);
+        if !diffs.is_empty() {
+            findings.push(at(Finding::new(
+                Check::V8,
+                format!("lines: {}", diffs.join("; ")),
+            )));
+        }
+    }
+    findings
+}
+
+/// The account a `late/<account_id>.json` path names.
+fn late_account(path: &str) -> Option<i64> {
+    path.rsplit('/').next()?.strip_suffix(".json")?.parse().ok()
+}
+
+/// V9 (spec): every (transit, day) has `checks-gl.json` and `checks-readstore.json` with no
+/// `differences`, `missing_accounts`, `unknown_accounts` or `damaged`; `late_day_closed` and
+/// the `late/` files name no account (each a finding with its account, for [`Allowed`]).
+pub fn checks(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for (t, d) in &truth.keys {
+        let at = |f: Finding| f.transit(*t).day(*d);
+        let day = recon.days.get(&(*t, *d));
+        for source in SOURCES {
+            let Some(c) = day
+                .and_then(|r| r.checks.get(source))
+                .and_then(Option::as_ref)
+            else {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!("no checks-{source}.json"),
+                )));
+                continue;
+            };
+            if !c.differences.is_empty() {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!("checks-{source}: differences {:?}", c.differences),
+                )));
+            }
+            if !c.missing_accounts.is_empty() {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!(
+                        "checks-{source}: missing_accounts {}",
+                        ids(c.missing_accounts.iter().copied())
+                    ),
+                )));
+            }
+            if !c.unknown_accounts.is_empty() {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!(
+                        "checks-{source}: unknown_accounts {}",
+                        ids(c.unknown_accounts.iter().copied())
+                    ),
+                )));
+            }
+            if !c.damaged.is_empty() {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!("checks-{source}: damaged {:?}", c.damaged),
+                )));
+            }
+            for a in &c.late_day_closed {
+                findings.push(at(Finding::new(
+                    Check::V9,
+                    format!("checks-{source}: in late_day_closed"),
+                )
+                .account(*a)));
+            }
+        }
+        for path in day.map(|r| r.late.as_slice()).unwrap_or_default() {
+            let f = at(Finding::new(Check::V9, format!("a late arrival: {path}")));
+            findings.push(match late_account(path) {
+                Some(a) => f.account(a),
+                None => f,
+            });
+        }
+    }
+    findings
+}
+
+/// V4 to V9 over what was read.
+pub fn outputs(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
+    let truth = Truth::new(scope, &outputs.ledger);
+    let mut findings = ledger(scope, outputs);
+    findings.extend(archive(outputs));
+    findings.extend(read_store(&truth, &outputs.readstore, &outputs.ledger));
+    findings.extend(gl(&truth, &outputs.gl));
+    findings.extend(report(&truth, &outputs.recon));
+    findings.extend(checks(&truth, &outputs.recon));
+    findings
 }

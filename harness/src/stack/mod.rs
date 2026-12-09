@@ -1,7 +1,7 @@
 //! The two ways to run the platform (spec, "The two stacks"): [`local::Local`] here, `Deployed`
 //! in Task 9. The driver and the checks see a stack only through [`Stack`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -17,6 +17,26 @@ pub const GL_BUCKET: &str = "gl-days";
 pub const RECON_BUCKET: &str = "recon";
 /// The read store's MongoDB database.
 pub const READSTORE_DB: &str = "readstore";
+
+/// The consumers, by the names [`Faults::restart_consumer`] takes.
+pub const CONSUMERS: [&str; 4] = ["readstore", "gl", "archiver", "recon"];
+/// The consumer groups whose committed offsets give a consumer's lag (spec, "Consumer lag"),
+/// by consumer. Reconciliation keeps its offsets in its own checkpoint.
+pub const GROUPS: [(&str, &str); 3] = [
+    ("readstore", "readstore"),
+    ("gl", "gl"),
+    ("archiver", "archiver"),
+];
+
+/// The product the service runs unless a fault says otherwise: Everyday Savings version 2.
+pub fn product_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../products/everyday_savings.v2.json")
+}
+
+/// The GL's mapping rules: one per posting type of Everyday Savings version 2.
+pub fn gl_rules_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../products/gl-rules.json")
+}
 
 /// Where MongoDB is: the read store writes with `uri`; reconciliation reads with `reader_uri`, as
 /// contract 5's user that may only read `accounts` and `postings`.
@@ -45,6 +65,9 @@ pub trait Stack: Send + Sync {
     fn brokers(&self) -> String;
     fn objects(&self, bucket: &str) -> Arc<dyn ObjectStore>;
     fn mongo(&self) -> MongoUris;
+    /// The consumers that have stopped, each with why: a stopped consumer never catches up, so
+    /// the drain reports it rather than wait.
+    fn consumer_failures(&self) -> Vec<String>;
     fn faults(&self) -> &dyn Faults;
 }
 

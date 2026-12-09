@@ -62,12 +62,13 @@ struct Track {
     recent: BTreeMap<i64, (String, Date)>,
 }
 
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// A SHA-256 as contract 1 writes it: lowercase hex.
+pub fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// One copy of an event as V5 compares it: (account, version, SHA-256 of its bytes).
+pub type Copy = (i64, i64, [u8; 32]);
 
 /// Is this event type a command's outcome (spec, the barrier): the opening, the posting, or the
 /// rejection?
@@ -100,6 +101,9 @@ pub struct Record {
     findings: Vec<Finding>,
     rewrites: HashSet<(i64, i64)>,
     messages: u64,
+    /// Every distinct copy read, the rewritten one included (V5). Grows with the run: about
+    /// 60 bytes an event.
+    copies: HashSet<Copy>,
 }
 
 impl Record {
@@ -127,7 +131,8 @@ impl Record {
                 return;
             }
         };
-        let h = hash(bytes);
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let h = hex(&digest);
         let account = env.account_id;
         let finding = |detail: String| {
             Finding::new(Check::V1, detail)
@@ -141,6 +146,7 @@ impl Record {
                 .push(finding(format!("version {} is not a version", env.version)));
             return;
         }
+        self.copies.insert((account, env.version, digest));
         let track = self.accounts.get_mut(&account);
         let last = track.as_ref().map_or(0, |t| t.last);
         if env.version <= last {
@@ -300,6 +306,19 @@ impl Record {
     /// The highest version read for `account`.
     pub fn last(&self, account: i64) -> Option<i64> {
         self.accounts.get(&account).map(|t| t.last)
+    }
+
+    /// Each account's last version read and the hash of its original bytes (V4).
+    pub fn chain_ends(&self) -> BTreeMap<i64, (i64, String)> {
+        self.accounts
+            .iter()
+            .map(|(a, t)| (*a, (t.last, t.last_hash.clone())))
+            .collect()
+    }
+
+    /// Every distinct copy read (V5).
+    pub fn copies(&self) -> &HashSet<Copy> {
+        &self.copies
     }
 
     /// The fault schedule's rewrite: a differing copy of this version is not a finding.

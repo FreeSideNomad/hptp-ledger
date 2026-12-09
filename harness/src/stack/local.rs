@@ -1,20 +1,25 @@
 //! The local stack (spec, "The two stacks"): PostgreSQL with pgmq, one KRaft broker, Kafka
 //! Connect with `deploy/debezium/ledger-outbox.json`, MinIO and MongoDB in containers on one
-//! Docker network, and the ledger service as a task in this process.
+//! Docker network; the ledger service and the four consumers (the read store, the GL, the
+//! archiver and reconciliation) as tasks in this process.
 //!
 //! Built from a copy of `crates/cdc/tests/support/mod.rs` (a test module, not a library; making
 //! `cdc`'s tests use this one is a later cleanup).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use jiff::civil::Date;
 use ledger::clock::Clock;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use rdkafka::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -22,11 +27,15 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::mongo::Mongo;
 use testcontainers_modules::postgres::Postgres;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::{ARCHIVE_BUCKET, Faults, GL_BUCKET, MongoUris, READSTORE_DB, RECON_BUCKET, Stack};
+pub use super::product_path;
+use super::{
+    ARCHIVE_BUCKET, CONSUMERS, Faults, GL_BUCKET, MongoUris, READSTORE_DB, RECON_BUCKET, Stack,
+    gl_rules_path,
+};
 use crate::observe::TOPIC;
 use crate::profile::{Profile, StackKind};
 
@@ -41,13 +50,20 @@ const MINIO_PASSWORD: &str = "harness-secret";
 /// `postings`.
 pub const MONGO_READER: &str = "recon";
 const MONGO_READER_PASSWORD: &str = "recon-secret";
+/// MongoDB's administrator, created through the localhost exception: the read store writes as it.
+const MONGO_ADMIN: &str = "harness";
+const MONGO_ADMIN_PASSWORD: &str = "harness-secret";
 /// The ledger service's intake workers.
 const WORKERS: usize = 4;
-
-/// The product the service runs unless a fault says otherwise: Everyday Savings version 2.
-pub fn product_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../products/everyday_savings.v2.json")
-}
+/// The archiver's longest open batch: the last batch is written within the drain (the default
+/// 300 s would race `ci`'s 5-minute drain).
+pub const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(2);
+/// How often reconciliation settles.
+const SETTLE_EVERY: Duration = Duration::from_secs(1);
+/// A GL started again after an abort retries its start while the aborted connection's backend
+/// still holds the session's advisory lock (`GlError::Busy`).
+pub const GL_BUSY_RETRY: Duration = Duration::from_millis(200);
+pub const GL_BUSY_LIMIT: Duration = Duration::from_secs(30);
 
 /// A free TCP port on the host, for a container port that must stay the same across restarts
 /// (Kafka advertises it; Connect is restarted on it).
@@ -79,8 +95,10 @@ pub struct Local {
     connect_url: String,
     minio_endpoint: String,
     mongo: MongoUris,
+    first_day: Date,
     urls: RwLock<Urls>,
     service: Mutex<Service>,
+    consumers: std::sync::Mutex<BTreeMap<&'static str, Running>>,
     pg: ContainerAsync<Postgres>,
     kafka: ContainerAsync<GenericImage>,
     connect: ContainerAsync<GenericImage>,
@@ -93,7 +111,244 @@ impl Drop for Local {
         if let Ok(s) = self.service.try_lock() {
             s.task.abort();
         }
+        let consumers = self.consumers.get_mut().unwrap_or_else(|p| p.into_inner());
+        for r in consumers.values() {
+            r.task.abort();
+        }
     }
+}
+
+/// How a consumer is told to stop, as its entry point takes it. Held while it runs: dropping a
+/// `watch` or `oneshot` sender stops the consumer too.
+#[allow(dead_code)]
+enum Stop {
+    Watch(watch::Sender<bool>),
+    Flag(Arc<AtomicBool>),
+    Signal(oneshot::Sender<()>),
+}
+
+/// A consumer task: its stop, and why it ended once it has.
+struct Running {
+    _stop: Stop,
+    task: JoinHandle<()>,
+    ended: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// What the consumers need from the stack.
+#[derive(Clone)]
+struct Settings {
+    brokers: String,
+    repair_db_url: String,
+    gl_db_url: String,
+    mongo: MongoUris,
+    minio_endpoint: String,
+    first_day: Date,
+}
+
+/// A bucket of the local MinIO.
+fn objects(endpoint: &str, bucket: &str) -> Arc<dyn ObjectStore> {
+    Arc::new(
+        AmazonS3Builder::new()
+            .with_endpoint(endpoint)
+            .with_bucket_name(bucket)
+            .with_access_key_id(MINIO_USER)
+            .with_secret_access_key(MINIO_PASSWORD)
+            .with_region("us-east-1")
+            .with_allow_http(true)
+            .build()
+            .expect("an S3 client"),
+    )
+}
+
+/// Waits until `events` exists: the connector creates it with the first event, and a consumer
+/// subscribed before then would find it only at its next metadata refresh.
+async fn topic(brokers: &str) -> Result<(), String> {
+    loop {
+        let b = brokers.to_string();
+        let found = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let c: BaseConsumer = ClientConfig::new()
+                .set("bootstrap.servers", &b)
+                .create()
+                .map_err(|e| e.to_string())?;
+            Ok(c.fetch_metadata(None, Duration::from_secs(5))
+                .map(|m| {
+                    m.topics()
+                        .iter()
+                        .any(|t| t.name() == TOPIC && !t.partitions().is_empty())
+                })
+                .unwrap_or(false))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if found {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn product() -> Result<transaction_rules::AccountType, String> {
+    let path = product_path();
+    ledger::product::load(&path)
+        .map(|p| p.product().clone())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `readstore::consumer::run`, as `hptp-readstore` runs it.
+async fn run_readstore(s: Settings, stop: watch::Receiver<bool>) -> Result<(), String> {
+    topic(&s.brokers).await?;
+    let client = mongodb::Client::with_uri_str(&s.mongo.uri)
+        .await
+        .map_err(|e| format!("MongoDB: {e}"))?;
+    let store = readstore::store::ReadStore::new(client, &s.mongo.database)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut handler = readstore::handler::Handler::new(store, &s.repair_db_url, product()?)
+        .await
+        .map_err(|e| e.to_string())?;
+    let config = readstore::config::Config {
+        brokers: s.brokers,
+        topic: TOPIC.into(),
+        group_id: "readstore".into(),
+        mongodb_uri: s.mongo.uri,
+        mongodb_database: s.mongo.database,
+        ledger_repair_url: s.repair_db_url,
+        product_path: product_path().display().to_string(),
+    };
+    readstore::consumer::run(&mut handler, &config, stop)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// `gl::consumer::run`, as `hptp-gl` runs it, with `GL_FIRST_DAY` the profile's first day. A
+/// start refused with `GlError::Busy` is retried: an aborted GL's lock is released only when its
+/// connection's backend exits.
+async fn run_gl(s: Settings, stop: Arc<AtomicBool>) -> Result<(), String> {
+    topic(&s.brokers).await?;
+    let config = gl::config::Config {
+        database_url: s.gl_db_url,
+        ledger_repair_url: s.repair_db_url,
+        product_path: product_path(),
+        brokers: s.brokers,
+        group: "gl".into(),
+        rules_path: gl_rules_path(),
+        bucket: GL_BUCKET.into(),
+        batch: 500,
+        first_day: Some(s.first_day),
+    };
+    let product = product()?;
+    let connect = |url: String| async move {
+        ledger::db::connect(&url)
+            .await
+            .map_err(|e| format!("PostgreSQL: {e}"))
+    };
+    let mut io = gl::state::Io {
+        gl: connect(config.database_url.clone()).await?,
+        ledger: gl::state::LedgerClient {
+            client: connect(config.ledger_repair_url.clone()).await?,
+            product: product.clone(),
+        },
+        objects: objects(&s.minio_endpoint, GL_BUCKET),
+    };
+    let started = Instant::now();
+    loop {
+        match gl::consumer::run(&config, &mut io, &product, jiff::Timestamp::now, &stop).await {
+            Err(gl::GlError::Busy) if started.elapsed() < GL_BUSY_LIMIT => {
+                tokio::time::sleep(GL_BUSY_RETRY).await;
+            }
+            r => return r.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// `archiver::archive::run`, as `hptp-archiver` runs it, with `max_age` [`ARCHIVE_MAX_AGE`].
+async fn run_archiver(s: Settings, stop: oneshot::Receiver<()>) -> Result<(), String> {
+    let config = archiver::config::Config {
+        brokers: s.brokers,
+        group: "archiver".into(),
+        bucket: ARCHIVE_BUCKET.into(),
+        endpoint: Some(s.minio_endpoint.clone()),
+        max_events: 100_000,
+        max_age: ARCHIVE_MAX_AGE,
+    };
+    let consumer = archiver::connect::consumer(&config).map_err(|e| e.to_string())?;
+    let store = objects(&s.minio_endpoint, ARCHIVE_BUCKET);
+    archiver::archive::run(&config, &consumer, store.as_ref(), async {
+        let _ = stop.await;
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// `recon::runner::Runner::run`, as `hptp-recon` runs it with its audit off (`archive: None`)
+/// and both sources: the GL, and the read store read as contract 5's reader.
+async fn run_recon(s: Settings, stop: watch::Receiver<bool>) -> Result<(), String> {
+    topic(&s.brokers).await?;
+    let readstore = recon::adapters::readstore::ReadStoreSource::connect(
+        &s.mongo.reader_uri,
+        &s.mongo.database,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let config = recon::runner::Config {
+        brokers: s.brokers,
+        topic: TOPIC.into(),
+        repair_url: s.repair_db_url,
+        products: vec![product()?],
+        first_day: s.first_day,
+        settle_every: SETTLE_EVERY,
+        archive: None,
+        audit_after: jiff::SignedDuration::from_mins(60),
+        sources: vec![
+            Arc::new(recon::adapters::gl::GlSource::new(objects(
+                &s.minio_endpoint,
+                GL_BUCKET,
+            ))),
+            Arc::new(readstore),
+        ],
+    };
+    let store = recon::store::Store::new(objects(&s.minio_endpoint, RECON_BUCKET));
+    recon::runner::Runner::run(config, store, stop)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Starts consumer `name` as a task.
+fn spawn_consumer(name: &'static str, s: Settings) -> Result<Running, String> {
+    let (stop, run): (Stop, BoxFuture<'static, Result<(), String>>) = match name {
+        "readstore" => {
+            let (tx, rx) = watch::channel(false);
+            (Stop::Watch(tx), run_readstore(s, rx).boxed())
+        }
+        "gl" => {
+            let flag = Arc::new(AtomicBool::new(false));
+            (Stop::Flag(flag.clone()), run_gl(s, flag).boxed())
+        }
+        "archiver" => {
+            let (tx, rx) = oneshot::channel();
+            (Stop::Signal(tx), run_archiver(s, rx).boxed())
+        }
+        "recon" => {
+            let (tx, rx) = watch::channel(false);
+            (Stop::Watch(tx), run_recon(s, rx).boxed())
+        }
+        other => return Err(format!("no consumer {other}")),
+    };
+    let ended = Arc::new(std::sync::Mutex::new(None));
+    let record = ended.clone();
+    let task = tokio::spawn(async move {
+        let why = match run.await {
+            Ok(()) => "it ended".to_string(),
+            Err(e) => e,
+        };
+        tracing::error!("the consumer {name} stopped: {why}");
+        *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+    });
+    Ok(Running {
+        _stop: stop,
+        task,
+        ended,
+    })
 }
 
 /// Kafka in KRaft mode: a listener for the host on `port` and one for the Docker network.
@@ -127,6 +382,8 @@ async fn kafka(
         .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
         // a stopped consumer's committed offsets outlive the events (spec, broker settings)
         .with_env_var("KAFKA_OFFSETS_RETENTION_MINUTES", "43200")
+        // `events` is created by the connector, never by a subscription (spec, broker settings)
+        .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
         .with_mapped_port(port, 9092.tcp())
         .with_network(net)
         .with_container_name(name)
@@ -180,20 +437,42 @@ async fn minio() -> (ContainerAsync<GenericImage>, String) {
     (container, format!("http://127.0.0.1:{port}"))
 }
 
-/// MongoDB with contract 5's reader: a role that may only `find` in `accounts` and `postings`,
-/// and a user with only that role. The container runs without `--auth`, as the `cdc` tests'
-/// does, so the role is recorded but not enforced locally.
+/// MongoDB with `--auth` and contract 5's reader: a role that may only `find` in `accounts`
+/// and `postings`, and a user with only that role, which reconciliation and V6 read as. The
+/// administrator is created through the localhost exception, inside the container; the read
+/// store writes as it.
 async fn mongo() -> (ContainerAsync<Mongo>, MongoUris) {
     let container = Mongo::default()
         .with_tag("7.0")
+        .with_cmd(["--auth"])
         .start()
         .await
         .expect("MongoDB starts");
+    let mut r = container
+        .exec(ExecCommand::new([
+            "mongosh".to_string(),
+            "--quiet".to_string(),
+            "--eval".to_string(),
+            format!(
+                "db.getSiblingDB('admin').createUser({{user: '{MONGO_ADMIN}', pwd: \
+                 '{MONGO_ADMIN_PASSWORD}', roles: ['root']}})"
+            ),
+        ]))
+        .await
+        .expect("mongosh runs");
+    let out = String::from_utf8_lossy(&r.stderr_to_vec().await.unwrap_or_default()).into_owned();
+    assert_eq!(
+        r.exit_code().await.ok().flatten(),
+        Some(0),
+        "the administrator: {out}"
+    );
     let port = container
         .get_host_port_ipv4(27017)
         .await
         .expect("MongoDB's port");
-    let uri = format!("mongodb://127.0.0.1:{port}");
+    let uri = format!(
+        "mongodb://{MONGO_ADMIN}:{MONGO_ADMIN_PASSWORD}@127.0.0.1:{port}/?authSource=admin"
+    );
     let client = mongodb::Client::with_uri_str(&uri)
         .await
         .expect("a MongoDB client");
@@ -267,7 +546,7 @@ impl Local {
     /// the connector registered and running, and the service started (`CLOCK=simulated`,
     /// `SWEEP_INTERVAL_SECS=1`). The clock is not set and no transit exists: the driver does
     /// both, on a fresh stack.
-    pub async fn start(_profile: &Profile) -> Local {
+    pub async fn start(profile: &Profile) -> Local {
         let net = format!("harness-{}", Uuid::now_v7());
         let pg_name = format!("{net}-pg");
 
@@ -364,8 +643,10 @@ impl Local {
             connect_url,
             minio_endpoint,
             mongo: mongo_uris,
+            first_day: profile.first_day,
             urls: RwLock::new(urls),
             service: Mutex::new(service),
+            consumers: std::sync::Mutex::new(BTreeMap::new()),
             pg,
             kafka,
             connect,
@@ -373,7 +654,43 @@ impl Local {
             _mongo: mongo,
         };
         local.register().await;
+        for name in CONSUMERS {
+            let r = spawn_consumer(name, local.settings()).expect("a consumer");
+            local.running().insert(name, r);
+        }
         local
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            brokers: self.brokers.clone(),
+            repair_db_url: self.repair_db_url.clone(),
+            gl_db_url: self.gl_db_url.clone(),
+            mongo: self.mongo.clone(),
+            minio_endpoint: self.minio_endpoint.clone(),
+            first_day: self.first_day,
+        }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Running>> {
+        self.consumers.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Aborts consumer `name`'s task (close to a kill: the read store's consumer commits the
+    /// offsets it stored when dropped) and starts it again.
+    async fn restart_consumer_task(&self, name: &str) -> Result<(), String> {
+        let name = CONSUMERS
+            .into_iter()
+            .find(|n| *n == name)
+            .ok_or_else(|| format!("no consumer {name}"))?;
+        let old = self.running().remove(name);
+        if let Some(r) = old {
+            r.task.abort();
+            let _ = r.task.await;
+        }
+        let r = spawn_consumer(name, self.settings())?;
+        self.running().insert(name, r);
+        Ok(())
     }
 
     /// The Docker network the containers share.
@@ -523,21 +840,21 @@ impl Stack for Local {
     }
 
     fn objects(&self, bucket: &str) -> Arc<dyn ObjectStore> {
-        Arc::new(
-            AmazonS3Builder::new()
-                .with_endpoint(&self.minio_endpoint)
-                .with_bucket_name(bucket)
-                .with_access_key_id(MINIO_USER)
-                .with_secret_access_key(MINIO_PASSWORD)
-                .with_region("us-east-1")
-                .with_allow_http(true)
-                .build()
-                .expect("an S3 client"),
-        )
+        objects(&self.minio_endpoint, bucket)
     }
 
     fn mongo(&self) -> MongoUris {
         self.mongo.clone()
+    }
+
+    fn consumer_failures(&self) -> Vec<String> {
+        self.running()
+            .iter()
+            .filter_map(|(name, r)| {
+                let ended = r.ended.lock().unwrap_or_else(|p| p.into_inner());
+                ended.as_ref().map(|why| format!("{name}: {why}"))
+            })
+            .collect()
     }
 
     fn faults(&self) -> &dyn Faults {
@@ -559,8 +876,7 @@ impl Faults for Local {
     }
 
     fn restart_consumer<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        // the consumers run in this stack from Task 6
-        async move { Err(format!("no consumer {name} runs in this stack yet")) }.boxed()
+        self.restart_consumer_task(name).boxed()
     }
 
     fn produce_raw<'a>(

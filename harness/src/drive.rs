@@ -2,6 +2,9 @@
 //! barrier and the last day, feeding the reference model in the order the queue receives each
 //! account's commands, and V1 to V3 at the barriers.
 //!
+//! After the last day the driver drains (every consumer's output for every (transit, day), or
+//! a liveness finding after the profile's `drain_timeout`), reads the outputs and runs V4 to V9.
+//!
 //! Task 7 adds the fault schedule's steps and Task 8 the measurements and the control API; here
 //! [`RunControl`] has a state and a stop only, and the schedule has no fault.
 //!
@@ -24,6 +27,7 @@ use uuid::Uuid;
 use crate::faults::Schedule;
 use crate::generate::{AccountPlan, Generator, Kind, Planned, Side};
 use crate::observe::{Observer, Seen};
+use crate::outputs::{self, Outputs};
 use crate::profile::{Load, Profile};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
 use crate::verify::{self, Check, Finding};
@@ -238,6 +242,8 @@ pub struct RunOutcome {
     pub answered_202: u64,
     /// `202` answers the hook discarded.
     pub discarded: u64,
+    /// What V4 to V9 read, when the driver keeps the events ([`Driver::keep_events`]).
+    pub outputs: Option<Outputs>,
 }
 
 impl RunOutcome {
@@ -615,6 +621,17 @@ impl Driver {
             last_closed = true;
             findings.extend(self.verify_day(last, &mut recorded));
             findings.extend(self.verify_day(after, &mut recorded));
+            findings.extend(
+                outputs::drain(
+                    self.stack.as_ref(),
+                    &self.observer,
+                    &self.transits(),
+                    first,
+                    last,
+                    self.profile.drain_timeout,
+                )
+                .await,
+            );
         }
 
         control.set(RunState::Verifying);
@@ -634,6 +651,33 @@ impl Driver {
         ));
         findings.extend(self.queue_empty(&admin).await);
         findings.extend(self.observer.take_findings());
+        let mut kept = None;
+        if !stopped {
+            // V4 to V9, over the outputs read after the drain
+            let read = outputs::read(
+                self.stack.as_ref(),
+                &self.observer,
+                &self.transits(),
+                first,
+                last,
+            )
+            .await;
+            let ids = self.observer.record().ids();
+            {
+                let m = self.model.lock().expect("the model");
+                let scope = verify::Scope {
+                    model: &m,
+                    ids: &ids,
+                    transits: self.transits(),
+                    first,
+                    last,
+                };
+                findings.extend(verify::outputs(&scope, &read));
+            }
+            if self.keep_events {
+                kept = Some(read);
+            }
+        }
         let queued: i64 = admin
             .query_one(
                 "SELECT total_messages FROM pgmq.metrics($1)",
@@ -665,7 +709,12 @@ impl Driver {
             queued,
             answered_202: self.answered_202.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
+            outputs: kept,
         })
+    }
+
+    fn transits(&self) -> Vec<i32> {
+        self.profile.transits.iter().map(|(t, _)| *t).collect()
     }
 
     /// V1, V2 and V3 for booking day `day`: the chain findings so far, the events the observer
