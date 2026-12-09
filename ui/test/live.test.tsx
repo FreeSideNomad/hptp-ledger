@@ -193,11 +193,27 @@ describe("Diagram with several worker containers (plan 11)", () => {
     // 172.18.0.12 is the first instance of the fixture (index 0): 101..104/s; 172.18.0.9 is 201..204/s
     const c1 = within(groups[0]!), c2 = within(groups[1]!);
     for (const n of [1, 2, 3, 4]) {
-      expect(within(c1.getByRole("group", { name: `worker ${n}` })).getByText(`${200 + n}/s`)).toBeTruthy();
-      expect(within(c2.getByRole("group", { name: `worker ${n}` })).getByText(`${100 + n}/s`)).toBeTruthy();
-      expect(within(c2.getByRole("group", { name: `worker ${n}` })).getByText(`p99 ${10 + n} ms`)).toBeTruthy();
+      expect(within(c1.getByRole("group", { name: `container 1 worker ${n}` })).getByText(`${200 + n}/s`)).toBeTruthy();
+      expect(within(c2.getByRole("group", { name: `container 2 worker ${n}` })).getByText(`${100 + n}/s`)).toBeTruthy();
+      expect(within(c2.getByRole("group", { name: `container 2 worker ${n}` })).getByText(`p99 ${10 + n} ms`)).toBeTruthy();
     }
     expect(w.getAllByRole("meter")).toHaveLength(8);
+  });
+  test("tiles and busy meters name their container when there are several", () => {
+    promStore.getState().set(promContainers(["172.18.0.12:9100", "172.18.0.9:9100"], 2));
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByRole("group", { name: "container 2 worker 1" })).toBeTruthy();
+    expect(w.getByRole("meter", { name: "container 2 worker 1 busy share" })).toBeTruthy();
+    expect(w.queryByRole("group", { name: "worker 1" })).toBeNull();
+  });
+  test("an instance only in the 30 s p99 query (a dead container) makes no group and is not counted", () => {
+    const p = promContainers(["172.18.0.9:9100"], 2);
+    p["workers.p99_s"] = [...p["workers.p99_s"]!, ...[1, 2].map((n) => ({ labels: { instance: "172.18.0.50:9100", worker: String(n) }, value: 0.01 }))];
+    promStore.getState().set(p);
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("intake workers × 2")).toBeTruthy();
+    expect(w.queryByRole("group", { name: /^container/ })).toBeNull();
+    expect(w.getAllByRole("group", { name: /^worker \d+$/ })).toHaveLength(2);
   });
   test("one instance shows no container heading, as before", () => {
     promStore.getState().set(promContainers(["ledger:9100"], 4));
@@ -208,7 +224,7 @@ describe("Diagram with several worker containers (plan 11)", () => {
   test("more than 16 workers in all use compact tiles: commands/s and a busy bar only", () => {
     promStore.getState().set(promContainers(ips(2), 9));
     const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    const tiles = w.getAllByRole("group", { name: /^worker \d+$/ });
+    const tiles = w.getAllByRole("group", { name: /^container \d+ worker \d+$/ });
     expect(tiles).toHaveLength(18);
     for (const t of tiles) {
       expect(within(t).queryByText(/^p99/)).toBeNull();
@@ -222,7 +238,7 @@ describe("Diagram with several worker containers (plan 11)", () => {
       const { container, getByRole } = render(<Diagram />);
       const node = getByRole("region", { name: "intake workers" });
       expect(within(node).getByText("intake workers × 128")).toBeTruthy();
-      expect(within(node).getAllByRole("group", { name: /^worker \d+$/ })).toHaveLength(128);
+      expect(within(node).getAllByRole("group", { name: /^container \d+ worker \d+$/ })).toHaveLength(128);
       expect(within(node).getAllByRole("group", { name: /^container \d+$/ })).toHaveLength(containers);
       expect(parseFloat(node.style.left) + parseFloat(node.style.width)).toBeLessThanOrEqual(1240);
       for (const grid of node.querySelectorAll<HTMLElement>(".workers")) expect(grid.className).toContain("compact");

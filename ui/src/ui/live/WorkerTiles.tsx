@@ -5,7 +5,8 @@ export function busyShare(rate: number | null): { share: number | null; idle: bo
   return rate === null ? { share: null, idle: false } : { share: rate, idle: rate < 0.05 };
 }
 
-const WORKER_KEYS = ["workers.commands_per_s", "workers.busy", "workers.p99_s"] as const;
+/** The 10 s queries decide which workers exist; p99 (a 30 s window) lingers for dead containers, so it only decorates tiles. */
+const WORKER_KEYS = ["workers.commands_per_s", "workers.busy"] as const;
 
 /** One worker container: its Prometheus `instance` ("" when the samples carry none) and its `worker` labels. */
 export interface WorkerGroup { instance: string; workers: string[] }
@@ -55,7 +56,7 @@ export function compareInstances(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
-/** The worker containers found in the three worker queries, in address order, each with its
+/** The worker containers found in the commands/s and busy queries (not p99, whose window outlives a container), in address order, each with its
  *  worker labels in numeric order. */
 export function workerGroups(v: PollResult): WorkerGroup[] {
   const by = new Map<string, Set<string>>();
@@ -88,13 +89,17 @@ export function tilesHeight(groups: WorkerGroup[]): number {
 /** One tile per (instance, worker), grouped by container: commands/s, p99 handle time, a busy bar;
  *  compact (commands/s and the bar) above COMPACT_ABOVE workers in all. */
 export function WorkerTiles({ values }: { values: PollResult }) {
+  // the tile name carries its container when there are several: "worker N" repeats in each
   const sole = soleInstance(values);
   const rate = byWorker(values["workers.commands_per_s"], sole);
   const busy = byWorker(values["workers.busy"], sole);
   const p99 = byWorker(values["workers.p99_s"], sole);
   const groups = workerGroups(values);
   const compact = workerCount(groups) > COMPACT_ABOVE;
-  const grid = (g: WorkerGroup) => (
+  const many = groups.length > 1;
+  const grid = (g: WorkerGroup, n: number) => {
+    const name = (id: string) => (many ? `container ${n} worker ${id}` : `worker ${id}`);
+    return (
     <div className={compact ? "workers compact" : "workers"}>
       {g.workers.map((id) => {
         const k = pairKey(g.instance, id);
@@ -104,14 +109,14 @@ export function WorkerTiles({ values }: { values: PollResult }) {
         const r = rate.get(k) ?? null;
         const pct = share === null ? 0 : Math.round(Math.min(1, share) * 100);
         return (
-          <div key={id} role="group" aria-label={`worker ${id}`} className={compact ? "wtile compact" : "wtile"} style={{ borderColor: color, color: "var(--text-main)" }}>
+          <div key={id} role="group" aria-label={name(id)} className={compact ? "wtile compact" : "wtile"} style={{ borderColor: color, color: "var(--text-main)" }}>
             <div style={{ color, fontWeight: 700 }}>W{id}{idle && !compact ? <> <span>idle</span></> : null}</div>
             {/* compact: the number alone (the block's sub line says commands/s); idle shows by colour and in the meter */}
             <div>{compact ? fmt(r) : fmtRate(r)}</div>
             {compact ? null : <div className="k">p99 {fmtMs(p === undefined ? null : p * 1000)}</div>}
             {share === null ? null : (
               <div className="bar" style={{ color }}>
-                <div role="meter" aria-label={`worker ${id} busy share`} aria-valuemin={0} aria-valuemax={1} aria-valuenow={Math.min(1, share)}
+                <div role="meter" aria-label={`${name(id)} busy share`} aria-valuemin={0} aria-valuemax={1} aria-valuenow={Math.min(1, share)}
                   aria-valuetext={idle ? `${pct}% idle` : `${pct}%`} style={{ width: `${pct}%` }} />
               </div>
             )}
@@ -119,14 +124,15 @@ export function WorkerTiles({ values }: { values: PollResult }) {
         );
       })}
     </div>
-  );
-  if (groups.length <= 1) return groups[0] ? grid(groups[0]) : <div className="workers" />;
+    );
+  };
+  if (groups.length <= 1) return groups[0] ? grid(groups[0], 1) : <div className="workers" />;
   return (
     <div className="wgroups">
       {groups.map((g, i) => (
         <div key={g.instance} role="group" aria-label={`container ${i + 1}`} title={g.instance} className="wgroup">
           <div className="wgroup-h" aria-hidden="true">container {i + 1}</div>
-          {grid(g)}
+          {grid(g, i + 1)}
         </div>
       ))}
     </div>

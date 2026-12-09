@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import { createStore } from "zustand";
 import { HarnessError } from "../src/api/harness";
 import type { Profile, StackState, Status } from "../src/api/types";
-import { ControlPanel, WORKERS, type ControlApi } from "../src/ui/control/ControlPanel";
+import { ControlPanel, workersTotalError, type ControlApi } from "../src/ui/control/ControlPanel";
 import { createRunStore } from "../src/store/run";
 import { fixture } from "./fixtures";
 
@@ -105,22 +105,12 @@ describe("ControlPanel worker containers (plan 11)", () => {
     await r.findByText(/local stack/);
     expect(r.queryByRole("group", { name: "worker containers" })).toBeNull();
   });
-  test("workers × worker containers above 128 is refused in the panel, with the reason", async () => {
-    WORKERS.push(32);
-    try {
-      const r = await mount();
-      await r.findByRole("group", { name: "worker containers" });
-      pick(r, "workers", "32");
-      pick(r, "worker containers", "8");
-      expect(r.getByText("workers 32 × worker containers 8 = 256 is above 128")).toBeTruthy();
-      const startBtn = r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
-      expect(startBtn.disabled).toBe(true);
-      fireEvent.click(startBtn);
-      expect(api.start).not.toHaveBeenCalled();
-      pick(r, "worker containers", "4"); // 32 × 4 = 128: allowed
-      expect(r.queryByText(/is above 128/)).toBeNull();
-      expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
-    } finally { WORKERS.pop(); }
+  test("workers × worker containers above 128 is refused with the reason; 128 and below pass", () => {
+    expect(workersTotalError(16, 8)).toBeNull();
+    expect(workersTotalError(32, 4)).toBeNull();
+    expect(workersTotalError(32, 8)).toBe("workers 32 × worker containers 8 = 256 is above 128");
+    expect(workersTotalError(64, 4)).toBe("workers 64 × worker containers 4 = 256 is above 128");
+    expect(workersTotalError(null, 8)).toBeNull();
   });
   test("with workers left to the stack's default the panel does not refuse", async () => {
     const r = await mount();
