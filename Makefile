@@ -22,7 +22,14 @@ COMPOSE = env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
 	docker compose -f deploy/stack/compose.yaml
 # hptp-load in a one-off container of the `load` service: on the stack's network, the clone
 # and the Docker socket mounted, runs written to the clone's runs/
-IMAGE_LOAD = $(COMPOSE) --profile load run --rm --no-deps -T --entrypoint hptp-load load
+# and, while the `metrics` profile runs (make metrics), told to name its override and profile in
+# its own compose calls, so a fault's restart keeps the metrics on
+METRICS_ON = $$(docker ps -q -f label=com.docker.compose.project=hptp-stack \
+	-f label=com.docker.compose.service=prometheus 2>/dev/null)
+METRICS_RUN_ENV = $$([ -n "$(METRICS_ON)" ] && printf "%s " \
+	-e COMPOSE_FILE=$(CURDIR)/deploy/stack/compose.yaml:$(CURDIR)/deploy/stack/metrics.compose.yaml \
+	-e COMPOSE_PROFILES=metrics)
+IMAGE_LOAD = $(COMPOSE) --profile load run --rm --no-deps -T $(METRICS_RUN_ENV) --entrypoint hptp-load load
 # HOST_LOAD=1: hptp-load (serve, preflight, run) on this machine, built with cargo
 HOST_LOAD =
 HOST_LOAD_BIN = target/release/hptp-load
@@ -99,7 +106,13 @@ metrics:
 	env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
 		GIT_SHA="$(CLONE_COMMIT)" HPTP_CLONE_COMMIT="$(CLONE_COMMIT)" \
 		METRICS_WITH_LOAD=$$with_load METRICS_UP_FLAGS="$(UP_FLAGS)" deploy/stack/metrics-up
-	@echo "the UI on http://$(SERVE_ADDR)/"
+	@if [ "$(HOST_LOAD)" != 1 ]; then \
+		echo "the UI on http://$(SERVE_ADDR)/"; \
+	elif [ -f "$(PIDFILE)" ] && kill -0 "$$(cat "$(PIDFILE)")" 2>/dev/null && [ -f "$(HOST_UI_DIR)/index.html" ]; then \
+		echo "the UI on http://$(SERVE_ADDR)/ (hptp-load on this machine, started by make up)"; \
+	else \
+		echo "no UI: HOST_LOAD=1 serves it from hptp-load on this machine (make up HOST_LOAD=1, with $(HOST_UI_DIR) built)"; \
+	fi
 
 down:
 	@if [ -f "$(PIDFILE)" ]; then kill "$$(cat "$(PIDFILE)")" 2>/dev/null || true; rm -f "$(PIDFILE)"; fi

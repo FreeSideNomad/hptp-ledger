@@ -244,9 +244,17 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
     let ui = ui_dir.map(|dir| api::Ui { dir, prom_url });
     let serves_ui = ui.is_some();
     let app = api::app(control, Access { port, ui_origin }, ui);
-    println!("hptp-load: the control API on http://{addr}");
+    // the Host check admits only 127.0.0.1 and localhost on this port: on 0.0.0.0 (in the
+    // stack's container, published on the same port) that is the address that works
+    let ip = if addr.ip().is_unspecified() {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        addr.ip()
+    };
+    let shown = SocketAddr::new(ip, port);
+    println!("hptp-load: the control API on http://{shown}");
     if serves_ui {
-        println!("hptp-load: the UI on http://{addr}/");
+        println!("hptp-load: the UI on http://{shown}/");
     }
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

@@ -641,8 +641,12 @@ async fn host_content_type_and_origin_are_checked() {
 
 /// The SSE events of a response, (event, data), until the stream closes.
 async fn events(a: &Api, path: &str) -> Vec<(String, Value)> {
-    let r = a
-        .app
+    events_from(&a.app, path).await
+}
+
+/// The SSE events of `app`'s answer to `path`, until the stream closes.
+async fn events_from(app: &Router, path: &str) -> Vec<(String, Value)> {
+    let r = app
         .clone()
         .oneshot(
             Request::get(path)
@@ -817,8 +821,14 @@ async fn the_ui_is_served_with_an_spa_fallback() {
     let a = api(StackKind::Local);
     let dir = UiDir::new();
     let app = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    // no other site may frame the UI (its framing GET carries no Origin)
+    let unframeable = |h: &axum::http::HeaderMap| {
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+    };
 
     let (s, h, body) = send(&app, get_own("/")).await;
+    unframeable(&h);
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("<title>hptp-load</title>"), "{body}");
     assert!(
@@ -829,6 +839,7 @@ async fn the_ui_is_served_with_an_spa_fallback() {
     );
 
     let (s, h, body) = send(&app, get_own("/assets/app-1.js")).await;
+    unframeable(&h);
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body, "console.log(1)");
     assert!(
@@ -839,7 +850,8 @@ async fn the_ui_is_served_with_an_spa_fallback() {
     );
 
     // a path the app knows, not a file: index.html
-    let (s, _, body) = send(&app, get_own("/live?run=x")).await;
+    let (s, h, body) = send(&app, get_own("/live?run=x")).await;
+    unframeable(&h);
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("<title>hptp-load</title>"), "{body}");
     // a missing file is not the app
@@ -874,6 +886,20 @@ async fn the_api_is_also_served_under_harness() {
     let (s, _, body) = send(&app, get_own("/harness/nope")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(!body.contains("<title>"), "{body}");
+
+    // the live stream through the prefix: snapshots, then `ended`, then the end
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    let fake = a.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        fake.release.store(true, Ordering::SeqCst);
+    });
+    let got = events_from(&app, &format!("/harness/runs/{id}/metrics/stream")).await;
+    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.first(), Some(&"snapshot"), "{names:?}");
+    assert_eq!(names.last(), Some(&"ended"), "{names:?}");
+    assert_eq!(got.last().unwrap().1["run_id"], id.as_str());
 }
 
 /// A stub Prometheus: answers with what it was asked (path, query, Host, Origin).
@@ -881,12 +907,16 @@ async fn stub_prometheus() -> String {
     use axum::extract::OriginalUri;
     use axum::http::HeaderMap;
     let app = Router::new().fallback(|uri: OriginalUri, headers: HeaderMap| async move {
-        let h = |n: header::HeaderName| headers.get(n).map(|v| v.to_str().unwrap().to_string());
+        let h = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
         axum::Json(json!({
             "path": uri.path(),
             "query": uri.query(),
-            "host": h(header::HOST),
-            "origin": h(header::ORIGIN),
+            "host": h("host"),
+            "origin": h("origin"),
+            "authorization": h("authorization"),
+            "x-hop": h("x-hop"),
+            "x-kept": h("x-kept"),
+            "expect": h("expect"),
         }))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -919,6 +949,25 @@ async fn prom_is_proxied_with_its_prefix_stripped() {
     assert_eq!(v["query"], "query=up%7Bjob%3D%22ledger%22%7D&time=1");
     assert_eq!(v["host"], prom.trim_start_matches("http://"));
     assert_eq!(v["origin"], Value::Null);
+
+    // the path as sent, not decoded; credentials, `Expect` and what `Connection` names dropped
+    let r = Request::get("/prom/api/v1/label/a%2Fb/values")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::AUTHORIZATION, "Bearer secret")
+        .header(header::CONNECTION, "x-hop")
+        .header("x-hop", "1")
+        .header("x-kept", "1")
+        .header(header::EXPECT, "100-continue")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["path"], "/api/v1/label/a%2Fb/values");
+    assert_eq!(v["authorization"], Value::Null);
+    assert_eq!(v["x-hop"], Value::Null);
+    assert_eq!(v["expect"], Value::Null);
+    assert_eq!(v["x-kept"], "1");
 
     // Prometheus off: 502, which the UI shows as metrics off
     let off = ui_app(&a, Some(&dir), "http://127.0.0.1:9");

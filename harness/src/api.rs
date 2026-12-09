@@ -83,6 +83,8 @@ pub fn app(control: RunControl, access: Access, ui: Option<Ui>) -> Router {
         url: ui.prom_url.trim_end_matches('/').to_string(),
         http: reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
+            // the UI's queries are instant ones (the run's stream is the API's, not here)
+            .timeout(Duration::from_secs(10))
             .build()
             .expect("an HTTP client"),
     });
@@ -156,10 +158,16 @@ async fn files(dir: Arc<PathBuf>, req: Request) -> Response {
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|c| c.starts_with("text/html"));
+    let h = r.headers_mut();
     if html {
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
+    // no other site frames the UI: a frame's GET carries no Origin, so the guard cannot tell
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
     r.into_response()
 }
 
@@ -168,11 +176,17 @@ struct Prom {
     http: reqwest::Client,
 }
 
-/// Request headers not sent on to Prometheus: hop-by-hop ones, the browser's Host and Origin,
-/// its cookies, and compression (the answer is passed through as it comes).
-const NOT_FORWARDED: [header::HeaderName; 11] = [
+/// Request headers not sent on to Prometheus: hop-by-hop ones (and any `Connection` names),
+/// the length (reqwest sets its own), `Expect`, the browser's Host and Origin, its credentials,
+/// and compression (the answer is passed through as it comes).
+const NOT_FORWARDED: [header::HeaderName; 16] = [
     header::CONNECTION,
+    header::HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
+    header::AUTHORIZATION,
+    header::CONTENT_LENGTH,
+    header::EXPECT,
     header::TE,
     header::TRAILER,
     header::TRANSFER_ENCODING,
@@ -184,9 +198,11 @@ const NOT_FORWARDED: [header::HeaderName; 11] = [
     header::ACCEPT_ENCODING,
 ];
 
-/// Response headers not passed back: hop-by-hop ones.
-const NOT_RETURNED: [header::HeaderName; 4] = [
+/// Response headers not passed back: hop-by-hop ones (and any `Connection` names).
+const NOT_RETURNED: [header::HeaderName; 6] = [
     header::CONNECTION,
+    header::HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
     header::TRAILER,
     header::TRANSFER_ENCODING,
     header::UPGRADE,
@@ -194,20 +210,15 @@ const NOT_RETURNED: [header::HeaderName; 4] = [
 
 /// `/prom/<path>?<query>` to Prometheus's `/<path>?<query>`, the answer streamed back; `502`
 /// when Prometheus does not answer (the UI shows its metrics as off).
-async fn prometheus(
-    State(prom): State<Arc<Prom>>,
-    Path(path): Path<String>,
-    req: Request,
-) -> Response {
-    let mut url = format!("{}/{path}", prom.url);
+async fn prometheus(State(prom): State<Arc<Prom>>, req: Request) -> Response {
+    // the path as sent (still percent-encoded), less the prefix
+    let path = req.uri().path();
+    let mut url = format!("{}{}", prom.url, path.strip_prefix("/prom").unwrap_or(path));
     if let Some(q) = req.uri().query() {
         url.push('?');
         url.push_str(q);
     }
-    let mut headers = req.headers().clone();
-    for h in &NOT_FORWARDED {
-        headers.remove(h);
-    }
+    let headers = without_hop_by_hop(req.headers(), &NOT_FORWARDED);
     let answer = match prom
         .http
         .request(req.method().clone(), &url)
@@ -225,14 +236,27 @@ async fn prometheus(
         }
     };
     let status = answer.status();
-    let mut headers = answer.headers().clone();
-    for h in &NOT_RETURNED {
-        headers.remove(h);
-    }
+    let headers = without_hop_by_hop(answer.headers(), &NOT_RETURNED);
     let mut r = Response::new(Body::from_stream(answer.bytes_stream()));
     *r.status_mut() = status;
     *r.headers_mut() = headers;
     r
+}
+
+/// `headers` less `drop` and less every header its `Connection` names.
+fn without_hop_by_hop(headers: &HeaderMap, drop: &[header::HeaderName]) -> HeaderMap {
+    let mut out = headers.clone();
+    for v in headers.get_all(header::CONNECTION) {
+        for name in v.to_str().unwrap_or("").split(',') {
+            if let Ok(n) = header::HeaderName::from_bytes(name.trim().as_bytes()) {
+                out.remove(n);
+            }
+        }
+    }
+    for h in drop {
+        out.remove(h);
+    }
+    out
 }
 
 fn error(code: StatusCode, name: &str, message: impl Into<String>) -> Response {

@@ -28,6 +28,24 @@ services:
   recon:
     environment: *metrics-env
 
+  # The exporter's role, created when the ledger's database is first initialised, so a
+  # `down -v` and `up` (the harness's reset) brings it back; metrics-up also applies it to a
+  # volume initialised without it.
+  postgres:
+    environment:
+      METRICS_PG_PASSWORD: ${METRICS_PG_PASSWORD:-hptp_metrics}
+    volumes:
+      - ./metrics-role.sql:/metrics/metrics-role.sql:ro
+      - ./metrics-role.sh:/docker-entrypoint-initdb.d/zz-metrics-role.sh:ro
+
+  # The harness in `load` drives compose itself (faults, POST /stack/reset): these make its
+  # calls name this override and the `metrics` profile too, so the metrics stay on. Paths are
+  # the clone's, mounted at its own path in the container (`:` is the Linux separator).
+  load:
+    environment:
+      COMPOSE_FILE: ${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/compose.yaml:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/metrics.compose.yaml
+      COMPOSE_PROFILES: metrics
+
   # The image ships the Prometheus JMX agent's switch (ENABLE_JMX_EXPORTER) but not the agent:
   # connect.Dockerfile adds the jar, and the switch loads it on 9404 with this rule file.
   connect:

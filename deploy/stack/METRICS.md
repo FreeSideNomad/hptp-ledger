@@ -16,7 +16,8 @@ the commit, and `--build` only when `../transaction-rules-0.2` exists) and the `
 it can follow `make up` or replace it; it prints Prometheus's address, `http://127.0.0.1:9090`.
 `metrics-up` runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics up -d --build`,
 creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker compose exec postgres
-psql`), waits for Prometheus on `127.0.0.1:9090` and prints the `up` query. Settings, all optional:
+psql`; a volume initialised under the override already has it, from `metrics-role.sh`, an initdb
+script the override mounts into postgres), waits for Prometheus on `127.0.0.1:9090` and prints the `up` query. Settings, all optional:
 `METRICS_PG_PASSWORD` (default `hptp_metrics`), `METRICS_PG_DB` (the ledger's database, default
 `ledger`), `POSTGRES_USER` (default `postgres`). The default role password is public in this
 repository: set `METRICS_PG_PASSWORD` if PostgreSQL is ever reachable beyond the compose network.
@@ -27,8 +28,20 @@ Without metrics, leave `metrics.compose.yaml` out of the `-f` list. What the ove
 `compose.yaml` (the service names, the brokers' `kafka-N:9092` listener, the PostgreSQL superuser
 and database) is listed at the top of `metrics.compose.yaml`. `make down` removes Prometheus and
 the exporters with the rest (`--remove-orphans`); Prometheus's volume `hptp-stack_prometheus-data`
-stays (`docker volume rm hptp-stack_prometheus-data` drops it). The harness's own `POST /stack/reset` brings the
-stack back without this override: run `make metrics` again after a reset.
+stays (`docker volume rm hptp-stack_prometheus-data` drops it).
+
+## Metrics through a reset and faults
+
+The harness drives compose itself: a fault restarts a service, `POST /stack/reset` runs `down -v`
+and `up -d`. The override gives `load` `COMPOSE_FILE` (compose.yaml and this override, as the
+clone's paths in the container) and `COMPOSE_PROFILES=metrics`; with `COMPOSE_FILE` set the harness
+leaves out its own `-f compose.yaml`, so its compose calls name the override and the profile too.
+A reset therefore brings the stack back with the metrics on: Prometheus and the exporters
+recreated (Prometheus's data is reset with the rest), the platform with `METRICS_ADDR`, Connect
+with its agent, and the exporter's role created again by `metrics-role.sh` on the new volume.
+`make preflight`, `smoke` and `soak` pass the same two variables to their one-off `load` container
+while Prometheus runs. `HOST_LOAD=1` does not: there, a fault's restart or a reset turns the
+metrics off until the next `make metrics`.
 
 ## Kafka Connect and the JMX agent
 
