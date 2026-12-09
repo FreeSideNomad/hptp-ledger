@@ -118,10 +118,25 @@ async fn the_local_stack_runs_a_short_profile() {
     let first = &plans[0];
     assert_eq!(first.open_day, profile.first_day);
     let lost = drive::opening_deposit_txn(first.opening_txn);
-    let ghost_plan = plans
+    // the ghost: a first-day account no directed case uses, so every directed case is compared
+    let generator = Generator::new(&profile);
+    let directed: Vec<u32> = profile
+        .first_day
+        .series(1.day())
+        .take_while(|d| *d <= profile.last_day)
+        .flat_map(|d| generator.directed(d))
+        .map(|d| d.account)
+        .collect();
+    let ghost_plan = plans[1..]
+        .iter()
+        .find(|p| p.open_day == profile.first_day && !directed.contains(&p.number))
+        .expect("a first-day account no directed case uses");
+    // the account opened the day before the month-end (a directed case) is not the ghost
+    let eve = plans
         .iter()
         .find(|p| p.open_day > profile.first_day)
         .expect("an account opened after the first day");
+    assert_ne!(eve.number, ghost_plan.number);
 
     let started = Instant::now();
     let stack = Arc::new(Local::start(&profile).await);
@@ -139,7 +154,8 @@ async fn the_local_stack_runs_a_short_profile() {
         done: AtomicBool::new(false),
     }))
     .with_resend_limit(RESEND_LIMIT)
-    .keep_events();
+    .keep_events()
+    .keep_log();
     let control = RunControl::new();
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
@@ -150,6 +166,7 @@ async fn the_local_stack_runs_a_short_profile() {
     };
 
     a_short_run_matches_the_model(&profile, &control, &outcome, lost);
+    the_account_opened_before_the_month_end_is_compared(&outcome, eve);
     an_unanswered_opening_is_a_finding_and_the_run_goes_on(&profile, &outcome, &ghost);
     a_second_run_is_refused(&profile, &stack, &observer).await;
     a_wrong_expectation_is_found(&profile, &outcome, &ghost, first.opening_txn, lost);
@@ -197,6 +214,35 @@ fn a_short_run_matches_the_model(
     // every 202 the server gave was a message queued, the discarded ones included
     assert_eq!(outcome.queued as u64, outcome.answered_202);
     assert_eq!(outcome.answered_202, outcome.accepted + outcome.discarded);
+}
+
+/// The directed case "an account opened the day before a month-end": V2 compared its events
+/// (its opening on its day among them) and found nothing.
+fn the_account_opened_before_the_month_end_is_compared(outcome: &RunOutcome, eve: &AccountPlan) {
+    let id = outcome.ids[&eve.opening_txn];
+    let opened = outcome.recorded[&eve.open_day].iter().any(|s| {
+        s.account == id
+            && matches!(
+                &s.event,
+                Ok(harness_model::Expected::AccountOpened { txn_id, .. }) if *txn_id == eve.opening_txn
+            )
+    });
+    assert!(
+        opened,
+        "the eve account's opening was not among {}'s events",
+        eve.open_day
+    );
+    let compared_days = outcome
+        .recorded
+        .iter()
+        .filter(|(_, seen)| seen.iter().any(|s| s.account == id))
+        .count();
+    assert!(compared_days >= 2, "{compared_days}");
+    assert!(
+        outcome.findings.iter().all(|f| f.account != Some(id)),
+        "{:?}",
+        outcome.findings
+    );
 }
 
 /// The ghost's opening, never answered within the resend limit, is a V3 finding; its commands

@@ -479,3 +479,76 @@ async fn a_month_end_whose_tax_rounds_to_zero_books_no_tax() {
     let stored = entries(&db.client, id).await;
     assert!(stored.iter().all(|(_, a)| !a.is_zero()), "{stored:?}");
 }
+
+/// A back-valued deposit raises a month-end's tax from 0.00 (dropped, never stored) to 0.01: the
+/// adjustment publishes a `month_end_adjusted` of 0.01 for `tax_withheld`, and every
+/// `parent_sequence` it names is a posting the account published.
+#[tokio::test]
+async fn a_back_valued_deposit_that_raises_a_dropped_tax_publishes_its_adjustment() {
+    let mut db = support::start().await;
+    let rt = v2();
+    // as above: December's gross is 0.02, its tax 0.00 is dropped
+    let id = funded(&mut db.client, &rt, "2027-12-31T09:00", dec!(608.33)).await;
+    at(&db.client, "2028-01-01T00:10").await;
+    catch_up(&mut db.client, &rt, SIM, id).await.unwrap();
+    assert!(
+        !event_types(&db.client, id)
+            .await
+            .contains(&"tax_withheld".to_string())
+    );
+
+    // 100.00 back-valued to 31 December: 708.33 accrues 0.0291... in the month, gross 0.03, tax
+    // 20% = 0.006, rounded 0.01
+    at(&db.client, "2028-01-01T09:00").await;
+    let deposit = Posting {
+        txn_id: Uuid::now_v7(),
+        account_id: id,
+        kind: Kind::Deposit,
+        amount: dec!(100.00),
+        value_date: d(2027, 12, 31),
+        accepted_on: None,
+    };
+    commands::post(&mut db.client, &rt, SIM, &deposit)
+        .await
+        .unwrap();
+
+    let all = events(&db.client, id).await;
+    let adjusted: Vec<&serde_json::Value> = all
+        .iter()
+        .filter(|e| e["event_type"] == "month_end_adjusted")
+        .collect();
+    let item = |name: &str| {
+        adjusted
+            .iter()
+            .find(|e| e["item"] == name)
+            .unwrap_or_else(|| panic!("no month_end_adjusted for {name}: {adjusted:#?}"))
+    };
+    // amounts as decimals: their scale is not part of the contract (V2 compares decimals)
+    let amount = |e: &serde_json::Value| e["amount"].as_str().unwrap().parse::<Decimal>().unwrap();
+    let tax = item("tax_withheld");
+    assert_eq!(amount(tax), dec!(0.01), "{tax}");
+    assert_eq!(tax["posting_type"], "withholding_tax");
+    assert_eq!(tax["value_date"], "2027-12-31");
+    assert_eq!(tax["month"], "2027-12");
+    assert_eq!(tax["adjustment"], true);
+    assert_eq!(tax["booking_date"], "2028-01-01");
+    assert_eq!(tax["txn_id"], deposit.txn_id.to_string());
+    assert_eq!(amount(item("interest_capitalised")), dec!(0.01));
+
+    // every parent named is a posting the account published
+    let sequences: Vec<&serde_json::Value> = all
+        .iter()
+        .filter(|e| !e["sequence"].is_null())
+        .map(|e| &e["sequence"])
+        .collect();
+    for e in all.iter().filter(|e| !e["parent_sequence"].is_null()) {
+        assert!(
+            sequences.contains(&&e["parent_sequence"]),
+            "{} names parent {}, which was never published: {all:#?}",
+            e["event_type"],
+            e["parent_sequence"]
+        );
+    }
+    let stored = entries(&db.client, id).await;
+    assert!(stored.iter().all(|(_, a)| !a.is_zero()), "{stored:?}");
+}

@@ -226,7 +226,7 @@ pub struct RunOutcome {
     pub sent: u64,
     /// Commands whose last answer was `202`.
     pub accepted: u64,
-    /// What the model was fed.
+    /// What the model was fed, when the driver keeps it ([`Driver::keep_log`]); empty otherwise.
     pub log: Vec<ModelOp>,
     /// The observed events by booking day, when the driver keeps them ([`Driver::keep_events`]).
     pub recorded: BTreeMap<Date, Vec<Seen>>,
@@ -328,6 +328,7 @@ pub struct Driver {
     http: reqwest::Client,
     hook: Option<Arc<dyn AnswerHook>>,
     keep_events: bool,
+    keep_log: bool,
     /// Open loop: when the next command may start.
     next_slot: tokio::sync::Mutex<Instant>,
 }
@@ -364,6 +365,7 @@ impl Driver {
             http: reqwest::Client::new(),
             hook: None,
             keep_events: false,
+            keep_log: false,
             next_slot: tokio::sync::Mutex::new(Instant::now()),
         }
     }
@@ -386,6 +388,13 @@ impl Driver {
         self
     }
 
+    /// Keep every operation fed to the model in [`RunOutcome::log`], for [`replay`] (tests;
+    /// memory grows with the run).
+    pub fn keep_log(mut self) -> Driver {
+        self.keep_log = true;
+        self
+    }
+
     /// The model, locked.
     pub fn model(&self) -> std::sync::MutexGuard<'_, Model> {
         self.model.lock().expect("the model")
@@ -401,7 +410,9 @@ impl Driver {
         if let ModelOp::Open { key, .. } = &op {
             self.opened.lock().expect("the opened keys").insert(*key);
         }
-        self.log.lock().expect("the model log").push(op);
+        if self.keep_log {
+            self.log.lock().expect("the model log").push(op);
+        }
     }
 
     fn record(&self, sent: verify::Sent, attempts: Vec<Answer>) {
@@ -648,7 +659,7 @@ impl Driver {
             resent: std::mem::take(&mut *self.resent.lock().expect("the resent")),
             sent: self.sent.load(Ordering::SeqCst),
             accepted: self.accepted.load(Ordering::SeqCst),
-            log: self.log.lock().expect("the model log").clone(),
+            log: std::mem::take(&mut *self.log.lock().expect("the model log")),
             recorded,
             ids: self.observer.record().ids(),
             queued,
