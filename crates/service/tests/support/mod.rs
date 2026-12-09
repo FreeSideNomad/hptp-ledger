@@ -19,8 +19,21 @@ pub struct Db {
     _container: ContainerAsync<Postgres>,
 }
 
+pub mod process;
+#[allow(unused_imports)]
+pub use process::Proc;
+
 /// PostgreSQL 17 with pgmq 1.13.2, migrated, with transit 1 in Toronto.
 pub async fn start() -> Db {
+    let mut db = start_empty().await;
+    intake::db::migrate(&mut db.client).await.unwrap();
+    prepare_after_migrate(&db).await;
+    db
+}
+
+/// PostgreSQL 17 with pgmq 1.13.2 and nothing applied: no schema, no transit, no outbox
+/// capture.
+pub async fn start_empty() -> Db {
     let container = Postgres::default()
         .with_name("ghcr.io/pgmq/pg17-pgmq")
         .with_tag("v1.13.2")
@@ -29,21 +42,24 @@ pub async fn start() -> Db {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let mut client = ledger::db::connect(&url).await.unwrap();
-    intake::db::migrate(&mut client).await.unwrap();
-    ledger::testing::capture_outbox(&client).await.unwrap();
-    client
+    let client = ledger::db::connect(&url).await.unwrap();
+    Db {
+        client,
+        url,
+        _container: container,
+    }
+}
+
+/// Once the database is migrated: transit 1 in Toronto, and the outbox capture.
+pub async fn prepare_after_migrate(db: &Db) {
+    ledger::testing::capture_outbox(&db.client).await.unwrap();
+    db.client
         .execute(
             "INSERT INTO transit (id, time_zone) VALUES ($1, $2)",
             &[&TRANSIT, &TIME_ZONE],
         )
         .await
         .unwrap();
-    Db {
-        client,
-        url,
-        _container: container,
-    }
 }
 
 /// A stop signal that never turns true: for calling `sweep::pass` directly.

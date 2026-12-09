@@ -1,27 +1,25 @@
 //! Wiring: migrate, then serve both APIs and run the workers and the sweep until shutdown, or
-//! until a part the process cannot renew in place is lost.
+//! until a part the process cannot renew in place is lost. The parts are shared with the
+//! roles (`crate::roles`), each of which runs some of them.
 use crate::config::Config;
-use crate::{db, operator, shutdown, sweep, workers};
+use crate::{db, health, operator, shutdown, sweep, workers};
 use axum::Router;
-use axum::http::StatusCode;
-use axum::routing::get;
 use intake::handler::LedgerHandler;
 use intake::http::{Api, command_router};
+use ledger::clock::Clock;
 use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
+use tokio_postgres::Client;
 
 /// How often the API's connections are checked.
 pub const WATCH_EVERY: Duration = Duration::from_secs(1);
-
-/// `GET /health` on the command listener: 200 while the process serves. A process that loses
-/// an API connection exits instead of answering.
-async fn health() -> StatusCode {
-    StatusCode::OK
-}
 
 /// Completes, with what was lost, once either API connection is closed. The operator
 /// connection is checked only while no operator request holds it.
@@ -37,9 +35,104 @@ async fn lost(api: &Api) -> String {
     }
 }
 
+/// The handler: the product at `product_path`, run by `clock`.
+pub(crate) fn handler(product_path: &Path, clock: Clock) -> Result<Arc<LedgerHandler>, String> {
+    let rt = ledger::product::load(product_path).map_err(|e| format!("product: {e}"))?;
+    Ok(Arc::new(LedgerHandler { rt, clock }))
+}
+
+/// The APIs' setup, once the schema is right: the handler, and the operator connection beside
+/// `c`, the connection submissions share.
+pub(crate) async fn open_api(
+    url: &str,
+    c: Client,
+    product_path: &Path,
+    clock: Clock,
+) -> Result<Api, String> {
+    let handler = handler(product_path, clock)?;
+    let operator = db::operator(url)
+        .await
+        .map_err(|e| format!("database: {e}"))?;
+    Ok(Api {
+        db: Arc::new(c),
+        operator: Arc::new(Mutex::new(operator)),
+        handler,
+    })
+}
+
+/// The command API, with `/health` (200 while the process serves: one that loses an API
+/// connection exits instead), on `command`, and the operator API on `operator`.
+pub(crate) fn api_listeners(
+    api: &Api,
+    operator_token: &str,
+    command: TcpListener,
+    operator: TcpListener,
+) -> Vec<(TcpListener, Router)> {
+    vec![
+        (
+            command,
+            command_router(api.clone()).merge(health::router(|| true)),
+        ),
+        (
+            operator,
+            operator::router(api.clone(), operator_token.into()),
+        ),
+    ]
+}
+
+/// Serve `listeners` and run `tasks` (spawned with `stop`'s receivers) until `shutdown`
+/// completes, `api`'s connections are lost, or a task ends. Then stop: the listeners stop
+/// accepting and finish the requests in flight, each worker finishes its command, the sweep
+/// stops before its next account, and every task is awaited. `Ok` after a requested shutdown,
+/// `Err` naming what ended it otherwise.
+pub(crate) async fn run_until(
+    listeners: Vec<(TcpListener, Router)>,
+    mut tasks: JoinSet<()>,
+    api: Option<&Api>,
+    stop: watch::Sender<bool>,
+    shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Result<(), String> {
+    let servers: Vec<_> = listeners
+        .into_iter()
+        .map(|(listener, router)| {
+            tokio::spawn(
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown::requested(stop.subscribe()))
+                    .into_future(),
+            )
+        })
+        .collect();
+    let lost = async {
+        match api {
+            Some(api) => lost(api).await,
+            None => std::future::pending().await,
+        }
+    };
+    let failure = tokio::select! {
+        _ = shutdown => None,
+        lost = lost => Some(lost),
+        Some(ended) = tasks.join_next() => Some(match ended {
+            Ok(()) => "a worker or the sweep ended".to_string(),
+            Err(e) => format!("a worker or the sweep failed: {e}"),
+        }),
+    };
+    match &failure {
+        None => tracing::info!("shutting down"),
+        Some(f) => tracing::error!("{f}; shutting down"),
+    }
+    let _ = stop.send(true);
+    for s in servers {
+        if let Ok(Err(e)) = s.await {
+            tracing::error!("http: {e}");
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+    failure.map_or(Ok(()), Err)
+}
+
 /// Migrate the schema (the ledger's, reliable-command's, the command queue), load the product,
 /// then serve the command API on `command` and the operator API on `operator`, with
-/// `config.workers` intake workers and the sweep.
+/// `config.workers` intake workers and the sweep. This is the `all` role.
 ///
 /// Returns `Ok` once `shutdown` completes, even during setup. Returns `Err` when setup fails,
 /// when an API connection is lost (they are not renewed in place), or when a worker or the
@@ -59,20 +152,7 @@ pub async fn serve(
         intake::db::migrate(&mut c)
             .await
             .map_err(|e| format!("schema: {e}"))?;
-        let rt =
-            ledger::product::load(&config.product_path).map_err(|e| format!("product: {e}"))?;
-        let handler = Arc::new(LedgerHandler {
-            rt,
-            clock: config.clock,
-        });
-        let operator = db::operator(&url)
-            .await
-            .map_err(|e| format!("database: {e}"))?;
-        Ok::<_, String>(Api {
-            db: Arc::new(c),
-            operator: Arc::new(Mutex::new(operator)),
-            handler,
-        })
+        open_api(&url, c, &config.product_path, config.clock).await
     };
     let api = tokio::select! {
         api = setup => api?,
@@ -80,6 +160,7 @@ pub async fn serve(
     };
     let handler = api.handler.clone();
     let (stop, stopped) = watch::channel(false);
+    let live = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
     for _ in 0..config.workers {
         tasks.spawn(workers::supervise(
@@ -87,46 +168,15 @@ pub async fn serve(
             handler.clone(),
             config.lease.worker_config(),
             stopped.clone(),
+            live.clone(),
         ));
     }
     tasks.spawn(sweep::run(
         url.clone(),
         handler,
         config.sweep_interval,
-        stopped.clone(),
+        stopped,
     ));
-    let commands = command_router(api.clone()).merge(Router::new().route("/health", get(health)));
-    let operators = operator::router(api.clone(), config.operator_token.as_str().into());
-    let servers = [
-        tokio::spawn(
-            axum::serve(command, commands)
-                .with_graceful_shutdown(shutdown::requested(stopped.clone()))
-                .into_future(),
-        ),
-        tokio::spawn(
-            axum::serve(operator, operators)
-                .with_graceful_shutdown(shutdown::requested(stopped.clone()))
-                .into_future(),
-        ),
-    ];
-    let failure = tokio::select! {
-        _ = &mut shutdown => None,
-        lost = lost(&api) => Some(lost),
-        Some(ended) = tasks.join_next() => Some(match ended {
-            Ok(()) => "a worker or the sweep ended".to_string(),
-            Err(e) => format!("a worker or the sweep failed: {e}"),
-        }),
-    };
-    match &failure {
-        None => tracing::info!("shutting down"),
-        Some(f) => tracing::error!("{f}; shutting down"),
-    }
-    let _ = stop.send(true);
-    for s in servers {
-        if let Ok(Err(e)) = s.await {
-            tracing::error!("http: {e}");
-        }
-    }
-    while tasks.join_next().await.is_some() {}
-    failure.map_or(Ok(()), Err)
+    let listeners = api_listeners(&api, &config.operator_token, command, operator);
+    run_until(listeners, tasks, Some(&api), stop, shutdown).await
 }
