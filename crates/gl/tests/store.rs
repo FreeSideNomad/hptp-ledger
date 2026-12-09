@@ -247,6 +247,8 @@ async fn the_store_and_writing_a_day() {
     records_and_lines_survive_a_load(&pg).await;
     a_repair_replaces_lines_from_its_day(&pg).await;
     one_batch_applies_its_writes_in_order(&pg).await;
+    a_batch_upserts_an_account_again_and_again(&pg).await;
+    progress_records_are_compressed_with_lz4(&pg).await;
     writing_a_day_puts_the_manifest_last(&pg).await;
     a_missing_rule_writes_nothing(&pg).await;
     a_crash_after_the_manifest_never_changes_the_day(&pg).await;
@@ -327,6 +329,52 @@ async fn one_batch_applies_its_writes_in_order(pg: &Pg) {
     store::commit(&mut c, &w).await.unwrap();
     assert_eq!(store::all_lines(&c).await.unwrap(), [(7, 4), (7, 5)]);
     assert!(store::load(&c).await.unwrap().records.is_empty());
+}
+
+/// gl-perf: a batch upserts one account many times (one per event) and its lines come one
+/// event at a time; the last record wins, and a removal between upserts is kept in order.
+async fn a_batch_upserts_an_account_again_and_again(pg: &Pg) {
+    let mut c = pg.fresh("again").await;
+    let first = progress(9, &[opened(day(1))]);
+    let second = progress(9, &[opened(day(1)), closed(day(1))]);
+    let mut w = Writes::default();
+    w.push(Write::Upsert(first.clone()));
+    w.push(Write::AddLines(vec![line(9, 1, day(1), dec!(1))]));
+    w.push(Write::Upsert(second.clone()));
+    w.push(Write::AddLines(vec![line(9, 2, day(2), dec!(2))]));
+    w.push(Write::Upsert(progress(10, &[opened(day(1))])));
+    w.push(Write::AddLines(vec![line(10, 1, day(1), dec!(1))]));
+    w.push(Write::Upsert(second.clone()));
+    // account 10 removed, then held again with a line of its own
+    w.push(Write::Remove(10));
+    w.push(Write::Upsert(first.clone()));
+    w.push(Write::Upsert(progress(10, &[opened(day(2))])));
+    w.push(Write::AddLines(vec![line(10, 3, day(2), dec!(3))]));
+    store::commit(&mut c, &w).await.unwrap();
+    let h = held(&c).await;
+    assert_eq!(h.get(9), Some(&first));
+    assert_eq!(h.get(10), Some(&progress(10, &[opened(day(2))])));
+    assert_eq!(
+        store::all_lines(&c).await.unwrap(),
+        [(9, 1), (9, 2), (10, 3)]
+    );
+}
+
+/// gl-perf: a record past ~2 KB is TOASTed on every upsert; lz4 compresses it several times
+/// faster than PostgreSQL's default. The migration runs at every start, so twice is fine.
+async fn progress_records_are_compressed_with_lz4(pg: &Pg) {
+    let mut c = pg.fresh("lz4").await;
+    store::migrate(&mut c).await.unwrap();
+    let method: i8 = c
+        .query_one(
+            "SELECT attcompression FROM pg_attribute
+             WHERE attrelid = 'gl.account'::regclass AND attname = 'progress'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(method as u8, b'l');
 }
 
 /// Account 7 opened and closed on day 1 with two deposits held, ready to write day 1.

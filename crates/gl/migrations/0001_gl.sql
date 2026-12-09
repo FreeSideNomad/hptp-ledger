@@ -28,4 +28,13 @@ CREATE TABLE IF NOT EXISTS gl.line (
     txn_id          uuid,
     PRIMARY KEY (account_id, sequence)
 );
+-- gl-perf: a record past ~2 KB is compressed out of line (TOAST) on every upsert, and the
+-- 8-day window keeps every hash an account had in that time; lz4 is several times faster than
+-- the default pglz. A server built without lz4 keeps pglz.
+DO $$ BEGIN
+    ALTER TABLE gl.account ALTER COLUMN progress SET COMPRESSION lz4;
+EXCEPTION WHEN feature_not_supported THEN
+    RAISE NOTICE 'lz4 is not supported: gl.account.progress keeps the default compression';
+END $$;
+
 CREATE INDEX IF NOT EXISTS line_transit_day ON gl.line (transit_id, booking_date);

@@ -48,7 +48,8 @@ impl Config {
                 .ok_or_else(|| GlError::Config(format!("{k} is required")))
         };
         let batch = match get("GL_BATCH") {
-            None => 500,
+            // gl-perf: a turn upserts each account once, so a larger batch writes fewer records
+            None => 5000,
             Some(v) => match v.parse::<usize>() {
                 Ok(n) if n >= 1 => n,
                 _ => return Err(GlError::Config(format!("GL_BATCH must be at least 1: {v}"))),
@@ -104,7 +105,7 @@ mod tests {
     #[test]
     fn defaults_and_required_variables() {
         let c = vars(&[], &[]).unwrap();
-        assert_eq!((c.group.as_str(), c.batch, c.first_day), ("gl", 500, None));
+        assert_eq!((c.group.as_str(), c.batch, c.first_day), ("gl", 5000, None));
         for k in [
             "DATABASE_URL",
             "LEDGER_REPAIR_URL",
