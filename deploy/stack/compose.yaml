@@ -45,6 +45,13 @@ x-kafka-env: &kafka-env
 
 x-brokers: &brokers kafka-1:9092,kafka-2:9092,kafka-3:9092
 
+# `events`' partitions and replication: topics creates it, and the connector's topic.creation
+# (deploy/debezium/ledger-outbox.json) names the same values
+x-events-topic: &events-topic
+  LEDGER_EVENTS_PARTITIONS: "12"
+  LEDGER_EVENTS_REPLICATION: "3"
+  LEDGER_EVENTS_MIN_ISR: "2"
+
 x-repair-url: &repair-url postgres://ledger_repair:${LEDGER_REPAIR_PASSWORD}@postgres:5432/ledger
 
 x-after-init: &after-init
@@ -141,9 +148,7 @@ services:
       LEDGER_DB_USER: ${POSTGRES_USER:-postgres}
       LEDGER_DB_PASSWORD: ${POSTGRES_PASSWORD}
       LEDGER_DB_NAME: ledger
-      LEDGER_EVENTS_PARTITIONS: "12"
-      LEDGER_EVENTS_REPLICATION: "3"
-      LEDGER_EVENTS_MIN_ISR: "2"
+      <<: *events-topic
     ports: ["127.0.0.1:${CONNECT_PORT}:8083"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8083/"]
@@ -216,6 +221,21 @@ services:
       timeout: 3s
       retries: 150
 
+  # `events`, created before anything writes to it (init/topics.sh says why); init waits for it
+  topics:
+    image: quay.io/debezium/connect:3.7.1.Final
+    entrypoint: ["bash", "/init/topics.sh"]
+    restart: "no"
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      <<: *events-topic
+      BROKERS: *brokers
+    volumes:
+      - ./init/topics.sh:/init/topics.sh:ro
+
   init:
     image: ghcr.io/pgmq/pg17-pgmq:v1.13.2
     entrypoint: ["bash", "/init/init.sh"]
@@ -223,6 +243,7 @@ services:
     depends_on:
       ledger: { condition: service_healthy }
       connect: { condition: service_healthy }
+      topics: { condition: service_completed_successfully }
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
