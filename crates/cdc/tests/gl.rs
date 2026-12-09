@@ -363,6 +363,7 @@ impl Run {
             bucket: "gl".into(),
             batch,
             first_day: None,
+            metrics_addr: None,
         };
         let io = io(cl, &config, objects).await;
         Run { config, io }

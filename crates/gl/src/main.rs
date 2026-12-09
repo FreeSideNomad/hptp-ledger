@@ -18,6 +18,9 @@ async fn main() -> ExitCode {
     });
     let result = async {
         let config = Config::from_env()?;
+        telemetry::install(config.metrics_addr, &[])
+            .await
+            .map_err(gl::GlError::Config)?;
         let mut io = Io::connect(&config).await?;
         let product = io.ledger.product.clone();
         consumer::run(&config, &mut io, &product, jiff::Timestamp::now, &stop).await
