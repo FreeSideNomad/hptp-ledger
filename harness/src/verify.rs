@@ -13,7 +13,7 @@ use harness_model::{EventType, Expected, Item, Model, Positions, PostingType, Re
 use jiff::ToSpan;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ use crate::observe::Seen;
 use crate::outputs::{GlRead, LedgerRead, Outputs, ReadStoreRead, ReconRead, SOURCES, Totals};
 
 /// Which check found something (the control API's `Finding.check`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Check {
     V1,
     V2,
@@ -39,7 +39,7 @@ pub enum Check {
 }
 
 /// One finding: what a check found that differs from what it compares with.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub check: Check,
     #[serde(skip_serializing_if = "Option::is_none")]

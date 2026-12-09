@@ -180,3 +180,40 @@ fn a_day_taken_drops_its_closes() {
     assert!(r.closed("2027-01-02".parse().unwrap()).is_empty());
     assert!(r.closed("2027-01-03".parse().unwrap()).contains(&ACCOUNT));
 }
+
+/// The measurements' counts (plan 10, Task 8): each close's broker time per (transit, day), the
+/// latest kept; a copy of a version counts nothing again.
+#[test]
+fn the_record_counts_closes_for_the_roll_time() {
+    let mut r = Record::new();
+    let events = chain(3);
+    r.ingest(&events[0], Some(5_000));
+    r.ingest(&events[1], Some(9_000));
+    r.ingest(&events[2], Some(12_000));
+    // a copy of version 2, later: not counted
+    r.ingest(&events[1], Some(60_000));
+    let o = r.observed();
+    let day = |s: &str| s.parse::<jiff::civil::Date>().unwrap();
+    assert_eq!(o.closes.get(&(1, day("2027-01-01"))), Some(&5_000));
+    assert_eq!(o.closes.get(&(1, day("2027-01-02"))), Some(&9_000));
+    assert_eq!(o.closes.len(), 3);
+    // closes are not outcomes
+    assert!(o.published.is_empty() && o.by_type.is_empty());
+}
+
+#[test]
+fn the_record_counts_outcomes_per_second_and_by_type() {
+    let mut r = Record::new();
+    let deposit = json!({
+        "event_id": "9:1", "event_type": "deposited", "account_id": 9, "transit_id": 1,
+        "version": 1, "booking_date": "2027-01-01", "recorded_at": "2027-01-01T12:00:00Z",
+        "txn_id": "018f0000-0000-7000-8000-000000000001", "amount": "10.00",
+        "value_date": "2027-01-01", "prev_hash": null,
+    })
+    .to_string()
+    .into_bytes();
+    r.ingest(&deposit, Some(1_700_000_000_400));
+    let o = r.observed();
+    assert_eq!(o.published.get(&1_700_000_000), Some(&1));
+    assert_eq!(o.by_type.get("deposited"), Some(&1));
+}

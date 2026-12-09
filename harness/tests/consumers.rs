@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use harness::drive::{self, AnswerHook, Driver, RunControl, RunOutcome, RunState};
+use harness::drive::{self, AnswerHook, Driver, Run, RunOutcome, RunState};
 use harness::generate::Generator;
 use harness::observe::Observer;
 use harness::outputs::Outputs;
@@ -137,7 +137,7 @@ async fn every_consumer_in_the_local_stack() {
         ))
         .with_resend_limit(RESEND_LIMIT)
         .keep_events();
-        let control = RunControl::new();
+        let control = Run::new();
         let ran = Instant::now();
         let outcome = driver.run(&control).await.unwrap();
         eprintln!("run, drain and checks took {:?}", ran.elapsed());
@@ -351,7 +351,7 @@ async fn the_ci_profile_passes_without_faults() {
     eprintln!("ci: stack started in {:?}", started.elapsed());
     let observer = Arc::new(Observer::start(&stack.brokers()).await.unwrap());
     let driver = Driver::new(profile.clone(), stack.clone(), observer, Model::new());
-    let control = RunControl::new();
+    let control = Run::new();
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!(

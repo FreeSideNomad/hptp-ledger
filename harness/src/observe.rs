@@ -125,6 +125,9 @@ pub struct Record {
     failed: BTreeSet<(i64, Date)>,
     /// (account, day) of every `day_closed` with `late: true` read: a repair's late closes.
     late: BTreeSet<(i64, Date)>,
+    /// What the measurements read ([`crate::measure::Observed`]): outcome events per second of
+    /// broker time and by type (originals only), and the last close per (transit, day).
+    observed: crate::measure::Observed,
     /// The account whose messages are kept as read ([`Record::watch`]), and those messages.
     watched: Option<i64>,
     raw: Vec<Raw>,
@@ -239,6 +242,18 @@ impl Record {
                 .or_default();
             o.count += 1;
             o.published = o.published.or(timestamp);
+            if let Some(ts) = timestamp {
+                *self
+                    .observed
+                    .published
+                    .entry(ts.div_euclid(1000))
+                    .or_default() += 1;
+            }
+            *self
+                .observed
+                .by_type
+                .entry(env.event_type.clone())
+                .or_default() += 1;
             if env.event_type == "account_opened" {
                 self.ids.insert(txn, account);
             }
@@ -248,6 +263,14 @@ impl Record {
             .filter(|_| matches!(env.event_type.as_str(), "day_closed" | "day_end_failed"))
         {
             self.closed.entry(day).or_default().insert(account);
+            if let Some(ts) = timestamp.filter(|_| env.late != Some(true)) {
+                let last = self
+                    .observed
+                    .closes
+                    .entry((env.transit_id, day))
+                    .or_insert(ts);
+                *last = (*last).max(ts);
+            }
             if env.event_type == "day_end_failed" {
                 self.failed.insert((account, day));
             } else if env.late == Some(true) {
@@ -407,6 +430,11 @@ impl Record {
     /// Messages read, copies included.
     pub fn messages(&self) -> u64 {
         self.messages
+    }
+
+    /// What the measurements read so far, copied.
+    pub fn observed(&self) -> crate::measure::Observed {
+        self.observed.clone()
     }
 }
 

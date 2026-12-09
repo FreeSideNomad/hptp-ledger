@@ -28,13 +28,13 @@ use std::time::Duration;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The offset limit, in seconds: every transit's offset stays within UTC-11 and UTC+11 at every
 /// instant of the run, so 12:00 UTC is the same date in every transit (spec, "Transits").
 const MAX_OFFSET_SECS: i32 = 11 * 3600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StackKind {
     Local,
@@ -112,7 +112,7 @@ enum RawFaults {
 
 /// Pass thresholds (spec, "Pass criteria" 3). Every field is unset in every profile until the
 /// first `throughput` baseline.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Thresholds {
     pub min_median_throughput: Option<f64>,

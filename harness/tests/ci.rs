@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harness::drive::{Driver, RunControl, RunOutcome, RunState};
+use harness::drive::{Driver, Run, RunOutcome, RunState};
 use harness::faults::{Failure, Schedule};
 use harness::generate::Generator;
 use harness::observe::{Observer, Seen};
@@ -41,7 +41,7 @@ async fn the_ci_profile_passes() {
         Model::new(),
     )
     .keep_events();
-    let control = RunControl::new();
+    let control = Run::new();
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!(
@@ -65,6 +65,7 @@ async fn the_ci_profile_passes() {
     }
 
     the_run_passes(&control, &outcome);
+    the_run_is_measured(&control, &observer, &outcome);
     let f = schedule
         .failure()
         .expect("the ci profile's day-end failure");
@@ -79,7 +80,7 @@ async fn the_ci_profile_passes() {
 
 /// Pass criteria 1 and 2: every finding is on the allowed list (V1–V9 and liveness), every day
 /// passed its barrier, and the last day closed.
-fn the_run_passes(control: &RunControl, outcome: &RunOutcome) {
+fn the_run_passes(control: &Run, outcome: &RunOutcome) {
     let unexpected = outcome.unexpected();
     assert!(unexpected.is_empty(), "{unexpected:#?}");
     assert_eq!(outcome.state, RunState::Passed);
@@ -87,6 +88,34 @@ fn the_run_passes(control: &RunControl, outcome: &RunOutcome) {
     assert!(outcome.last_closed);
     // every fault was applied: the two restarts with a product, the kills, the rewrite
     assert_eq!(outcome.faults.len(), 2 + 6 + 1, "{:#?}", outcome.faults);
+}
+
+/// Task 8: the driver's measurements and the observer's counts make every figure: latencies,
+/// the headline over the intake, a roll per transit and day, the ledger's rows.
+fn the_run_is_measured(control: &Run, observer: &Observer, outcome: &RunOutcome) {
+    let m = control.measure();
+    m.observed(observer.record().observed());
+    let f = m.figures();
+    eprintln!(
+        "ci: headline {:?}; accept {:?}; publish {:?}; longest stall {} s",
+        f.headline, f.latency_ms.accept, f.latency_ms.publish, f.longest_stall_s
+    );
+    assert_eq!(
+        f.latency_ms.accept.count, outcome.accepted,
+        "every final 202"
+    );
+    assert!(f.latency_ms.publish.count > 0);
+    assert!(f.headline.published_per_s_median.is_some());
+    assert!(f.headline.ordinary_roll_s.is_some());
+    // a roll per transit and day after the first, and the final clock move
+    let days = outcome.barriers.len(); // the run's days; the last move adds one, the first none
+    assert_eq!(f.roll_s.len(), 2 * days, "{:?}", f.roll_s);
+    assert_eq!(f.product_change_roll_s.len(), 2 * 2);
+    assert!(f.by_outcome.deposited > 0 && f.by_outcome.rejected > 0);
+    assert!(outcome.ledger_rows.is_some_and(|n| n > 0));
+    let counts = control.finding_counts();
+    assert_eq!(counts.unexpected, 0);
+    assert_eq!(counts.expected as usize, outcome.findings.len());
 }
 
 /// The events observed for `account`, booked on `day`, that read as `Expected`.

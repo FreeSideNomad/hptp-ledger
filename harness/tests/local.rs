@@ -11,9 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use harness::drive::{
-    self, AnswerHook, DriveError, Driver, ModelOp, RunControl, RunOutcome, RunState,
-};
+use harness::drive::{self, AnswerHook, DriveError, Driver, ModelOp, Run, RunOutcome, RunState};
 use harness::generate::{AccountPlan, Generator};
 use harness::observe::Observer;
 use harness::profile::Profile;
@@ -149,7 +147,7 @@ async fn the_local_stack_runs_a_short_profile() {
     .with_resend_limit(RESEND_LIMIT)
     .keep_events()
     .keep_log();
-    let control = RunControl::new();
+    let control = Run::new();
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!("run took {:?}", ran.elapsed());
@@ -174,7 +172,7 @@ async fn the_local_stack_runs_a_short_profile() {
 /// twice and has one outcome event.
 fn a_short_run_matches_the_model(
     profile: &Profile,
-    control: &RunControl,
+    control: &Run,
     outcome: &RunOutcome,
     lost: Uuid,
 ) {
@@ -299,7 +297,7 @@ async fn a_second_run_is_refused(profile: &Profile, stack: &Arc<Local>, observer
         observer.clone(),
         Model::new(),
     );
-    let control = RunControl::new();
+    let control = Run::new();
     match again.run(&control).await {
         Err(DriveError::StackNotFresh(reasons)) => {
             assert!(reasons.iter().any(|r| r.contains("clock")), "{reasons:?}");

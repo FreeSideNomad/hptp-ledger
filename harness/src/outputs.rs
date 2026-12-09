@@ -562,7 +562,7 @@ pub async fn read_recon(store: &dyn ObjectStore, keys: &[(i32, Date)]) -> ReconR
 
 /// Each consumer group's lag in messages (high watermark minus committed offset, summed over
 /// the partitions; a partition with no commit counts whole), and the topic's message count.
-fn lags(brokers: &str) -> Result<(BTreeMap<String, i64>, i64), String> {
+pub fn lags(brokers: &str) -> Result<(BTreeMap<String, i64>, i64), String> {
     let probe: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .create()

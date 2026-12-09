@@ -7,8 +7,8 @@
 //!
 //! Each day runs the fault schedule's steps ([`crate::faults::Schedule::steps`]): the clock, the
 //! restarts with the poisoned and the corrected product, the repair on F + 2, the intake with
-//! the day's kills, the barrier and the rewrite. Task 8 adds the measurements and the control
-//! API; here [`RunControl`] has a state and a stop only.
+//! the day's kills, the barrier and the rewrite. The run's state, phase, findings so far and
+//! measurements go to its [`Run`] (the control API's).
 //!
 //! A command that is never answered, or answered otherwise than its kind must be, is a V3
 //! finding and the run goes on: the driver waits only for what was accepted.
@@ -26,8 +26,11 @@ use jiff::civil::Date;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::control::Phase;
+pub use crate::control::{Run, RunState};
 use crate::faults::{self, Failure, Kill, Member, Product, Schedule, Step, When};
 use crate::generate::{AccountPlan, Generator, Kind, Planned, Side};
+use crate::measure::{Measure, now_ms};
 use crate::observe::{Observer, Seen};
 use crate::outputs::{self, Outputs};
 use crate::profile::{Load, Profile};
@@ -46,75 +49,6 @@ pub const STALL_LIMIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(50);
 /// The workers of an open-loop run.
 const OPEN_LOOP_WORKERS: usize = 256;
-
-/// Where a run is (the control API's `Status.state`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunState {
-    Preparing,
-    Running,
-    Draining,
-    Verifying,
-    Passed,
-    Failed,
-    Stopped,
-}
-
-impl RunState {
-    pub fn ended(self) -> bool {
-        matches!(
-            self,
-            RunState::Passed | RunState::Failed | RunState::Stopped
-        )
-    }
-}
-
-/// The run's state and its stop. Task 8 adds the snapshots and the phase.
-pub struct RunControl {
-    state: Mutex<RunState>,
-    day: Mutex<Option<Date>>,
-    stop: AtomicBool,
-}
-
-impl Default for RunControl {
-    fn default() -> Self {
-        RunControl::new()
-    }
-}
-
-impl RunControl {
-    pub fn new() -> RunControl {
-        RunControl {
-            state: Mutex::new(RunState::Preparing),
-            day: Mutex::new(None),
-            stop: AtomicBool::new(false),
-        }
-    }
-
-    pub fn state(&self) -> RunState {
-        *self.state.lock().expect("the run state")
-    }
-
-    pub fn day(&self) -> Option<Date> {
-        *self.day.lock().expect("the run day")
-    }
-
-    /// Ends the run after its current step, as `stopped`.
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-
-    pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
-    }
-
-    fn set(&self, state: RunState) {
-        *self.state.lock().expect("the run state") = state;
-    }
-
-    fn set_day(&self, day: Date) {
-        *self.day.lock().expect("the run day") = Some(day);
-    }
-}
 
 /// A client-side hook on each answer: `true` discards it, so the driver sees a transport error
 /// although the server answered (the lost-answer case: the request reached the server).
@@ -207,6 +141,8 @@ pub fn replay(ops: &[ModelOp]) -> Model {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub status: Option<u16>,
+    /// When the attempt was sent, in Unix milliseconds.
+    pub at_ms: i64,
     /// The server answered, and the hook discarded the answer.
     pub discarded: bool,
 }
@@ -282,6 +218,8 @@ pub struct RunOutcome {
     pub faults: Vec<String>,
     /// Account X's id and the version rewritten, if the rewrite was produced.
     pub rewritten: Option<(i64, i64)>,
+    /// Rows of `ledger_entry` at the end.
+    pub ledger_rows: Option<i64>,
 }
 
 impl RunOutcome {
@@ -385,6 +323,8 @@ pub struct Driver {
     rewritten: Mutex<Option<(i64, i64)>>,
     /// The faults applied.
     applied: Mutex<Vec<String>>,
+    /// The run's measurements, from its [`Run`].
+    measure: Mutex<Option<Arc<Measure>>>,
 }
 
 impl Driver {
@@ -429,6 +369,7 @@ impl Driver {
             poisoned: AtomicBool::new(false),
             rewritten: Mutex::new(None),
             applied: Mutex::new(Vec::new()),
+            measure: Mutex::new(None),
         }
     }
 
@@ -472,6 +413,29 @@ impl Driver {
     /// The model, locked.
     pub fn model(&self) -> std::sync::MutexGuard<'_, Model> {
         self.model.lock().expect("the model")
+    }
+
+    fn measure(&self) -> Option<Arc<Measure>> {
+        self.measure.lock().expect("the measure").clone()
+    }
+
+    /// The findings allowed as far as known during the run (the schedule's and the test's);
+    /// the rewrite's audit finding is added at the end.
+    fn allowed_so_far(&self) -> Allowed {
+        let mut allowed = self.schedule.allowed();
+        allowed.extend(self.allowed.clone());
+        allowed
+    }
+
+    /// New findings: marked as far as known, shown on the run, and kept.
+    fn found(&self, control: &Run, all: &mut Vec<Finding>, mut new: Vec<Finding>) {
+        if new.is_empty() {
+            return;
+        }
+        let ids = self.observer.record().ids();
+        self.allowed_so_far().mark(&mut new, &ids);
+        control.add_findings(&new);
+        all.extend(new);
     }
 
     fn holds(&self, key: Uuid) -> bool {
@@ -538,6 +502,7 @@ impl Driver {
         let mut answers = Vec::new();
         loop {
             let url = format!("{}{path}", self.stack.intake_url());
+            let at_ms = now_ms();
             let status = match self
                 .http
                 .post(url)
@@ -557,9 +522,18 @@ impl Driver {
                     self.discarded.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            answers.push(Answer { status, discarded });
+            answers.push(Answer {
+                status,
+                at_ms,
+                discarded,
+            });
             let again = |s: u16| s == 429 || (500..600).contains(&s);
             if let Some(s) = status.filter(|s| !discarded && !again(*s)) {
+                if s == 202 {
+                    if let Some(m) = self.measure() {
+                        m.accepted(now_ms(), start.elapsed());
+                    }
+                }
                 return (Some(s), answers);
             }
             if start.elapsed() + backoff > self.resend_limit {
@@ -630,7 +604,9 @@ impl Driver {
     /// Runs the profile on a fresh stack. On an error the run ends `failed`; if the service
     /// runs the poisoned product then (an error on F or F + 1), it is restarted with the
     /// corrected one first.
-    pub async fn run(&self, control: &RunControl) -> Result<RunOutcome, DriveError> {
+    pub async fn run(&self, control: &Run) -> Result<RunOutcome, DriveError> {
+        control.measure().set_transits(self.transits());
+        *self.measure.lock().expect("the measure") = Some(control.measure());
         let r = self.run_steps(control).await;
         if let Err(e) = &r {
             if self.poisoned.load(Ordering::SeqCst) {
@@ -644,7 +620,7 @@ impl Driver {
         r
     }
 
-    async fn run_steps(&self, control: &RunControl) -> Result<RunOutcome, DriveError> {
+    async fn run_steps(&self, control: &Run) -> Result<RunOutcome, DriveError> {
         control.set(RunState::Preparing);
         if let Some(e) = &self.schedule_error {
             return Err(DriveError::Setup(e.clone()));
@@ -680,12 +656,16 @@ impl Driver {
                 break;
             }
             control.set_day(day);
-            self.day(&admin, day).await?;
+            self.day(control, &admin, day).await?;
             barriers.push(day);
             if day > first {
                 // V1 to V3 at the barrier: booking day D − 1 is complete once D's barrier passed
                 let booking = day.yesterday().expect("a day after the first");
-                findings.extend(self.verify_day(booking, &mut recorded));
+                if let Some(m) = self.measure() {
+                    m.day_closed(booking, now_ms());
+                }
+                let new = self.verify_day(booking, &mut recorded);
+                self.found(control, &mut findings, new);
             }
             day += 1.day();
         }
@@ -696,7 +676,11 @@ impl Driver {
             control.set(RunState::Draining);
             let after = last + 1.day();
             control.set_day(after);
+            control.set_phase(Phase::LastDay);
             self.set_clock(&admin, after).await?;
+            if let Some(m) = self.measure() {
+                m.clock_moved(after, now_ms(), false);
+            }
             self.roll_model(after);
             let want = self.opened_before(after);
             self.wait(after, "the last day's closes", || {
@@ -709,19 +693,24 @@ impl Driver {
             })
             .await?;
             last_closed = true;
-            findings.extend(self.verify_day(last, &mut recorded));
-            findings.extend(self.verify_day(after, &mut recorded));
-            findings.extend(
-                outputs::drain(
-                    self.stack.as_ref(),
-                    &self.observer,
-                    &self.transits(),
-                    first,
-                    last,
-                    self.profile.drain_timeout,
-                )
-                .await,
-            );
+            if let Some(m) = self.measure() {
+                m.day_closed(last, now_ms());
+            }
+            let new = self.verify_day(last, &mut recorded);
+            self.found(control, &mut findings, new);
+            let new = self.verify_day(after, &mut recorded);
+            self.found(control, &mut findings, new);
+            control.set_phase(Phase::Drain);
+            let new = outputs::drain(
+                self.stack.as_ref(),
+                &self.observer,
+                &self.transits(),
+                first,
+                last,
+                self.profile.drain_timeout,
+            )
+            .await;
+            self.found(control, &mut findings, new);
         }
 
         control.set(RunState::Verifying);
@@ -734,17 +723,19 @@ impl Driver {
             .copied()
             .collect();
         for d in left {
-            findings.extend(self.verify_outcomes(d));
+            let new = self.verify_outcomes(d);
+            self.found(control, &mut findings, new);
         }
-        findings.extend(std::mem::take(
-            &mut *self.skipped.lock().expect("the skipped"),
-        ));
-        findings.extend(self.queue_empty(&admin).await);
-        findings.extend(self.tsq_empty().await);
-        findings.extend(self.observer.take_findings());
+        let skipped = std::mem::take(&mut *self.skipped.lock().expect("the skipped"));
+        self.found(control, &mut findings, skipped);
+        let new = self.queue_empty(&admin).await;
+        self.found(control, &mut findings, new);
+        let new = self.tsq_empty().await;
+        self.found(control, &mut findings, new);
+        let new = self.observer.take_findings();
+        self.found(control, &mut findings, new);
         let rewritten = *self.rewritten.lock().expect("the rewrite");
-        let mut allowed = self.schedule.allowed();
-        allowed.extend(self.allowed.clone());
+        let mut allowed = self.allowed_so_far();
         let mut kept = None;
         if !stopped {
             // V4 to V9, over the outputs read after the drain
@@ -766,7 +757,8 @@ impl Driver {
                     first,
                     last,
                 };
-                findings.extend(verify::outputs(&scope, &read));
+                let new = verify::outputs(&scope, &read);
+                self.found(control, &mut findings, new);
             }
             // the one required finding: the audit finds the rewrite, once
             match rewritten {
@@ -815,7 +807,13 @@ impl Driver {
             .await
             .map_err(|e| DriveError::Setup(format!("pgmq.metrics: {e}")))?
             .get(0);
+        let ledger_rows: Option<i64> = admin
+            .query_one("SELECT count(*) FROM ledger_entry", &[])
+            .await
+            .ok()
+            .map(|r| r.get(0));
         allowed.mark(&mut findings, &self.observer.record().ids());
+        control.set_findings(findings.clone());
         let state = if stopped {
             RunState::Stopped
         } else if findings.iter().any(|f| !f.expected) {
@@ -841,6 +839,7 @@ impl Driver {
             outputs: kept,
             faults: std::mem::take(&mut *self.applied.lock().expect("the faults")),
             rewritten,
+            ledger_rows,
         })
     }
 
@@ -868,8 +867,8 @@ impl Driver {
         found
     }
 
-    /// V3 for the commands sent on `day`, with the outcome events booked on it.
-    // Task 7: a parked command is booked on its retry day; its V3 moves there.
+    /// V3 for the commands sent on `day`, with the outcome events booked on it (a parked command
+    /// is booked on its repair day, its V3 there), and their submit-to-published latency.
     fn verify_outcomes(&self, day: Date) -> Vec<Finding> {
         let commands = self
             .commands
@@ -879,6 +878,20 @@ impl Driver {
             .unwrap_or_default();
         let outcomes = self.observer.record().take_outcomes(day);
         let counts: HashMap<Uuid, u32> = outcomes.iter().map(|(t, o)| (*t, o.count)).collect();
+        // submit to published: the broker's timestamp minus the first send; a parked command,
+        // published after its repair, is left out
+        if let Some(m) = self.measure() {
+            for c in &commands {
+                let accepted = c.sent.outcome && c.sent.status == Some(202);
+                let parked = self.schedule.booked_on(c.sent.txn_id).is_some();
+                let published = outcomes.get(&c.sent.txn_id).and_then(|o| o.published);
+                if let (true, false, Some(p), Some(first)) =
+                    (accepted, parked, published, c.attempts.first())
+                {
+                    m.published(p - first.at_ms);
+                }
+            }
+        }
         let sent: Vec<verify::Sent> = commands.iter().map(|c| c.sent.clone()).collect();
         let found = verify::outcomes(&sent, &counts);
         let mut resent = self.resent.lock().expect("the resent");
@@ -960,11 +973,27 @@ impl Driver {
 
     /// One simulated day: the schedule's steps in order (spec, "The clock and the day barrier"
     /// and "The order on F + 2").
-    async fn day(&self, admin: &tokio_postgres::Client, day: Date) -> Result<(), DriveError> {
-        for step in self.schedule.steps(day) {
+    async fn day(
+        &self,
+        control: &Run,
+        admin: &tokio_postgres::Client,
+        day: Date,
+    ) -> Result<(), DriveError> {
+        let steps = self.schedule.steps(day);
+        let product_change = steps.iter().any(|s| matches!(s, Step::RestartLedger(_)));
+        let mut intake_from = None;
+        for step in steps {
+            control.set_phase(match step {
+                Step::Clock | Step::Intake(_) => Phase::Intake,
+                Step::Barrier => Phase::Barrier,
+                _ => Phase::Fault,
+            });
             match step {
                 Step::Clock => {
                     self.set_clock(admin, day).await?;
+                    if let Some(m) = self.measure() {
+                        m.clock_moved(day, now_ms(), product_change);
+                    }
                     self.roll_model(day);
                 }
                 Step::RestartLedger(product) => self.restart_ledger(day, product).await?,
@@ -991,8 +1020,19 @@ impl Driver {
                 Step::RollCohortB => self.roll_cohort_b(day).await?,
                 Step::RetryParked => self.resolve_parked(day, true).await?,
                 Step::CancelParked => self.resolve_parked(day, false).await?,
-                Step::Intake(kills) => self.intake(day, &kills).await?,
-                Step::Barrier => self.barrier(day).await?,
+                Step::Intake(kills) => {
+                    intake_from = Some(now_ms());
+                    self.intake(control, day, &kills).await?
+                }
+                Step::Barrier => {
+                    self.barrier(day).await?;
+                    // a full-volume day's intake, to its barrier: the headline's window
+                    if let (Some(from), Some(m)) = (intake_from, self.measure()) {
+                        if self.profile.has_commands(day) {
+                            m.intake(day, from, now_ms());
+                        }
+                    }
+                }
                 Step::Rewrite => self.rewrite(day).await?,
             }
         }
@@ -1310,9 +1350,17 @@ impl Driver {
     }
 
     /// The openings, then the day's commands, many accounts at once; the day's kills meanwhile.
-    async fn intake(&self, day: Date, kills: &[(Kill, When)]) -> Result<(), DriveError> {
+    async fn intake(
+        &self,
+        control: &Run,
+        day: Date,
+        kills: &[(Kill, When)],
+    ) -> Result<(), DriveError> {
         // openings, then the ids of those accepted, from `account_opened`
         let opening: Vec<&AccountPlan> = self.plans.iter().filter(|p| p.open_day == day).collect();
+        if !opening.is_empty() {
+            control.set_phase(Phase::Opening);
+        }
         let workers = self.workers();
         futures::stream::iter(opening.iter())
             .for_each_concurrent(workers, |p| async move {
@@ -1360,6 +1408,7 @@ impl Driver {
         }
 
         // each account's commands in order, many accounts at once
+        control.set_phase(Phase::Intake);
         let mut directed: BTreeMap<u32, Vec<Planned>> = BTreeMap::new();
         for d in self.generator.directed(day) {
             directed.entry(d.account).or_default().extend(d.commands);

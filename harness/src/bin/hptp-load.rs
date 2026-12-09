@@ -1,0 +1,210 @@
+//! `hptp-load`: runs a profile and prints its snapshots (`run`), or serves the control API
+//! (`serve`). Both go through one `RunControl`: one run at a time, on a fresh stack.
+//!
+//! ```text
+//! hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N]
+//!                              [--commands-per-day N] [--runs DIR]
+//! hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR]
+//! ```
+//!
+//! The `Local` stack (testcontainers) is the only one until Task 9 adds `Deployed`.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness::api::{self, Access};
+use harness::control::{LocalBackend, Overrides, RunControl, RunState};
+use harness::measure::Snapshot;
+use harness::profile::{Profile, StackKind};
+
+const USAGE: &str = "usage:
+  hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N] [--commands-per-day N] [--runs DIR]
+  hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR]";
+
+struct Args {
+    positional: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+impl Args {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+        let mut positional = Vec::new();
+        let mut flags = Vec::new();
+        let mut it = args.peekable();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+                flags.push((name.to_string(), v));
+            } else {
+                positional.push(a);
+            }
+        }
+        Ok(Args { positional, flags })
+    }
+
+    fn take(&mut self, name: &str) -> Option<String> {
+        let i = self.flags.iter().position(|(n, _)| n == name)?;
+        Some(self.flags.remove(i).1)
+    }
+
+    fn number<T: std::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, String> {
+        self.take(name)
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| format!("--{name}: {v} is not a number"))
+            })
+            .transpose()
+    }
+
+    fn done(&self) -> Result<(), String> {
+        match self.flags.first() {
+            Some((n, _)) => Err(format!("unknown option --{n}")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn default_profiles() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles")
+}
+
+fn line(state: RunState, s: &Snapshot) -> String {
+    let last = |v: &[(i64, u64)]| v.last().map_or(0, |(_, n)| *n);
+    let opt = |v: Option<i64>| v.map_or("-".to_string(), |n| n.to_string());
+    format!(
+        "{} {:?} {} | 202/s {} published/s {} | accept p99 {:.1} ms publish p99 {:.1} ms | \
+         queue {} parked {} | lag rs {} gl {} ar {} | findings {} ({} expected, {} unexpected)",
+        s.day.map_or("-".to_string(), |d| d.to_string()),
+        state,
+        s.phase
+            .map_or("-".to_string(), |p| format!("{p:?}").to_lowercase()),
+        last(&s.throughput.accepted_per_s),
+        last(&s.throughput.published_per_s),
+        s.latency_ms.accept.p99,
+        s.latency_ms.publish.p99,
+        opt(s.queue.depth),
+        opt(s.queue.parked),
+        opt(s.lag.readstore),
+        opt(s.lag.gl),
+        opt(s.lag.archiver),
+        s.findings.expected + s.findings.unexpected,
+        s.findings.expected,
+        s.findings.unexpected,
+    )
+}
+
+async fn run(mut args: Args) -> Result<ExitCode, String> {
+    let [path] = args.positional.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let profile = Profile::load(path).map_err(|e| format!("{path}: {e}"))?;
+    if profile.stack != StackKind::Local {
+        return Err(format!(
+            "{path}: the deployed stack comes with Task 9; only local profiles run for now"
+        ));
+    }
+    let seed = args.number("seed")?;
+    let overrides = Overrides {
+        workers: args.number("workers")?,
+        accounts: args.number("accounts")?,
+        commands_per_day: args.number("commands-per-day")?,
+        shape: None,
+    };
+    let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
+    args.done()?;
+    let control = RunControl::new(Arc::new(LocalBackend), default_profiles(), runs.clone());
+    let run = control
+        .start_profile(profile, seed, overrides)
+        .await
+        .map_err(|e| e.to_string())?;
+    let id = run.id();
+    println!("run {id}: writing {}", runs.join(&id).display());
+    let r = run.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("stopping after the current step");
+            r.stop();
+        }
+    });
+    while !run.state().ended() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        println!("{}", line(run.state(), &run.snapshot()));
+    }
+    let status = run.status();
+    let results = run.results().unwrap_or_default();
+    println!(
+        "run {id}: {:?}; criteria {}; headline {}",
+        status.state,
+        serde_json::to_string(&status.criteria).unwrap_or_default(),
+        results["headline"]
+    );
+    if let Some(e) = results["error"].as_str() {
+        println!("run {id}: error: {e}");
+    }
+    println!("results: {}", runs.join(&id).join("results.json").display());
+    Ok(if status.state == RunState::Passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+async fn serve(mut args: Args) -> Result<ExitCode, String> {
+    if !args.positional.is_empty() {
+        return Err(USAGE.into());
+    }
+    let addr: SocketAddr = args
+        .take("addr")
+        .unwrap_or_else(|| "127.0.0.1:8090".into())
+        .parse()
+        .map_err(|e| format!("--addr: {e}"))?;
+    let ui_origin = args.take("ui-origin");
+    let profiles = args
+        .take("profiles")
+        .map_or_else(default_profiles, PathBuf::from);
+    let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
+    args.done()?;
+    let control = RunControl::new(Arc::new(LocalBackend), profiles, runs);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let app = api::router(control, Access { port, ui_origin });
+    println!("hptp-load: the control API on http://{addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::io::stderr)
+        .init();
+    let mut all = std::env::args().skip(1);
+    let command = all.next();
+    let args = match Args::parse(all) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let r = match command.as_deref() {
+        Some("run") => run(args).await,
+        Some("serve") => serve(args).await,
+        _ => Err(USAGE.into()),
+    };
+    r.unwrap_or_else(|e| {
+        eprintln!("hptp-load: {e}");
+        ExitCode::from(2)
+    })
+}

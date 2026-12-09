@@ -53,8 +53,8 @@ const MONGO_READER_PASSWORD: &str = "recon-secret";
 /// MongoDB's administrator, created through the localhost exception: the read store writes as it.
 const MONGO_ADMIN: &str = "harness";
 const MONGO_ADMIN_PASSWORD: &str = "harness-secret";
-/// The ledger service's intake workers.
-const WORKERS: usize = 4;
+/// The ledger service's intake workers, unless a run overrides them (`WORKERS`'s default).
+pub const WORKERS: usize = 4;
 /// The archiver's longest open batch: the last batch is written within the drain (the default
 /// 300 s would race `ci`'s 5-minute drain).
 pub const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(2);
@@ -96,6 +96,7 @@ pub struct Local {
     minio_endpoint: String,
     mongo: MongoUris,
     first_day: Date,
+    workers: usize,
     /// The products the service may be restarted with (the poisoned one), removed on drop.
     products: PathBuf,
     urls: RwLock<Urls>,
@@ -509,7 +510,7 @@ async fn mongo() -> (ContainerAsync<Mongo>, MongoUris) {
 }
 
 /// Starts the service on two new ports: its task, its stop signal and its URLs.
-async fn spawn_service(db_url: &str, product: &Path) -> (Service, Urls) {
+async fn spawn_service(db_url: &str, product: &Path, workers: usize) -> (Service, Urls) {
     let command = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a command port");
@@ -526,7 +527,7 @@ async fn spawn_service(db_url: &str, product: &Path) -> (Service, Urls) {
         command_addr: command.local_addr().expect("bound"),
         operator_addr: operator.local_addr().expect("bound"),
         operator_token: OPERATOR_TOKEN.into(),
-        workers: WORKERS,
+        workers,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(1),
     };
@@ -550,6 +551,12 @@ impl Local {
     /// `SWEEP_INTERVAL_SECS=1`). The clock is not set and no transit exists: the driver does
     /// both, on a fresh stack.
     pub async fn start(profile: &Profile) -> Local {
+        Local::start_with_workers(profile, WORKERS).await
+    }
+
+    /// As [`Local::start`], the service running `workers` intake workers (the control API's
+    /// `workers` override).
+    pub async fn start_with_workers(profile: &Profile, workers: usize) -> Local {
         let net = format!("harness-{}", Uuid::now_v7());
         let pg_name = format!("{net}-pg");
 
@@ -636,7 +643,7 @@ impl Local {
         let connect_url = format!("http://127.0.0.1:{connect_port}");
 
         let product = product_path();
-        let (service, urls) = spawn_service(&admin_db_url, &product).await;
+        let (service, urls) = spawn_service(&admin_db_url, &product, workers).await;
         let products = std::env::temp_dir().join(format!("{net}-products"));
         let local = Local {
             net,
@@ -648,6 +655,7 @@ impl Local {
             minio_endpoint,
             mongo: mongo_uris,
             first_day: profile.first_day,
+            workers,
             products,
             urls: RwLock::new(urls),
             service: Mutex::new(service),
@@ -777,7 +785,7 @@ impl Local {
             Err(e) => tracing::warn!("the service task: {e}"),
         }
         let product = product.map_or_else(|| s.product.clone(), Path::to_path_buf);
-        let (service, urls) = spawn_service(&self.admin_db_url, &product).await;
+        let (service, urls) = spawn_service(&self.admin_db_url, &product, self.workers).await;
         *s = service;
         *self.urls.write().expect("the URLs") = urls;
         Ok(())

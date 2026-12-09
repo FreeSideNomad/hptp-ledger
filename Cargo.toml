@@ -48,3 +48,4 @@ arrow-schema = "59"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
 rand_chacha = "0.9"
 toml = "0.8"
+hdrhistogram = "7.5"
