@@ -2,7 +2,7 @@
 import { join } from "node:path";
 
 interface HarnessRow { t_ms: number; method: string; path: string; status: number; body: unknown }
-interface StreamRow { t_ms: number; event: string; data: unknown }
+interface StreamRow { t_ms: number; run?: string; event: string; data: unknown }
 interface PromRow { t_ms: number; query: string; body: unknown }
 
 async function rows<T>(dir: string, name: string): Promise<T[]> {
@@ -28,8 +28,11 @@ export async function loadReplay(dir: string) {
   const harness = await rows<HarnessRow>(dir, "harness.jsonl");
   const stream = await rows<StreamRow>(dir, "stream.jsonl");
   const prom = await rows<PromRow>(dir, "prom.jsonl");
+  // plain answers are rebased to the first recorded request, so a recording that starts late
+  // does not delay them
+  const base = Math.min(...[...harness, ...prom].map((r) => r.t_ms), Infinity);
   let t0: number | null = null; // the replay clock starts at the first request
-  const elapsed = () => { t0 ??= performance.now(); return performance.now() - t0; };
+  const elapsed = () => { t0 ??= performance.now(); return performance.now() - t0 + (Number.isFinite(base) ? base : 0); };
 
   return {
     /** `path` is the harness path with its query string, prefix already stripped. */
@@ -45,21 +48,26 @@ export async function loadReplay(dir: string) {
       if (!row) return notRecorded(`query ${query}`);
       return Response.json(row.body);
     },
-    /** Each event is sent when its recorded spacing has passed since the stream opened. */
-    stream(signal: AbortSignal): Response {
+    /** Only `run`'s rows (rows without a run id belong to every run), each sent when its spacing
+     *  from that run's first row has passed since the stream opened. */
+    stream(run: string, signal: AbortSignal): Response {
       elapsed();
       const enc = new TextEncoder();
+      const mine = stream.filter((r) => r.run === undefined || r.run === run);
+      const first = mine[0]?.t_ms ?? 0;
       const start = performance.now();
+      let cancelled = false;
       return new Response(new ReadableStream({
         async start(c) {
-          for (const r of stream) {
-            const wait = r.t_ms - (performance.now() - start);
+          for (const r of mine) {
+            const wait = r.t_ms - first - (performance.now() - start);
             if (wait > 0) await new Promise((res) => setTimeout(res, wait));
-            if (signal.aborted) return;
+            if (cancelled || signal.aborted) return;
             c.enqueue(enc.encode(sse(r.event, r.data)));
           }
-          c.close();
+          if (!cancelled) c.close();
         },
+        cancel() { cancelled = true; },
       }), { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
     },
   };

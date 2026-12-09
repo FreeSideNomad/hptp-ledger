@@ -10,6 +10,8 @@ export interface RunState {
   snapshots: Snapshot[];
   findings: Finding[];
   streaming: boolean;
+  /** The last stream failure (stream_closed, bad_event, a network error), or null. */
+  error: unknown;
   /** Follow a run: clears the old one, opens its stream. */
   follow(id: string): void;
   push(s: Snapshot): void;
@@ -26,11 +28,11 @@ export function createRunStore(deps: RunDeps) {
   let handle: { close(): void } | null = null;
   const closeStream = () => { handle?.close(); handle = null; };
   return createStore<RunState>()((set, get) => ({
-    runId: null, status: null, snapshots: [], findings: [], streaming: false,
+    runId: null, status: null, snapshots: [], findings: [], streaming: false, error: null,
     follow(id) {
       closeStream();
-      set({ runId: id, status: null, snapshots: [], findings: [], streaming: true });
-      handle = deps.stream(id, (s) => get().push(s), (f) => get().ended(f), () => set({ streaming: false }));
+      set({ runId: id, status: null, snapshots: [], findings: [], streaming: true, error: null });
+      handle = deps.stream(id, (s) => get().push(s), (f) => get().ended(f), (e) => { closeStream(); set({ streaming: false, error: e }); });
     },
     push(s) {
       const next = [...get().snapshots, s];

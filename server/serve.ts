@@ -1,4 +1,5 @@
 import { join, resolve, sep } from "node:path";
+import { sseMessages } from "../src/api/sse";
 import { loadReplay } from "./replay";
 
 export const DEFAULT_PORT = 5173;
@@ -8,7 +9,7 @@ export const DEFAULT_PROM = "http://127.0.0.1:9090";
 /** Hooks the recorder (server/record.ts) uses to see what passes through the proxies. */
 export interface Recorder {
   harness(row: { method: string; path: string; status: number; body: unknown }): void;
-  stream(row: { event: string; data: unknown }): void;
+  stream(row: { run: string; event: string; data: unknown }): void;
   prom(row: { query: string; body: unknown }): void;
 }
 
@@ -38,12 +39,11 @@ function strip(headers: Headers, names: string[]): Headers {
   return out;
 }
 
-async function parseSseTee(body: ReadableStream<Uint8Array>, rec: Recorder) {
-  const { sseMessages } = await import("../src/api/harness");
+async function parseSseTee(body: ReadableStream<Uint8Array>, rec: Recorder, run: string) {
   for await (const m of sseMessages(body)) {
     let data: unknown = m.data;
     try { data = JSON.parse(m.data); } catch { /* keep text */ }
-    rec.stream({ event: m.event, data });
+    rec.stream({ run, event: m.event, data });
   }
 }
 
@@ -75,7 +75,7 @@ export function startServer(opts: ServeOptions = {}) {
     if (isSse) {
       headers.set("cache-control", "no-cache");
       let body = res.body;
-      if (rec && body) { const [a, b] = body.tee(); void parseSseTee(b, rec).catch(() => {}); body = a; }
+      if (rec && body) { const [a, b] = body.tee(); void parseSseTee(b, rec, /^\/runs\/([^/]+)\//.exec(path)?.[1] ?? "").catch(() => {}); body = a; }
       return new Response(body, { status: res.status, headers }); // streamed, never buffered
     }
     const bytes = await res.arrayBuffer();
@@ -106,7 +106,7 @@ export function startServer(opts: ServeOptions = {}) {
       return refuse(403, "bad_host", "Host is not this server's own");
     }
     const origin = req.headers.get("origin");
-    if (req.method === "POST" && origin !== null && !allowedOrigins().includes(origin)) {
+    if (req.method !== "GET" && req.method !== "HEAD" && origin !== null && !allowedOrigins().includes(origin)) {
       return refuse(403, "bad_origin", "Origin is not this server's own");
     }
     const url = new URL(req.url);
@@ -118,7 +118,7 @@ export function startServer(opts: ServeOptions = {}) {
     if (replayP) {
       const replay = await replayP;
       if (h !== null) {
-        if (req.method === "GET" && /^\/runs\/[^/]+\/metrics\/stream$/.test(h)) return replay.stream(req.signal);
+        if (req.method === "GET" && /^\/runs\/[^/]+\/metrics\/stream$/.test(h)) return replay.stream(/^\/runs\/([^/]+)\//.exec(h)![1]!, req.signal);
         return replay.harness(req.method, h + url.search);
       }
       if (pr !== null) return replay.prom(url.searchParams.get("query") ?? "");

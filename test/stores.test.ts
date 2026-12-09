@@ -3,14 +3,16 @@ import { renderHook, act } from "@testing-library/react";
 import { createRunStore, MAX_SNAPSHOTS } from "../src/store/run";
 import { createHistoryStore, MAX_SELECTED } from "../src/store/history";
 import { createPromStore } from "../src/store/prom";
+import { HarnessError } from "../src/api/harness";
+import { startPoller } from "../src/store/prom";
 import { useStore } from "zustand";
 import type { Snapshot, Status, Results } from "../src/api/types";
 import { fixture } from "./fixtures";
 
 const fakeStream = () => {
-  const h: { onSnapshot?: (s: Snapshot) => void; onEnded?: (s: Status) => void; closed: number; id?: string } = { closed: 0 };
-  const stream = (id: string, onSnapshot: (s: Snapshot) => void, onEnded: (s: Status) => void) => {
-    h.id = id; h.onSnapshot = onSnapshot; h.onEnded = onEnded;
+  const h: { onError?: (e: unknown) => void; onSnapshot?: (s: Snapshot) => void; onEnded?: (s: Status) => void; closed: number; id?: string } = { closed: 0 };
+  const stream = (id: string, onSnapshot: (s: Snapshot) => void, onEnded: (s: Status) => void, onError?: (e: unknown) => void) => {
+    h.id = id; h.onError = onError; h.onSnapshot = onSnapshot; h.onEnded = onEnded;
     return { close: () => { h.closed++; }, closed: false, done: Promise.resolve() };
   };
   return { h, stream };
@@ -39,6 +41,19 @@ describe("run store", () => {
     expect(store.getState().status).toEqual(status);
     expect(store.getState().streaming).toBe(false);
     expect(h.closed).toBe(1);
+  });
+
+  test("a stream error sets streaming=false, records the error and closes the stream", () => {
+    const { h, stream } = fakeStream();
+    const store = createRunStore({ stream });
+    store.getState().follow("r1");
+    const err = new HarnessError("stream_closed", "closed", 0);
+    h.onError!(err);
+    expect(store.getState().streaming).toBe(false);
+    expect(store.getState().error).toBe(err);
+    expect(h.closed).toBe(1);
+    store.getState().follow("r2");
+    expect(store.getState().error).toBeNull();
   });
 
   test("follow replaces an earlier stream and clears the old run's snapshots", async () => {
@@ -112,5 +127,25 @@ describe("prom store", () => {
     store.getState().set({ "intake.by_status": [{ labels: { status: "202" }, value: 5 }], "rolls.by": null });
     expect(store.getState().values["rolls.by"]).toBeNull();
     expect(store.getState().values["intake.by_status"]![0]!.value).toBe(5);
+  });
+});
+
+describe("startPoller", () => {
+  test("polls only while active() is true, and skips a tick while one is in flight", async () => {
+    const store = createPromStore();
+    let active = false, calls = 0, release!: () => void;
+    const pollFn = (async () => { calls++; await new Promise<void>((r) => { release = r; }); return { "a.b": null }; }) as any;
+    const stop = startPoller(() => undefined, () => active, store, 10, pollFn);
+    await Bun.sleep(40);
+    expect(calls).toBe(0);                 // gate closed
+    active = true;
+    await Bun.sleep(60);
+    expect(calls).toBe(1);                 // several ticks passed while the first poll was busy
+    release();
+    await Bun.sleep(30);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    stop();
+    const n = calls; release?.(); await Bun.sleep(40);
+    expect(calls).toBeLessThanOrEqual(n + 1);
   });
 });

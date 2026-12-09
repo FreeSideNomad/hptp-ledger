@@ -99,6 +99,14 @@ describe("UI server refusals", () => {
     expect(res.status).toBe(200);
   });
 
+  test("a PUT/DELETE/PATCH with a foreign Origin is refused 403 too", async () => {
+    const s = ui();
+    for (const method of ["PUT", "DELETE", "PATCH"]) {
+      const res = await fetch(`http://127.0.0.1:${s.port}/harness/runs/x`, { method, headers: { origin: "http://evil.example" } });
+      expect([method, res.status]).toEqual([method, 403]);
+    }
+  });
+
   test("a POST whose Origin is another origin is refused 403 and never reaches the harness", async () => {
     let hit = 0;
     const harness = serve({ port: 0, hostname: "127.0.0.1", fetch: () => { hit++; return Response.json({}); } });
@@ -139,6 +147,51 @@ describe("--replay", () => {
     expect(when('"n":1')).toBeLessThan(120);
     expect(when('"n":2') - when('"n":1')).toBeGreaterThan(150);
     expect(when("ended") - when('"n":2')).toBeGreaterThan(150);
+  });
+
+  const readAll = async (res: Response) => {
+    const reader = res.body!.getReader(); const dec = new TextDecoder(); const out: Array<{ at: number; text: string }> = [];
+    const t0 = performance.now();
+    for (;;) { const r = await reader.read(); if (r.done) break; out.push({ at: performance.now() - t0, text: dec.decode(r.value) }); }
+    return out;
+  };
+
+  test("a recording whose first row is at t_ms 30000 replays without the 30 s gap", async () => {
+    const dir = await recording({
+      "stream.jsonl": [
+        { t_ms: 30000, run: "r1", event: "snapshot", data: { n: 1 } },
+        { t_ms: 30150, run: "r1", event: "ended", data: { n: 2 } },
+      ],
+      "harness.jsonl": [
+        { t_ms: 29000, method: "GET", path: "/runs", status: 200, body: [{ v: 1 }] },
+        { t_ms: 29200, method: "GET", path: "/runs", status: 200, body: [{ v: 2 }] },
+      ],
+    });
+    const s = ui({ replayDir: dir });
+    const t0 = performance.now();
+    const arr = await readAll(await fetch(`http://127.0.0.1:${s.port}/harness/runs/r1/metrics/stream`));
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(arr.map((a) => a.text).join("")).toContain('"n":2');
+    // plain answers are rebased to the first recorded request (29000)
+    expect(await (await fetch(`http://127.0.0.1:${s.port}/harness/runs`)).json()).toEqual([{ v: 1 }]);
+    await Bun.sleep(250);
+    expect(await (await fetch(`http://127.0.0.1:${s.port}/harness/runs`)).json()).toEqual([{ v: 2 }]);
+  });
+
+  test("two runs in one recording replay separately, each from its own first row", async () => {
+    const dir = await recording({ "stream.jsonl": [
+      { t_ms: 1000, run: "a", event: "snapshot", data: { who: "a1" } },
+      { t_ms: 1100, run: "a", event: "ended", data: { who: "a2" } },
+      { t_ms: 50000, run: "b", event: "snapshot", data: { who: "b1" } },
+      { t_ms: 50100, run: "b", event: "ended", data: { who: "b2" } },
+    ] });
+    const s = ui({ replayDir: dir });
+    const t0 = performance.now();
+    const b = (await readAll(await fetch(`http://127.0.0.1:${s.port}/harness/runs/b/metrics/stream`))).map((x) => x.text).join("");
+    const a = (await readAll(await fetch(`http://127.0.0.1:${s.port}/harness/runs/a/metrics/stream`))).map((x) => x.text).join("");
+    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(b).toContain("b1"); expect(b).toContain("b2"); expect(b).not.toContain("a1");
+    expect(a).toContain("a1"); expect(a).toContain("a2"); expect(a).not.toContain("b1");
   });
 
   test("plain requests get the latest answer at or before the elapsed time; the first before any", async () => {
@@ -184,7 +237,7 @@ describe("recorder", () => {
     await Bun.sleep(50);
     const lines = async (f: string) => (await Bun.file(join(dir, f)).text()).trim().split("\n").map((l) => JSON.parse(l));
     expect((await lines("harness.jsonl"))[0]).toMatchObject({ method: "GET", path: "/runs", status: 200, body: [{ run_id: "r1" }] });
-    expect((await lines("stream.jsonl")).map((r) => [r.event, r.data])).toEqual([["snapshot", { n: 1 }], ["ended", { s: 1 }]]);
+    expect((await lines("stream.jsonl")).map((r) => [r.run, r.event, r.data])).toEqual([["r1", "snapshot", { n: 1 }], ["r1", "ended", { s: 1 }]]);
     expect((await lines("prom.jsonl"))[0]).toMatchObject({ query: "up" });
     const r = ui({ replayDir: dir });
     expect(await (await fetch(`http://127.0.0.1:${r.port}/harness/runs`)).json()).toEqual([{ run_id: "r1" }]);

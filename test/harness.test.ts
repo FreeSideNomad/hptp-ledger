@@ -99,4 +99,39 @@ describe("harness client", () => {
     expect(seen).toEqual(Object.keys(files).sort((a, b) => seen.indexOf(a) - seen.indexOf(b)));
     expect(seen.length).toBe(9);
   });
+
+  const sseStub = (text: string) => {
+    stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(text, { headers: { "content-type": "text/event-stream" } }) });
+  };
+  const run = async (text: string) => {
+    sseStub(text);
+    const errs: any[] = []; let snaps = 0, ended = 0;
+    const s = createHarness(base()).stream("r1", () => snaps++, () => ended++, (e) => errs.push(e));
+    await s.done;
+    return { errs, snaps, ended, s };
+  };
+
+  test("a stream that closes without ended calls onError(stream_closed)", async () => {
+    const sse = await fixtureText("runs-id-metrics-stream.sse");
+    const { errs, ended } = await run(sse.slice(0, sse.indexOf("event: ended")));
+    expect(ended).toBe(0);
+    expect(errs.length).toBe(1);
+    expect(errs[0]).toBeInstanceOf(HarnessError);
+    expect(errs[0].error).toBe("stream_closed");
+  });
+
+  test("an unparsable or invalid snapshot calls onError(bad_event) and stops", async () => {
+    for (const data of ["{not json", '{"at":1}']) {
+      const { errs, snaps, s } = await run(`event: snapshot\ndata: ${data}\n\n`);
+      expect(snaps).toBe(0);
+      expect(errs.map((e) => e.error)).toEqual(["bad_event"]);
+      expect(s.closed).toBe(true);
+    }
+  });
+
+  test("an ended that fails isStatus calls onError(bad_event), not onEnded", async () => {
+    const { errs, ended } = await run('event: ended\ndata: {"state":"passed"}\n\n');
+    expect(ended).toBe(0);
+    expect(errs.map((e) => e.error)).toEqual(["bad_event"]);
+  });
 });
