@@ -126,6 +126,19 @@ pub fn load(
     ))
 }
 
+/// The postings the engine produced since the last call, less those of amount zero. The
+/// engine posts a triggered amount of zero (a gross of 0.01 or 0.02 gives tax 0.00); the
+/// platform stores no zero-amount posting and publishes no event for one. This is the one
+/// place engine postings become ledger entries and events, so the day-end, opening and
+/// command paths (an adjustment of exactly zero included) all come through it. A dropped
+/// posting leaves a gap in `sequence`; nothing relies on the sequence being contiguous, and a
+/// zero posting moves no position.
+pub fn take_postings(rt: &AccountTypeRuntime, acc: &mut Account) -> Vec<Transaction> {
+    let mut postings = rt.take_postings(acc);
+    postings.retain(|t| !t.amount.is_zero());
+    postings
+}
+
 /// Roll `acc`, whose open day is `open_day`, until `to` is its open day.
 ///
 /// Each day uses the stored `pending` if the engine accepts it, else a fresh one (a stale or
@@ -173,7 +186,7 @@ pub fn roll_to(
             day,
             booking_date: if late { run_date } else { day },
             late,
-            postings: rt.take_postings(acc),
+            postings: take_postings(rt, acc),
             positions: used.snapshot,
         });
         day = day

@@ -329,7 +329,7 @@ fn decide(
         };
         match outcome {
             PostOutcome::Posted => {
-                let postings = rt.take_postings(&mut acc);
+                let postings = dayend::take_postings(rt, &mut acc);
                 (pending, failed) = dayend::pending_or_flag(rt, row.id, &acc, business)?;
                 Step::Posted(postings)
             }

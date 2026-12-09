@@ -451,3 +451,31 @@ async fn the_roll_books_the_stored_pending_figures() {
         .unwrap();
     assert_eq!(accrual["amount"], "1.23");
 }
+
+/// The `(txn_type, amount)` of every ledger entry of the account, in sequence order.
+async fn entries(c: &Client, id: i64) -> Vec<(i16, Decimal)> {
+    c.query(
+        "SELECT txn_type, amount FROM ledger_entry WHERE account_id = $1 ORDER BY sequence",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_month_end_whose_tax_rounds_to_zero_books_no_tax() {
+    let mut db = support::start().await;
+    let rt = v2();
+    // Funded on the last day of December, 608.33 accrues 0.0249998... in the month: gross 0.02, tax 20% = 0.00.
+    let id = funded(&mut db.client, &rt, "2027-12-31T09:00", dec!(608.33)).await;
+    at(&db.client, "2028-01-01T00:10").await;
+    catch_up(&mut db.client, &rt, SIM, id).await.unwrap();
+    let types = event_types(&db.client, id).await;
+    assert!(types.contains(&"interest_capitalised".to_string()));
+    assert!(!types.contains(&"tax_withheld".to_string()), "{types:?}");
+    let stored = entries(&db.client, id).await;
+    assert!(stored.iter().all(|(_, a)| !a.is_zero()), "{stored:?}");
+}

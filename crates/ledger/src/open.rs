@@ -71,7 +71,7 @@ pub async fn open_account(
             start_date: Some(opened_on),
             ..Default::default()
         })?;
-        let postings = rt.take_postings(&mut acc);
+        let postings = dayend::take_postings(rt, &mut acc);
         let state = serde_json::to_value(rt.save_state(&acc)?)?;
         let (pending, failed) = dayend::pending_or_flag(rt, account_id, &acc, opened_on)?;
         (postings, state, pending, failed)
