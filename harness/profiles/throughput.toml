@@ -11,6 +11,8 @@ first_day = "2026-12-31"
 last_day = "2027-02-03"
 faults = "consumer_restarts"
 drain_timeout_secs = 3600
+# V4 and V6 compare the postings of a seeded 1% of the accounts (positions: all of them)
+postings_sample = 0.01
 
 full_volume_days = [
     { from = "2027-01-01", to = "2027-01-02" },

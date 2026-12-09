@@ -263,19 +263,24 @@ impl ReadStore {
             .upsert(rev_read == 0)
             .await;
         match r {
-            Ok(r) if r.matched_count == 1 || r.upserted_id.is_some() => Ok(()),
+            Ok(r) if r.matched_count == 1 || r.upserted_id.is_some() => {
+                metrics::counter!("hptp_readstore_writes_total", "collection" => "accounts")
+                    .increment(1);
+                Ok(())
+            }
             Ok(_) => Err(Error::Conflict),
             Err(e) if is_duplicate_key(&e) => Err(Error::Conflict),
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn upsert(&self, collection: &str, d: Document) -> Result<(), Error> {
+    async fn upsert(&self, collection: &'static str, d: Document) -> Result<(), Error> {
         let id = d.get("_id").cloned().unwrap_or(Bson::Null);
         self.child(collection)
             .replace_one(doc! { "_id": id }, d)
             .upsert(true)
             .await?;
+        metrics::counter!("hptp_readstore_writes_total", "collection" => collection).increment(1);
         Ok(())
     }
 

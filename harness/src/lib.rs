@@ -9,6 +9,7 @@ pub mod generate;
 pub mod measure;
 pub mod observe;
 pub mod outputs;
+pub mod preflight;
 pub mod profile;
 pub mod stack;
 pub mod verify;

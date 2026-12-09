@@ -63,7 +63,7 @@ pub async fn day(
             let path = Path::from(format!("{prefix}/{name}"));
             if name == MANIFEST {
                 match put_manifest(objects, &path, bytes).await? {
-                    Manifest::Put => {}
+                    Manifest::Put => metrics::counter!("hptp_gl_manifests_total").increment(1),
                     Manifest::Same => {
                         tracing::info!(transit, %day, "manifest already put, the same bytes")
                     }

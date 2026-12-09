@@ -1,6 +1,8 @@
-//! The two ways to run the platform (spec, "The two stacks"): [`local::Local`] here, `Deployed`
-//! in Task 9. The driver and the checks see a stack only through [`Stack`].
+//! The two ways to run the platform (spec, "The two stacks"): [`local::Local`] (testcontainers,
+//! the components in-process) and [`deployed::Deployed`] (`deploy/stack/compose.yaml`). The
+//! driver and the checks see a stack only through [`Stack`].
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +11,7 @@ use object_store::ObjectStore;
 
 use crate::profile::StackKind;
 
+pub mod deployed;
 pub mod local;
 
 /// The buckets every stack has: the archiver's, the GL's and reconciliation's reports.
@@ -28,14 +31,39 @@ pub const GROUPS: [(&str, &str); 3] = [
     ("archiver", "archiver"),
 ];
 
+/// The repository's root: `HPTP_REPO_DIR` (in the image, the clone mounted into it), else the
+/// tree this harness was built from. The profiles, the products, `deploy/stack` and the git
+/// commits are read from it.
+pub fn repo_dir() -> PathBuf {
+    repo_dir_from(std::env::var_os("HPTP_REPO_DIR"))
+}
+
+/// [`repo_dir`] for a given `HPTP_REPO_DIR`: unset or empty is the tree built from.
+pub fn repo_dir_from(var: Option<OsString>) -> PathBuf {
+    var.filter(|d| !d.is_empty()).map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
+        PathBuf::from,
+    )
+}
+
+/// The repository's `products/`.
+pub fn repo_products() -> PathBuf {
+    repo_dir().join("products")
+}
+
 /// The product the service runs unless a fault says otherwise: Everyday Savings version 2.
 pub fn product_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../products/everyday_savings.v2.json")
+    repo_products().join("everyday_savings.v2.json")
 }
 
 /// The GL's mapping rules: one per posting type of Everyday Savings version 2.
 pub fn gl_rules_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../products/gl-rules.json")
+    repo_products().join("gl-rules.json")
+}
+
+/// The profiles `hptp-load serve` lists and `POST /runs` loads by name.
+pub fn profiles_dir() -> PathBuf {
+    repo_dir().join("harness/profiles")
 }
 
 /// Where MongoDB is: the read store writes with `uri`; reconciliation reads with `reader_uri`, as
@@ -71,7 +99,7 @@ pub trait Stack: Send + Sync {
     fn mongo(&self) -> MongoUris;
     /// The consumers that have stopped, each with why: a stopped consumer never catches up, so
     /// the drain reports it rather than wait.
-    fn consumer_failures(&self) -> Vec<String>;
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>>;
     fn faults(&self) -> &dyn Faults;
 }
 
@@ -94,4 +122,21 @@ pub trait Faults: Send + Sync {
         key: &'a [u8],
         value: &'a [u8],
     ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_repository_is_where_it_was_built_unless_hptp_repo_dir_says_otherwise() {
+        let built = repo_dir_from(None);
+        assert!(built.join("harness/profiles/smoke.toml").is_file());
+        assert!(built.join("products/everyday_savings.v2.json").is_file());
+        assert_eq!(repo_dir_from(Some("".into())), built);
+        assert_eq!(
+            repo_dir_from(Some("/work/hptp-ledger".into())),
+            Path::new("/work/hptp-ledger")
+        );
+    }
 }

@@ -162,10 +162,10 @@ pub async fn serve(
     let (stop, stopped) = watch::channel(false);
     let live = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
-    for _ in 0..config.workers {
+    for n in 1..=config.workers {
         tasks.spawn(workers::supervise(
             url.clone(),
-            handler.clone(),
+            Arc::new(workers::Counted::new(handler.clone(), n)),
             config.lease.worker_config(),
             stopped.clone(),
             live.clone(),

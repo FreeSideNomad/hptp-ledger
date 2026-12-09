@@ -5,6 +5,7 @@ use archiver::config::Config;
 use archiver::event::Row;
 use archiver::testing::{self, Minio, minio};
 use archiver::{connect, file};
+use futures::TryStreamExt;
 use jiff::Timestamp;
 use object_store::ObjectStore;
 use rdkafka::ClientConfig;
@@ -115,6 +116,7 @@ fn config(brokers: &str, minio: &Minio, group: &str, max_events: usize, max_age:
         endpoint: Some(minio.endpoint.clone()),
         max_events,
         max_age: Duration::from_secs(max_age),
+        metrics_addr: None,
     }
 }
 
@@ -236,6 +238,13 @@ where
     panic!("not within 60 s: {what}");
 }
 
+/// The value of the unlabelled counter `name` in rendered Prometheus text.
+fn counter(text: &str, name: &str) -> usize {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in\n{text}"))
+}
+
 fn offsets(rows: &[Row]) -> Vec<i64> {
     rows.iter().map(|r| r.kafka_offset).collect()
 }
@@ -243,6 +252,9 @@ fn offsets(rows: &[Row]) -> Vec<i64> {
 #[tokio::test]
 async fn every_message_is_archived_once_and_committed_after_its_file() {
     let env = env().await;
+    // This test's thread only: the archiver's task runs on it (a current-thread runtime).
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
     let mut sent = BTreeMap::new();
     for p in 0..PARTITIONS {
         sent.insert(p, env.produce(p, 10, "2027-01-04T15:00:00Z").await);
@@ -257,6 +269,11 @@ async fn every_message_is_archived_once_and_committed_after_its_file() {
     run.stop().await.unwrap();
 
     let files = env.files().await;
+    let stored: Vec<_> = env.store.list(None).try_collect().await.unwrap();
+    let stored_bytes: usize = stored.iter().map(|m| m.size as usize).sum();
+    let text = metrics.render();
+    assert_eq!(counter(&text, "hptp_archiver_objects_total"), files.len());
+    assert_eq!(counter(&text, "hptp_archiver_bytes_total"), stored_bytes);
     let mut archived: BTreeMap<i32, Vec<&Row>> = BTreeMap::new();
     for (path, (_, rows)) in &files {
         let (first, last) = (rows[0].kafka_offset, rows[rows.len() - 1].kafka_offset);

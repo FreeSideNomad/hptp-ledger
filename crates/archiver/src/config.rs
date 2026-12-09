@@ -17,6 +17,8 @@ pub struct Config {
     pub max_events: usize,
     /// `ARCHIVE_MAX_AGE_SECS`: the longest a batch stays open.
     pub max_age: Duration,
+    /// `METRICS_ADDR`: where `GET /metrics` is served; unset or empty, no endpoint.
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 impl Config {
@@ -42,6 +44,7 @@ impl Config {
             max_events: usize::try_from(positive("ARCHIVE_MAX_EVENTS", 100_000)?)
                 .map_err(|e| format!("ARCHIVE_MAX_EVENTS: {e}"))?,
             max_age: Duration::from_secs(positive("ARCHIVE_MAX_AGE_SECS", 300)?),
+            metrics_addr: telemetry::addr_from(get("METRICS_ADDR"))?,
         })
     }
 }
@@ -72,6 +75,7 @@ mod tests {
                 endpoint: None,
                 max_events: 100_000,
                 max_age: Duration::from_secs(300),
+                metrics_addr: None,
             }
         );
     }
@@ -90,6 +94,19 @@ mod tests {
         assert_eq!(c.group, "g");
         assert_eq!(c.endpoint.as_deref(), Some("http://minio:9000"));
         assert_eq!((c.max_events, c.max_age), (4, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+        let mut vars = BASE.to_vec();
+        vars.push(("METRICS_ADDR", ""));
+        assert_eq!(from(&vars).unwrap().metrics_addr, None);
+        vars.push(("METRICS_ADDR", "0.0.0.0:9100"));
+        let c = from(&vars).unwrap();
+        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+        let mut vars = BASE.to_vec();
+        vars.push(("METRICS_ADDR", "nine-thousand"));
+        assert!(from(&vars).unwrap_err().contains("METRICS_ADDR"));
     }
 
     #[test]

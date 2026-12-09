@@ -73,6 +73,8 @@ jobs:
         with:
           context: hptp-ledger
           build-contexts: engine=transaction-rules-0.2
+          # HPTP_IMAGE_COMMIT in the image: each run's results name the code they ran
+          build-args: GIT_SHA=${{ github.sha }}
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.SLUG }}

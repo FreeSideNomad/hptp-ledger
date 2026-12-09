@@ -181,6 +181,7 @@ async fn the_read_store_follows_the_ledger_through_kafka() {
         mongodb_database: "readstore".into(),
         ledger_repair_url: cl.repair_url.clone(),
         product_path: product_path(),
+        metrics_addr: None,
     };
     let client = mongodb::Client::with_uri_str(&mongo_uri).await.unwrap();
     let store = ReadStore::new(client, "readstore").await.unwrap();

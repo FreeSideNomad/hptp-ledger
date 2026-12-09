@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
+members = ["harness", "harness/model", "crates/hptp", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver", "crates/telemetry"]
 
 [workspace.package]
 edition = "2024"
@@ -18,6 +18,7 @@ readstore = { path = "crates/readstore" }
 gl = { path = "crates/gl" }
 recon = { path = "crates/recon" }
 archiver = { path = "crates/archiver" }
+telemetry = { path = "crates/telemetry" }
 reliable-command = "0.1"
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
@@ -34,9 +35,11 @@ testcontainers = "0.24"
 testcontainers-modules = { version = "0.12", features = ["postgres", "mongo"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
 http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-rdkafka = "0.40"
+# tracing: librdkafka's log lines (KAFKA_DEBUG) reach the services' tracing output
+rdkafka = { version = "0.40", features = ["tracing"] }
 sha2 = "0.11"
 object_store = { version = "0.14", features = ["aws"] }
 bytes = "1"
@@ -48,4 +51,6 @@ arrow-schema = "59"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
 rand_chacha = "0.9"
 toml = "0.8"
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.17", default-features = false }
 hdrhistogram = "7.5"

@@ -243,7 +243,36 @@ pub fn pending_or_flag(
     }
 }
 
-/// Book rolled days: per day, its ledger entries and their events, then `day_closed`.
+/// Who rolled the days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolledBy {
+    /// An account's first command after midnight.
+    Command,
+    /// The sweep or the operator's roll.
+    CatchUp,
+}
+
+impl RolledBy {
+    /// The `by` label's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RolledBy::Command => "command",
+            RolledBy::CatchUp => "catch_up",
+        }
+    }
+}
+
+/// Count `days` rolled days under `hptp_rolls_total{by}`: `by` is `command` (an account's first
+/// command after midnight) or `catch_up` (the sweep, the operator's roll). Without a recorder
+/// installed this does nothing.
+pub fn count_rolled_days(days: usize, by: RolledBy) {
+    if days > 0 {
+        metrics::counter!("hptp_rolls_total", "by" => by.as_str()).increment(days as u64);
+    }
+}
+
+/// Book rolled days: per day, its ledger entries and their events, then `day_closed`. Counting
+/// them is the caller's, with [`count_rolled_days`] once its transaction has committed.
 pub async fn book(
     c: &impl GenericClient,
     rt: &AccountTypeRuntime,

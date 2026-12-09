@@ -247,9 +247,11 @@ async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
     let a = api(StackKind::Local);
     let id = a.start().await;
     assert!(id.ends_with("-ci"), "{id}");
-    // one run at a time
+    // one run at a time; the refusal names the run, and so does GET /stack
     let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
+    assert_eq!(a.get("/stack").await.1["current_run"], id.as_str());
 
     let st = a.until(&id, "running").await;
     assert_eq!(st["run_id"], id.as_str());
@@ -318,6 +320,7 @@ async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
     assert!(st.get("phase").is_none());
     let (s, v) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "ended"));
+    assert_eq!(a.get("/stack").await.1["current_run"], Value::Null);
 
     let (s, r) = a.get(&format!("/runs/{id}/results")).await;
     assert_eq!(s, StatusCode::OK);
@@ -455,6 +458,19 @@ async fn a_start_is_refused_with_the_contracts_codes() {
     }
     let (s, v) = a.post("/runs", json!({ "seed": 1 })).await;
     assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_request"));
+    // too few accounts for the fault schedule's cohorts: named at the start
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "accounts": 4 } }),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_override"));
+    assert!(v["message"].as_str().unwrap().contains("accounts 4"), "{v}");
+    // a deployed profile on the local stack
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "stack_mismatch"));
+    assert!(v["message"].is_string());
 
     *a.fake.not_fresh.lock().unwrap() = vec!["2 transits exist".into()];
     let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
@@ -464,7 +480,10 @@ async fn a_start_is_refused_with_the_contracts_codes() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "stack": "local", "fresh": false, "reasons": ["2 transits exist"], "reset": null })
+        json!({
+            "stack": "local", "fresh": false, "reasons": ["2 transits exist"], "reset": null,
+            "current_run": null
+        })
     );
     assert!(a.get("/runs").await.1.as_array().unwrap().is_empty());
 }
@@ -494,7 +513,9 @@ async fn the_local_stack_is_fresh_and_cannot_be_reset() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "stack": "local", "fresh": true, "reasons": [], "reset": null })
+        json!({
+            "stack": "local", "fresh": true, "reasons": [], "reset": null, "current_run": null
+        })
     );
     let (s, v) = a.post("/stack/reset", json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "not_deployed"));
@@ -522,10 +543,13 @@ async fn a_deployed_reset_reports_its_progress() {
     assert_eq!(done["reset"]["state"], "done", "{done}");
     assert_eq!(done["reset"]["step"], "waiting for health");
 
-    // no reset while a run is not ended
-    let id = a.start().await;
+    // no reset while a run is not ended (a deployed profile, on the deployed stack)
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
     let (s, v) = a.post("/stack/reset", json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
     a.control.stop(&id).unwrap();
     a.until(&id, "stopped").await;
 }
@@ -617,8 +641,12 @@ async fn host_content_type_and_origin_are_checked() {
 
 /// The SSE events of a response, (event, data), until the stream closes.
 async fn events(a: &Api, path: &str) -> Vec<(String, Value)> {
-    let r = a
-        .app
+    events_from(&a.app, path).await
+}
+
+/// The SSE events of `app`'s answer to `path`, until the stream closes.
+async fn events_from(app: &Router, path: &str) -> Vec<(String, Value)> {
+    let r = app
         .clone()
         .oneshot(
             Request::get(path)
@@ -689,4 +717,313 @@ async fn the_stream_sends_a_snapshot_each_second_then_ended_then_closes() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1["state"], "passed");
     std::mem::forget(b);
+}
+
+/// A request through a proxy carries no `Origin`: accepted on every method.
+#[tokio::test]
+async fn a_request_without_origin_passes() {
+    let a = api(StackKind::Local);
+    let (s, _) = a.get("/profiles").await;
+    assert_eq!(s, StatusCode::OK);
+    // `post` sends no Origin
+    let id = a.start().await;
+    let (s, _) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    a.until(&id, "stopped").await;
+}
+
+/// `GET /runs`: the current run with its live state, and the past ones, newest first.
+#[tokio::test]
+async fn the_current_run_is_listed_with_the_past_ones_newest_first() {
+    let a = api(StackKind::Local);
+    let first = a.start().await;
+    a.control.stop(&first).unwrap();
+    a.until(&first, "stopped").await;
+    // started within the same second: the list is ordered by `started_at`, which keeps
+    // sub-second time, and the id takes a suffix
+    let second = a.start().await;
+    a.until(&second, "running").await;
+    let (s, list) = a.get("/runs").await;
+    assert_eq!(s, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["run_id"], second.as_str());
+    assert_eq!(list[0]["state"], "running");
+    assert!(list[0].get("ended_at").is_none());
+    assert_eq!(list[1]["run_id"], first.as_str());
+    assert_eq!(list[1]["state"], "stopped");
+    assert!(list[1]["ended_at"].is_string());
+    a.control.stop(&second).unwrap();
+    a.until(&second, "stopped").await;
+}
+
+// ---- The UI, served by the same API (plan 10b, Task 9) ----
+
+/// A UI directory: index.html and one asset.
+struct UiDir(PathBuf);
+
+impl UiDir {
+    fn new() -> UiDir {
+        let dir = std::env::temp_dir().join(format!("hptp-ui-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>hptp-load</title>",
+        )
+        .unwrap();
+        std::fs::write(dir.join("assets/app-1.js"), "console.log(1)").unwrap();
+        UiDir(dir)
+    }
+}
+
+impl Drop for UiDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The API with the UI over `dir`, and `/prom` proxied to `prom`.
+fn ui_app(a: &Api, dir: Option<&UiDir>, prom: &str) -> Router {
+    api::app(
+        a.control.clone(),
+        Access {
+            port: PORT,
+            ui_origin: None,
+        },
+        dir.map(|d| api::Ui {
+            dir: d.0.clone(),
+            prom_url: prom.into(),
+        }),
+    )
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let r = app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let headers = r.headers().clone();
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn get_own(path: &str) -> Request<Body> {
+    Request::get(path)
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_ui_is_served_with_an_spa_fallback() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let app = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    // no other site may frame the UI (its framing GET carries no Origin)
+    let unframeable = |h: &axum::http::HeaderMap| {
+        assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(h[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+    };
+
+    let (s, h, body) = send(&app, get_own("/")).await;
+    unframeable(&h);
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<title>hptp-load</title>"), "{body}");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+
+    let (s, h, body) = send(&app, get_own("/assets/app-1.js")).await;
+    unframeable(&h);
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, "console.log(1)");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+
+    // a path the app knows, not a file: index.html
+    let (s, h, body) = send(&app, get_own("/live?run=x")).await;
+    unframeable(&h);
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<title>hptp-load</title>"), "{body}");
+    // a missing file is not the app
+    let (s, _, _) = send(&app, get_own("/assets/gone-2.js")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // nothing outside the directory
+    let (s, _, body) = send(&app, get_own("/../Cargo.toml")).await;
+    assert!(!body.contains("[package]"), "{s} {body}");
+}
+
+#[tokio::test]
+async fn the_api_is_also_served_under_harness() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let app = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    let (s1, _, plain) = send(&app, get_own("/profiles")).await;
+    let (s2, _, prefixed) = send(&app, get_own("/harness/profiles")).await;
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(plain, prefixed);
+    assert!(plain.contains("\"ci\""), "{plain}");
+    // a POST through the prefix, from the UI's own origin (the page served here)
+    let r = Request::post("/harness/runs")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "profile": "nope" }).to_string()))
+        .unwrap();
+    let (s, _, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(body.contains("no_profile"), "{body}");
+    // an unknown API route under the prefix is not the app
+    let (s, _, body) = send(&app, get_own("/harness/nope")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(!body.contains("<title>"), "{body}");
+
+    // the live stream through the prefix: snapshots, then `ended`, then the end
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    let fake = a.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        fake.release.store(true, Ordering::SeqCst);
+    });
+    let got = events_from(&app, &format!("/harness/runs/{id}/metrics/stream")).await;
+    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.first(), Some(&"snapshot"), "{names:?}");
+    assert_eq!(names.last(), Some(&"ended"), "{names:?}");
+    assert_eq!(got.last().unwrap().1["run_id"], id.as_str());
+}
+
+/// A stub Prometheus: answers with what it was asked (path, query, Host, Origin).
+async fn stub_prometheus() -> String {
+    use axum::extract::OriginalUri;
+    use axum::http::HeaderMap;
+    let app = Router::new().fallback(|uri: OriginalUri, headers: HeaderMap| async move {
+        let h = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
+        axum::Json(json!({
+            "path": uri.path(),
+            "query": uri.query(),
+            "host": h("host"),
+            "origin": h("origin"),
+            "authorization": h("authorization"),
+            "x-hop": h("x-hop"),
+            "x-kept": h("x-kept"),
+            "expect": h("expect"),
+        }))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn prom_is_proxied_with_its_prefix_stripped() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let prom = stub_prometheus().await;
+    let app = ui_app(&a, Some(&dir), &prom);
+    let r = Request::get("/prom/api/v1/query?query=up%7Bjob%3D%22ledger%22%7D&time=1")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, h, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(
+        h[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["path"], "/api/v1/query");
+    assert_eq!(v["query"], "query=up%7Bjob%3D%22ledger%22%7D&time=1");
+    assert_eq!(v["host"], prom.trim_start_matches("http://"));
+    assert_eq!(v["origin"], Value::Null);
+
+    // the path as sent, not decoded; credentials, `Expect` and what `Connection` names dropped
+    let r = Request::get("/prom/api/v1/label/a%2Fb/values")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::AUTHORIZATION, "Bearer secret")
+        .header(header::CONNECTION, "x-hop")
+        .header("x-hop", "1")
+        .header("x-kept", "1")
+        .header(header::EXPECT, "100-continue")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, body) = send(&app, r).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["path"], "/api/v1/label/a%2Fb/values");
+    assert_eq!(v["authorization"], Value::Null);
+    assert_eq!(v["x-hop"], Value::Null);
+    assert_eq!(v["expect"], Value::Null);
+    assert_eq!(v["x-kept"], "1");
+
+    // Prometheus off: 502, which the UI shows as metrics off
+    let off = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    let (s, _, body) = send(&off, get_own("/prom/api/v1/query?query=up")).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+}
+
+#[tokio::test]
+async fn the_ui_refuses_a_foreign_host_or_origin() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let prom = stub_prometheus().await;
+    let app = ui_app(&a, Some(&dir), &prom);
+    for path in [
+        "/",
+        "/assets/app-1.js",
+        "/harness/profiles",
+        "/prom/api/v1/query?query=up",
+    ] {
+        let r = Request::get(path)
+            .header(header::HOST, "evil.example:8090")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, body) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+        assert!(body.contains("bad_host"), "{path}: {body}");
+        let r = Request::get(path)
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+            .header(header::ORIGIN, "http://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _, body) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+        assert!(body.contains("bad_origin"), "{path}: {body}");
+    }
+    // the page's own origins pass, localhost too
+    let r = Request::get("/")
+        .header(header::HOST, format!("localhost:{PORT}"))
+        .header(header::ORIGIN, format!("http://localhost:{PORT}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, r).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn without_a_ui_directory_only_the_api_is_served() {
+    let a = api(StackKind::Local);
+    let app = ui_app(&a, None, "http://127.0.0.1:9");
+    assert_eq!(send(&app, get_own("/")).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&app, get_own("/harness/profiles")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, get_own("/prom/api/v1/query")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send(&app, get_own("/profiles")).await.0, StatusCode::OK);
 }

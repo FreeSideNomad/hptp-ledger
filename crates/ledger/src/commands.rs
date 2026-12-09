@@ -225,6 +225,7 @@ pub async fn post(
         row.last_hash.clone(),
         now,
     );
+    let rolled_days = d.rolled.days.len();
     dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
     if let Some(a) = d.announce {
         let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
@@ -270,6 +271,7 @@ pub async fn post(
         store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
     }
     tx.commit().await?;
+    dayend::count_rolled_days(rolled_days, dayend::RolledBy::Command);
     Ok(outcome)
 }
 

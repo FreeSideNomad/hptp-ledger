@@ -1,0 +1,85 @@
+# The deployed stack
+
+The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throughput`): the whole platform in Docker Compose on one host, every port on `127.0.0.1`.
+
+| Service | What | Host port |
+|---|---|---|
+| `kafka-1`, `kafka-2`, `kafka-3` | KRaft brokers (broker and controller each) with [`../kafka/broker.env`](../kafka/broker.env); inside the network `kafka-N:9092` | 19092, 19093, 19094 |
+| `connect` | Kafka Connect with Debezium 3.7.1; its own topics replicated 3 times | 18083 |
+| `postgres` | PostgreSQL 17 with pgmq, `wal_level=logical`, `max_connections=300`, data on the volume `pgdata`; the ledger's database `ledger` and the GL's `gl` | 15432 |
+| `minio` | S3, with the buckets `archive`, `gl-days` and `recon` | 19000 |
+| `mongodb` | MongoDB 7 with the read store's user and contract 5's read-only user `recon` | 27018 |
+| `ledger` | `hptp all`: the ledger service, on the simulated clock | 18080 (commands), 18081 (operator) |
+| `init` | one-shot, once the ledger has migrated: the repair role `ledger_repair` and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
+| `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
+| `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's web UI and control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
+
+The platform services and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest`, built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
+
+## The `load` service
+
+`load` runs the harness from the image, so the stack and its runs need only Docker:
+- **The Docker socket.** It mounts `/var/run/docker.sock` and drives the stack with `docker compose` (faults: `kill`, `stop`, `up -d --no-deps`; `POST /stack/reset`: `down -v`, `up -d`). That is full control of the host's Docker: acceptable for a local test stack only. It runs as root, because the socket belongs to root (`root:root 660` in Docker Desktop's VM, `root:docker` on Linux), so on Linux the files it writes in `runs/` and `products/` here belong to root.
+- **The clone at its own path.** `HPTP_REPO_DIR` (the Makefile and `scripts/run-local.sh` set it to the clone) is mounted at that same path, and is the container's working directory: compose, run inside the container, hands the stack's relative bind mounts to the Docker daemon as host paths. The profiles, the products and this directory are read from it, and runs are written to its `runs/`.
+- **The stack's network.** `HPTP_STACK_NETWORK=1`: the harness reaches `kafka-N:9092`, `postgres:5432`, `ledger:8080` and `:8081`, `connect:8083`, `minio:9000` and `mongodb:27017` rather than the 127.0.0.1 ports (the default, for `hptp-load` on the host).
+- **Its address.** It listens on `0.0.0.0:8090` inside its container (`--allow-remote`), published on `127.0.0.1:8090` only. The port is the same inside and out (`LOAD_PORT` in `.env`): the API refuses a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`.
+- **The web UI.** The image holds the UI (`ui/`, built with Bun in the Dockerfile, at `/app/ui`; `HPTP_UI_DIR`), and `load` serves it on the same address: `http://127.0.0.1:8090/`. The UI calls the control API as `/harness/<route>` (the same routes as at the root) and Prometheus as `/prom/<path>`, proxied to `PROM_URL` (`http://prometheus:9090`); without the `metrics` profile `/prom` answers `502` and the UI shows metrics as off. The same Host and Origin checks cover the UI's files and both prefixes. No Bun or Node.js runs in the image.
+- **A profile, so a reset leaves it running.** It is in the compose profile `load`: `make up` starts it with `--profile load`, while the harness's own `down -v` and `up -d` name no profile and so leave it running (compose reports the stack's network as still in use, keeps it, and `up -d` joins it again). `make down` removes it with the rest.
+
+## Starting and stopping
+
+From the repository root:
+
+```bash
+make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
+                 # exists), wait for init, the ledger and load; prints the UI's URL,
+                 # http://127.0.0.1:8090/ (the control API on the same address)
+make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the
+                 # platform's /metrics on (METRICS.md); prints http://127.0.0.1:9090
+make preflight   # the brokers' settings, and the topic events once it exists
+make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (about 5 minutes)
+make soak        # the same with soak.toml: 1,000 accounts, every fault, over half an hour
+make down        # docker compose --profile load down -v
+```
+
+`make preflight`, `smoke` and `soak` run `hptp-load` from the image, in a one-off container of the `load` service (`docker compose --profile load run --rm --no-deps -T --entrypoint hptp-load load ...`). With `HOST_LOAD=1` they, and the control API of `make up`, run `hptp-load` on the host instead (built with cargo; the stack's 127.0.0.1 ports).
+
+Always stop the stack with `make down`: a plain `docker compose down` (no `--profile load`) leaves `load` running. `make preflight`, `smoke` and `soak` refuse to start unless the stack is up (`make up` first).
+
+Each run records, in `results.json`'s `commits`, the image's commit (`image`: `HPTP_IMAGE_COMMIT`, baked in from the build argument `GIT_SHA`, which CI sets to the commit and `make up`/`make build` to the clone's HEAD), the clone's (`clone`: `HPTP_CLONE_COMMIT`, passed by make and `scripts/run-local.sh`) and the ledger container's image ID (`ledger_image_id`). When the image and the clone differ, the run says so at its start and in `results.json`'s `notes`; it is not failed.
+
+Without make, from the repository root:
+
+```bash
+export HPTP_REPO_DIR=$PWD HPTP_CLONE_COMMIT=$(git rev-parse HEAD)
+docker compose -f deploy/stack/compose.yaml --profile load up -d
+docker compose -f deploy/stack/compose.yaml --profile load run --rm --no-deps -T \
+    --entrypoint hptp-load load run harness/profiles/smoke.toml
+docker compose -f deploy/stack/compose.yaml --profile load down -v
+```
+
+**One run per stack.** The simulated clock never moves back and a run's data stays in the stores, so a run needs a fresh stack: `make down` then `make up`, or `POST /stack/reset` on the control API (`docker compose down -v`, `up -d`, leaving `load` running). A run refuses a stack whose clock is set, which has a transit, or whose archive is not empty.
+
+## Settings
+
+[`.env`](.env) holds the shared settings: passwords (test values; the stack listens on `127.0.0.1` only), host ports, and:
+- **`GL_FIRST_DAY`**: the GL's and reconciliation's first day. Set it to the profile's first day before `make up` (`smoke` and `throughput` start on 2026-12-31). A run refuses a stack whose GL starts on another day.
+- **`WORKERS`**: the ledger's intake workers unless a run overrides them. The harness passes `WORKERS` on every compose call, recreates the ledger when a run asks for other workers, and checks the ledger container's `WORKERS` after each restart.
+
+The ledger's `PRODUCT_PATH` also comes from the environment: the harness sets it when it restarts the ledger with another product. `make` pins it to the default product (a `PRODUCT_PATH` in the caller's shell is ignored); `make up STACK_PRODUCT_PATH=/app/products/<file>` starts the ledger with another. The repository's `products/` is mounted read-only at `/app/products`; `products/` here, where the harness writes the poisoned product of the day-end failure, at `/app/stack-products`.
+
+A shell variable of the same name overrides `.env`, for compose and for `hptp-load` alike.
+
+`hptp-load` itself reads two more: `HPTP_REPO_DIR`, the clone its profiles (`harness/profiles`), products (`products/`), this directory and its git commits are read from (default: the tree it was built from; `HPTP_STACK_DIR` still overrides this directory alone); and `HPTP_STACK_NETWORK=1`, which reaches the stack on its network rather than its 127.0.0.1 ports (and requires `HPTP_REPO_DIR`). Where git is missing, as in the image, a run's commits are null.
+
+## Preflight
+
+`hptp-load preflight` checks what contract 2 leaves to the deployment, through Kafka's admin API:
+- each broker: `offsets.retention.minutes` at least 43200, `unclean.leader.election.enable` false, `auto.create.topics.enable` false;
+- the topic `events`: replication factor 3 on every partition, `min.insync.replicas` 2, `cleanup.policy` delete, `retention.ms` 604800000, `segment.ms` 86400000, `message.timestamp.type` LogAppendTime, and no topic-level `unclean.leader.election.enable` true.
+
+The connector creates `events` with its first event, so before a run the topic is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
+
+## Faults
+
+The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.

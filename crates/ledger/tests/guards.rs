@@ -139,6 +139,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/ledger/src/clock.rs", "*"),
     // stamps the migrations table, not a date
     ("crates/ledger/src/db.rs", "clock_timestamp"),
+    // a monotonic timer for a metric, not a date
+    ("crates/service/src/workers.rs", "instant::now()"),
+    // monotonic deadlines for the schema wait, not a date
+    ("crates/service/src/schema.rs", "instant::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -172,9 +176,12 @@ fn clock_to_date_sites(allowed: &[(&str, &str)]) -> Vec<String> {
         for (n, line) in text.lines().enumerate() {
             let line = line.to_lowercase();
             for form in CLOCK_FORMS {
-                let allowed = allowed
-                    .iter()
-                    .any(|(f, what)| *f == file && (*what == "*" || what == form));
+                let allowed = allowed.iter().any(|(f, what)| {
+                    *f == file
+                        && (*what == "*"
+                            || what == form
+                            || (what.contains(form) && line.contains(what)))
+                });
                 if line.contains(form) && !allowed {
                     found.push(format!("{file}:{}: {form}", n + 1));
                 }
@@ -202,7 +209,12 @@ fn the_clock_scan_sees_the_clock() {
     let files: BTreeSet<&str> = found.iter().map(|s| s.split(':').next().unwrap()).collect();
     assert_eq!(
         files,
-        BTreeSet::from(["crates/ledger/src/clock.rs", "crates/ledger/src/db.rs"]),
+        BTreeSet::from([
+            "crates/ledger/src/clock.rs",
+            "crates/ledger/src/db.rs",
+            "crates/service/src/schema.rs",
+            "crates/service/src/workers.rs"
+        ]),
         "{found:?}"
     );
     assert!(found.iter().any(|s| s.ends_with("to_zoned")));
@@ -217,7 +229,9 @@ fn product_names() -> BTreeMap<String, Value> {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !file.ends_with(".json") || file == "names.json" {
+        // `names.json` is this guard's own record; `gl-rules.json` is the GL's posting rules
+        // (plan 10), not a product.
+        if !file.ends_with(".json") || file == "names.json" || file == "gl-rules.json" {
             continue;
         }
         let p: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

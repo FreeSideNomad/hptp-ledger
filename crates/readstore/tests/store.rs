@@ -56,8 +56,19 @@ fn decimals(d: &Document) -> BTreeMap<String, Decimal> {
         .collect()
 }
 
+/// `hptp_readstore_writes_total{collection="c"}` in rendered Prometheus text.
+fn write_counter(text: &str, c: &str) -> usize {
+    let name = format!("hptp_readstore_writes_total{{collection=\"{c}\"}} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(name.as_str())?.parse().ok())
+        .unwrap_or(0)
+}
+
 #[tokio::test]
 async fn a_month_of_ledger_events_lands_in_the_store() {
+    // This test's thread only: the handler runs on it (a current-thread runtime).
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
     let mut env = start().await;
     let a = a_month(&mut env).await;
     let events = outbox(&env.client, a).await;
@@ -144,6 +155,22 @@ async fn a_month_of_ledger_events_lands_in_the_store() {
     let history = env.store.history(a).await.unwrap();
     assert_eq!(history.len(), changed);
     assert!(changed < closed.len(), "{changed} of {}", closed.len());
+
+    // every stored document was acknowledged by a counted write (a repeat may count again)
+    let text = metrics.render();
+    let writes = |c: &str| write_counter(&text, c);
+    assert!(writes("postings") >= got.len(), "{text}");
+    assert!(writes("rejections") >= rejections.len(), "{text}");
+    assert!(writes("position_history") >= history.len(), "{text}");
+    assert!(writes("accounts") >= 1, "{text}");
+    assert!(
+        telemetry::unexpected_label_values(&text).is_empty(),
+        "{text}"
+    );
+    assert!(
+        telemetry::unexpected_label_names(&text).is_empty(),
+        "{text}"
+    );
 }
 
 #[tokio::test]

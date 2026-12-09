@@ -218,6 +218,7 @@ async fn run_readstore(s: Settings, stop: watch::Receiver<bool>) -> Result<(), S
         mongodb_database: s.mongo.database,
         ledger_repair_url: s.repair_db_url,
         product_path: product_path().display().to_string(),
+        metrics_addr: None,
     };
     readstore::consumer::run(&mut handler, &config, stop)
         .await
@@ -239,6 +240,7 @@ async fn run_gl(s: Settings, stop: Arc<AtomicBool>) -> Result<(), String> {
         bucket: GL_BUCKET.into(),
         batch: 500,
         first_day: Some(s.first_day),
+        metrics_addr: None,
     };
     let product = product()?;
     let connect = |url: String| async move {
@@ -274,6 +276,7 @@ async fn run_archiver(s: Settings, stop: oneshot::Receiver<()>) -> Result<(), St
         endpoint: Some(s.minio_endpoint.clone()),
         max_events: 100_000,
         max_age: ARCHIVE_MAX_AGE,
+        metrics_addr: None,
     };
     let consumer = archiver::connect::consumer(&config).map_err(|e| e.to_string())?;
     let store = objects(&s.minio_endpoint, ARCHIVE_BUCKET);
@@ -531,6 +534,7 @@ async fn spawn_service(db_url: &str, product: &Path, workers: usize) -> (Service
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(1),
         lease: service::config::Lease::default(),
+        metrics_addr: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(service::app::serve(config, command, operator, async {
@@ -865,14 +869,16 @@ impl Stack for Local {
         self.products.clone()
     }
 
-    fn consumer_failures(&self) -> Vec<String> {
-        self.running()
+    fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>> {
+        let stopped: Vec<String> = self
+            .running()
             .iter()
             .filter_map(|(name, r)| {
                 let ended = r.ended.lock().unwrap_or_else(|p| p.into_inner());
                 ended.as_ref().map(|why| format!("{name}: {why}"))
             })
-            .collect()
+            .collect();
+        Box::pin(async move { stopped })
     }
 
     fn faults(&self) -> &dyn Faults {

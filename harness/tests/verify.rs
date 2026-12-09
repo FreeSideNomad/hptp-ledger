@@ -91,3 +91,27 @@ fn an_unanswered_command_and_a_wrong_answer_are_findings() {
         "{found:?}"
     );
 }
+
+/// V4's sample (spec: "a seeded 1% sample in `throughput`"): about the share asked, the same
+/// for the same seed, another for another seed; a share of 1 is every account.
+#[test]
+fn the_postings_sample_is_seeded_and_about_its_share() {
+    use harness::verify::Sample;
+    let keys: Vec<uuid::Uuid> = (0..100_000u128)
+        .map(|n| uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000 | n))
+        .collect();
+    let one = Sample {
+        seed: 20261232,
+        share: 0.01,
+    };
+    let picked: Vec<&uuid::Uuid> = keys.iter().filter(|k| one.holds(**k)).collect();
+    assert!((800..=1_200).contains(&picked.len()), "{}", picked.len());
+    // deterministic
+    let again: Vec<&uuid::Uuid> = keys.iter().filter(|k| one.holds(**k)).collect();
+    assert_eq!(picked, again);
+    // another seed, another sample
+    let other = Sample { seed: 7, ..one };
+    let theirs: Vec<&uuid::Uuid> = keys.iter().filter(|k| other.holds(**k)).collect();
+    assert_ne!(picked, theirs);
+    assert!(keys.iter().all(|k| Sample::all().holds(*k)));
+}

@@ -1,0 +1,10 @@
+# Prometheus JMX agent rules for Kafka Connect: only the Debezium PostgreSQL connector's
+# streaming metrics, named as the load UI queries them (debezium_metrics_<Attribute>).
+# The MBean is debezium.postgres:type=connector-metrics,context=streaming,server=ledger[,task=N];
+# `.*` between the keys keeps the rule independent of their order. Everything else is dropped.
+lowercaseOutputName: false
+lowercaseOutputLabelNames: false
+rules:
+  - pattern: 'debezium\.postgres<type=connector-metrics.*context=streaming.*><>(TotalNumberOfEventsSeen|MilliSecondsBehindSource|MilliSecondsSinceLastEvent|Connected|QueueRemainingCapacity)'
+    name: debezium_metrics_$1
+    type: GAUGE

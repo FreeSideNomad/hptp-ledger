@@ -1,0 +1,47 @@
+//! The shared metrics pieces: `METRICS_ADDR`, the label rules, and the endpoint.
+use telemetry::{addr_from, unexpected_label_names, unexpected_label_values};
+
+#[test]
+fn an_unset_or_empty_metrics_addr_is_no_endpoint() {
+    assert_eq!(addr_from(None), Ok(None));
+    assert_eq!(addr_from(Some(String::new())), Ok(None));
+}
+
+#[test]
+fn a_metrics_addr_is_parsed_and_a_bad_one_is_named() {
+    let a = addr_from(Some("0.0.0.0:9100".into())).unwrap();
+    assert_eq!(a.map(|a| a.port()), Some(9100));
+    let e = addr_from(Some("nine-thousand".into())).unwrap_err();
+    assert!(e.contains("METRICS_ADDR"), "{e}");
+}
+
+#[test]
+fn the_collection_label_takes_four_values() {
+    let ok = "hptp_readstore_writes_total{collection=\"position_history\"} 1\n";
+    assert!(unexpected_label_names(ok).is_empty());
+    assert!(unexpected_label_values(ok).is_empty());
+    let bad = "hptp_readstore_writes_total{collection=\"accounts_2\"} 1\n";
+    assert_eq!(unexpected_label_values(bad), ["collection=accounts_2"]);
+    assert_eq!(
+        unexpected_label_names("m{account_id=\"7\"} 1\n"),
+        ["account_id"]
+    );
+}
+
+/// The only test here that installs the global recorder.
+#[tokio::test]
+async fn install_serves_the_counters_on_its_own_listener() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    telemetry::install(Some(addr), &[]).await.unwrap();
+    metrics::counter!("hptp_test_total").increment(3);
+    let text = reqwest::get(format!("http://{addr}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.contains("hptp_test_total 3"), "{text}");
+    assert!(telemetry::install(None, &[]).await.is_ok());
+}

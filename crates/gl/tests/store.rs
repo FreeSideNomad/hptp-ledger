@@ -348,6 +348,9 @@ async fn ready(pg: &Pg, name: &str) -> (Client, Held) {
 }
 
 async fn writing_a_day_puts_the_manifest_last(pg: &Pg) {
+    // This test's thread only: everything here runs on it (a current-thread runtime).
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
     let (mut c, mut h) = ready(pg, "write").await;
     let objects = Recording::default();
     gl::write::day(&mut c, &objects, &rules("cash"), &mut h, T, day(1))
@@ -368,6 +371,17 @@ async fn writing_a_day_puts_the_manifest_last(pg: &Pg) {
     assert_eq!(h.written_through(T), Some(day(1)));
     assert_eq!(store::load(&c).await.unwrap().written[&T], day(1));
     assert!(h.days_to_write(T).is_empty());
+    // the two lines `ready` committed, and the one manifest
+    let text = metrics.render();
+    assert_eq!(counter(&text, "hptp_gl_lines_total"), 2, "{text}");
+    assert_eq!(counter(&text, "hptp_gl_manifests_total"), 1, "{text}");
+}
+
+/// The value of the unlabelled counter `name` in rendered Prometheus text.
+fn counter(text: &str, name: &str) -> usize {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in\n{text}"))
 }
 
 async fn a_missing_rule_writes_nothing(pg: &Pg) {

@@ -18,6 +18,8 @@ use std::time::Duration;
 pub struct Config {
     pub runner: runner::Config,
     pub store: Store,
+    /// `METRICS_ADDR`: where `GET /metrics` is served; unset or empty, no endpoint.
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 fn bad(msg: impl Into<String>) -> ReconError {
@@ -100,6 +102,7 @@ impl Config {
                 sources,
             },
             store,
+            metrics_addr: telemetry::addr_from(value("METRICS_ADDR")).map_err(bad)?,
         })
     }
 }
@@ -166,6 +169,22 @@ mod tests {
         assert_eq!(r.audit_after, jiff::SignedDuration::from_mins(5));
         assert!(r.archive.is_some());
         assert_eq!(r.sources.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+        assert_eq!(with(&[]).await.unwrap().metrics_addr, None);
+        assert_eq!(
+            with(&[("METRICS_ADDR", "")]).await.unwrap().metrics_addr,
+            None
+        );
+        let c = with(&[("METRICS_ADDR", "0.0.0.0:9100")]).await.unwrap();
+        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+        let e = with(&[("METRICS_ADDR", "x")])
+            .await
+            .err()
+            .expect("an error");
+        assert!(e.to_string().contains("METRICS_ADDR"), "{e}");
     }
 
     #[tokio::test]

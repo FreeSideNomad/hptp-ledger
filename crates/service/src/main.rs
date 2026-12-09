@@ -2,7 +2,7 @@
 //! role is `all`). Settings come from the environment (`service::config`).
 //!
 //! Each listener it binds is printed to stdout as `hptp-ledger listening <name> <addr>`
-//! (`command`, `operator` or `health`; the bound address, so port 0 shows its real port).
+//! (`command`, `operator`, `health` or `metrics`; the bound address, so port 0 shows its real port).
 //! `migrate` exits 0 once the schema is applied. The others exit 0 after SIGTERM or Ctrl-C, and
 //! non-zero, with the error on stderr, when they cannot go on (`service::roles`,
 //! `service::app::serve`): run them under a supervisor that restarts them.
@@ -64,6 +64,15 @@ async fn bind(name: &str, addr: SocketAddr) -> Result<TcpListener, String> {
     Ok(listener)
 }
 
+/// With `addr` (`METRICS_ADDR`), bind it, print its `listening` line, install the recorder and
+/// serve `GET /metrics` there; `None` does nothing.
+async fn metrics(addr: Option<SocketAddr>) -> Result<(), String> {
+    match addr {
+        Some(addr) => service::metrics::install_on(bind("metrics", addr).await?),
+        None => Ok(()),
+    }
+}
+
 async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), String> {
     let var = |name: &str| std::env::var(name).ok();
     match role {
@@ -79,18 +88,21 @@ async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), Strin
             let cfg = ApiConfig::from_env(var)?;
             let command = bind("command", cfg.command_addr).await?;
             let operator = bind("operator", cfg.operator_addr).await?;
+            metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "api");
             roles::api(cfg, command, operator, shutdown).await
         }
         Role::Worker => {
             let cfg = WorkerConfig::from_env(var)?;
             let health = bind("health", cfg.health_addr).await?;
+            metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "worker");
             roles::worker(cfg, health, shutdown).await
         }
         Role::Sweep => {
             let cfg = SweepConfig::from_env(var)?;
             let health = bind("health", cfg.health_addr).await?;
+            metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "sweep");
             roles::sweep(cfg, health, shutdown).await
         }
@@ -98,6 +110,7 @@ async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), Strin
             let cfg = Config::from_env(var)?;
             let command = bind("command", cfg.command_addr).await?;
             let operator = bind("operator", cfg.operator_addr).await?;
+            metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "all");
             app::serve(cfg, command, operator, shutdown).await
         }

@@ -253,3 +253,45 @@ fn no_role_shows_the_url_or_the_token_in_debug() {
         assert!(!s.contains("s3cret"), "{s}");
     }
 }
+
+#[test]
+fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+    assert_eq!(Config::from_env(env(&[])).unwrap().metrics_addr, None);
+    assert_eq!(
+        Config::from_env(env(&[("METRICS_ADDR", "")]))
+            .unwrap()
+            .metrics_addr,
+        None
+    );
+    assert_eq!(
+        Config::from_env(env(&[("METRICS_ADDR", "0.0.0.0:9100")]))
+            .unwrap()
+            .metrics_addr,
+        Some("0.0.0.0:9100".parse().unwrap())
+    );
+    let e = Config::from_env(env(&[("METRICS_ADDR", "nine-thousand")])).unwrap_err();
+    assert!(e.contains("METRICS_ADDR"), "{e}");
+}
+
+#[test]
+fn every_role_but_migrate_reads_the_metrics_addr() {
+    let set = || env(&[("METRICS_ADDR", "127.0.0.1:9100")]);
+    let addr = Some("127.0.0.1:9100".parse().unwrap());
+    assert_eq!(ApiConfig::from_env(set()).unwrap().metrics_addr, addr);
+    assert_eq!(WorkerConfig::from_env(set()).unwrap().metrics_addr, addr);
+    assert_eq!(SweepConfig::from_env(set()).unwrap().metrics_addr, addr);
+    assert_eq!(Config::from_env(set()).unwrap().metrics_addr, addr);
+    assert_eq!(ApiConfig::from_env(env(&[])).unwrap().metrics_addr, None);
+    assert_eq!(WorkerConfig::from_env(env(&[])).unwrap().metrics_addr, None);
+    assert_eq!(SweepConfig::from_env(env(&[])).unwrap().metrics_addr, None);
+    let bad = || env(&[("METRICS_ADDR", "nine-thousand")]);
+    for e in [
+        ApiConfig::from_env(bad()).unwrap_err(),
+        WorkerConfig::from_env(bad()).unwrap_err(),
+        SweepConfig::from_env(bad()).unwrap_err(),
+        Config::from_env(bad()).unwrap_err(),
+    ] {
+        assert!(e.contains("METRICS_ADDR"), "{e}");
+    }
+    MigrateConfig::from_env(bad()).unwrap();
+}

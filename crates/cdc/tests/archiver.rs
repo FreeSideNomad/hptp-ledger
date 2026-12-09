@@ -168,6 +168,7 @@ async fn the_archive_holds_the_ledgers_bytes_and_finds_a_rewritten_version() {
         endpoint: Some(minio.endpoint.clone()),
         max_events: 100,
         max_age: Duration::from_secs(1),
+        metrics_addr: None,
     };
     let store = connect::store(&config, minio.builder()).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();

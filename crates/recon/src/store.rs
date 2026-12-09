@@ -83,7 +83,7 @@ impl Store {
                 .put_opts(&location, PutPayload::from(text.clone().into_bytes()), opts)
                 .await
             {
-                Ok(_) => {}
+                Ok(_) => count_put(path),
                 Err(object_store::Error::AlreadyExists { .. }) => {
                     let stored = self
                         .os
@@ -120,6 +120,15 @@ impl Store {
             }
         }
         Ok(out)
+    }
+}
+
+/// Count a put object: a day-end report, or a check; late arrivals and the audit are neither.
+fn count_put(path: &str) {
+    if path.ends_with("/day-end.json") {
+        metrics::counter!("hptp_recon_reports_total").increment(1);
+    } else if path.contains("/checks-") {
+        metrics::counter!("hptp_recon_checks_total").increment(1);
     }
 }
 

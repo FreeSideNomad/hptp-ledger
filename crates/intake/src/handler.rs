@@ -53,11 +53,31 @@ impl LedgerHandler {
     }
 }
 
+impl LedgerHandler {
+    /// [`Handler::handle`]'s result, with the posting's outcome when it got that far (for
+    /// telling a rejection from an acceptance, which both end `Ok`).
+    pub async fn handle_detailed(
+        &self,
+        c: &mut Client,
+        body: &Value,
+    ) -> (Result<(), Failure>, Option<Outcome>) {
+        let cmd: Command = match serde_json::from_value(body.clone()) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                return (
+                    Err(Failure::Permanent(format!("malformed command: {e}"))),
+                    None,
+                );
+            }
+        };
+        let result = self.execute(c, &cmd).await;
+        (classify(&result), result.ok().flatten())
+    }
+}
+
 impl Handler for LedgerHandler {
     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {
-        let cmd: Command = serde_json::from_value(body.clone())
-            .map_err(|e| Failure::Permanent(format!("malformed command: {e}")))?;
-        classify(&self.execute(c, &cmd).await)
+        self.handle_detailed(c, body).await.0
     }
 
     /// A cancelled posting gets a `transaction_rejected` event (reason

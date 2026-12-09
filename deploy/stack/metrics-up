@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Starts the stack with the `metrics` profile, creates the exporter's role, waits for Prometheus
+# and prints the `up` query. Run from anywhere; `make metrics` runs it with the `load` service
+# (the UI) and the Makefile's settings.
+#   METRICS_UP_FLAGS   flags for `up -d` (default --build; `make metrics` passes the Makefile's
+#                      UP_FLAGS: --no-build when ../transaction-rules-0.2 is absent)
+#   METRICS_WITH_LOAD  1: the `load` profile too (needs HPTP_REPO_DIR, as `make up` sets it)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+export METRICS_PG_PASSWORD="${METRICS_PG_PASSWORD:-hptp_metrics}"
+export METRICS_PG_DB="${METRICS_PG_DB:-ledger}"
+dc=(docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics)
+if [ "${METRICS_WITH_LOAD:-0}" = 1 ]; then
+  [ -n "${HPTP_REPO_DIR:-}" ] || { echo "METRICS_WITH_LOAD=1 needs HPTP_REPO_DIR (the clone): use make metrics" >&2; exit 1; }
+  dc+=(--profile load)
+fi
+
+# shellcheck disable=SC2086 # the flags are words
+"${dc[@]}" up -d ${METRICS_UP_FLAGS:---build}
+
+# the role needs the ledger's database, which exists once postgres is up and the ledger migrated
+for _ in $(seq 60); do
+  "${dc[@]}" exec -T postgres pg_isready -U "${POSTGRES_USER:-postgres}" -q && break
+  sleep 1
+done
+# pg_isready proves the server, not that the ledger's database exists yet: retry the role step
+role_ok=
+role_err=
+for _ in $(seq 60); do
+  if role_err=$("${dc[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${POSTGRES_USER:-postgres}" \
+       -d "$METRICS_PG_DB" -v pw="$METRICS_PG_PASSWORD" -f - < metrics-role.sql 2>&1); then
+    role_ok=1; break
+  fi
+  sleep 1
+done
+[ -n "$role_ok" ] || { echo "could not create the metrics role in database '$METRICS_PG_DB' within 60 s (does it exist?); last attempt:" >&2; echo "$role_err" >&2; exit 1; }
+# the exporter may have started before the role existed
+"${dc[@]}" restart postgres_exporter >/dev/null
+
+for _ in $(seq 60); do
+  curl -fs http://127.0.0.1:9090/-/ready >/dev/null && break
+  sleep 1
+done
+curl -fs http://127.0.0.1:9090/-/ready >/dev/null || { echo "Prometheus is not ready on 127.0.0.1:9090" >&2; exit 1; }
+
+sleep 3 # a few scrapes
+echo "up (every target should be 1):"
+res=$(curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up')
+if command -v jq >/dev/null; then
+  echo "$res" | jq -r '.data.result[] | "\(.metric.job)\t\(.value[1])"'
+  down=$(echo "$res" | jq '[.data.result[] | select(.value[1] != "1")] | length')
+  total=$(echo "$res" | jq '.data.result | length')
+else
+  echo "$res"; down=0; total=8
+fi
+[ "$total" -ge 8 ] && [ "$down" -eq 0 ] || { echo "$down target(s) down, $total reported (expected 8)" >&2; exit 1; }
+echo "Prometheus on http://127.0.0.1:9090"

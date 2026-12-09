@@ -30,6 +30,9 @@ pub struct Config {
     pub sweep_interval: Duration,
     /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the workers' lease.
     pub lease: Lease,
+    /// `METRICS_ADDR`, optional (unset or empty: no endpoint): where `GET /metrics` is served,
+    /// on its own listener.
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl fmt::Debug for Config {
@@ -45,6 +48,7 @@ impl fmt::Debug for Config {
             .field("clock", &self.clock)
             .field("sweep_interval", &self.sweep_interval)
             .field("lease", &self.lease)
+            .field("metrics_addr", &self.metrics_addr)
             .finish()
     }
 }
@@ -153,6 +157,8 @@ pub struct ApiConfig {
     pub operator_token: String,
     /// `SCHEMA_WAIT_SECS`, default 300, at least 1.
     pub schema_wait: Duration,
+    /// `METRICS_ADDR`, optional (unset or empty: no endpoint).
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 /// The `worker` role's settings.
@@ -166,6 +172,7 @@ pub struct WorkerConfig {
     pub workers: usize,
     pub lease: Lease,
     pub schema_wait: Duration,
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 /// The `sweep` role's settings.
@@ -177,6 +184,7 @@ pub struct SweepConfig {
     pub health_addr: SocketAddr,
     pub sweep_interval: Duration,
     pub schema_wait: Duration,
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 macro_rules! debug_hiding_secrets {
@@ -198,7 +206,8 @@ debug_hiding_secrets!(ApiConfig {
     clock,
     command_addr,
     operator_addr,
-    schema_wait
+    schema_wait,
+    metrics_addr
 });
 debug_hiding_secrets!(WorkerConfig {
     product_path,
@@ -206,14 +215,16 @@ debug_hiding_secrets!(WorkerConfig {
     health_addr,
     workers,
     lease,
-    schema_wait
+    schema_wait,
+    metrics_addr
 });
 debug_hiding_secrets!(SweepConfig {
     product_path,
     clock,
     health_addr,
     sweep_interval,
-    schema_wait
+    schema_wait,
+    metrics_addr
 });
 
 fn parse<T: FromStr>(
@@ -273,6 +284,10 @@ fn workers(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
     Ok(workers)
 }
 
+fn metrics_addr(var: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAddr>, String> {
+    telemetry::addr_from(var("METRICS_ADDR"))
+}
+
 impl MigrateConfig {
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<MigrateConfig, String> {
         Ok(MigrateConfig {
@@ -291,6 +306,7 @@ impl ApiConfig {
             command_addr: parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?,
             operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+            metrics_addr: metrics_addr(&var)?,
         })
     }
 }
@@ -305,6 +321,7 @@ impl WorkerConfig {
             product_path: required(&var, "PRODUCT_PATH")?.into(),
             health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+            metrics_addr: metrics_addr(&var)?,
         })
     }
 }
@@ -318,6 +335,7 @@ impl SweepConfig {
             product_path: required(&var, "PRODUCT_PATH")?.into(),
             health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+            metrics_addr: metrics_addr(&var)?,
         })
     }
 }
@@ -335,6 +353,7 @@ impl Config {
             product_path: required(&var, "PRODUCT_PATH")?.into(),
             command_addr: parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?,
             operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
+            metrics_addr: metrics_addr(&var)?,
         })
     }
 }

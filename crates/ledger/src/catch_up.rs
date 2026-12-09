@@ -85,6 +85,7 @@ pub async fn catch_up(
     store::update_account(&tx, row.id, &update).await?;
     store::insert_outbox(&tx, &ev.rows).await?;
     tx.commit().await?;
+    dayend::count_rolled_days(rolled.days.len(), dayend::RolledBy::CatchUp);
     Ok(CatchUp {
         rolled: rolled.days.iter().map(|d| d.day).collect(),
         failed: rolled.failed,

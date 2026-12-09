@@ -64,10 +64,9 @@ impl Latency {
         self.0.record(us).expect("within bounds");
     }
 
-    /// A latency in milliseconds; a negative one (the broker's clock behind the driver's) is
-    /// recorded as the smallest.
-    pub fn record_ms(&mut self, ms: i64) {
-        self.record(Duration::from_millis(ms.max(0) as u64));
+    /// A latency in milliseconds, not negative.
+    pub fn record_ms(&mut self, ms: u64) {
+        self.record(Duration::from_millis(ms));
     }
 
     pub fn p(&self) -> P {
@@ -96,15 +95,29 @@ pub fn trailing(series: &BTreeMap<i64, u64>, to: i64, n: i64) -> Vec<(i64, u64)>
         .collect()
 }
 
-/// The buckets of each window (Unix seconds, inclusive), a second each, 0 where none, with the
-/// first and last [`HEADLINE_TRIM`] of each window left out (spec, "The headline").
+/// How far around a day's intake window (the driver's clock) its publications are looked for
+/// (the broker's clock).
+pub const HEADLINE_MARGIN_S: i64 = 2;
+
+/// The buckets of each day's publications (spec, "The headline"): the window is the day's first
+/// to last publication in broker time, found within its intake window (Unix seconds, inclusive)
+/// widened by [`HEADLINE_MARGIN_S`]; a second each, 0 where none, with the first and last
+/// [`HEADLINE_TRIM`] of it (rounded up) left out. The days are pooled.
 pub fn headline_buckets(series: &BTreeMap<i64, u64>, windows: &[(i64, i64)]) -> Vec<u64> {
     let mut out = Vec::new();
     for (from, to) in windows {
-        let all: Vec<u64> = (*from..=*to)
+        let mut published = series
+            .range(from - HEADLINE_MARGIN_S..=to + HEADLINE_MARGIN_S)
+            .filter(|(_, n)| **n > 0)
+            .map(|(t, _)| *t);
+        let Some(first) = published.next() else {
+            continue;
+        };
+        let last = published.next_back().unwrap_or(first);
+        let all: Vec<u64> = (first..=last)
             .map(|t| series.get(&t).copied().unwrap_or(0))
             .collect();
-        let trim = (all.len() as f64 * HEADLINE_TRIM).floor() as usize;
+        let trim = (all.len() as f64 * HEADLINE_TRIM).ceil() as usize;
         if all.len() > 2 * trim {
             out.extend_from_slice(&all[trim..all.len() - trim]);
         }
@@ -399,6 +412,10 @@ impl Output {
 struct Inner {
     accept: Latency,
     publish: Latency,
+    /// Submit-to-published latencies below 0: the broker's clock behind the driver's.
+    negative_publish: u64,
+    /// What a figure could not be, said once each (a negative output lag or roll).
+    notes: Vec<String>,
     accepted: BTreeMap<i64, u64>,
     observed: Observed,
     /// Full-volume days' intake, (day, from, to) in Unix milliseconds: from the intake's start
@@ -408,7 +425,7 @@ struct Inner {
     clock: BTreeMap<Date, i64>,
     /// The days the product changes (a restart with another product right after the clock).
     product_change: BTreeSet<Date>,
-    /// When each day was closed by every account (its outputs' lag counts from then).
+    /// When each day's barrier passed: its outputs' lag counts from then (spec, "Output lag").
     closed: BTreeMap<Date, i64>,
     transits: Vec<i32>,
     outputs: BTreeMap<(i32, Date), Outputs>,
@@ -462,8 +479,13 @@ impl Measure {
     }
 
     /// An accepted command's outcome published `ms` after it was sent.
+    /// A negative one (the broker's clock behind the driver's) is counted apart, not recorded.
     pub fn published(&self, ms: i64) {
-        self.lock().publish.record_ms(ms);
+        let mut i = self.lock();
+        match u64::try_from(ms) {
+            Ok(ms) => i.publish.record_ms(ms),
+            Err(_) => i.negative_publish += 1,
+        }
     }
 
     pub fn observed(&self, observed: Observed) {
@@ -484,8 +506,8 @@ impl Measure {
         self.lock().intake.push((day, from_ms, to_ms));
     }
 
-    /// Every account closed `day` (or announced it failed) by `at_ms`.
-    pub fn day_closed(&self, day: Date, at_ms: i64) {
+    /// `day`'s barrier passed at `at_ms`: its outputs are looked for from then.
+    pub fn barrier(&self, day: Date, at_ms: i64) {
         self.lock().closed.insert(day, at_ms);
     }
 
@@ -521,7 +543,16 @@ impl Measure {
         let Some(closed) = i.closed.get(&day).copied() else {
             return;
         };
-        let s = ((at_ms - closed).max(0)) as f64 / 1000.0;
+        if at_ms < closed {
+            // looked for only after the barrier, so the anchor is wrong: said, not recorded
+            let note = format!(
+                "{output:?} of transit {transit}, {day}: seen {} ms before its barrier",
+                closed - at_ms
+            );
+            i.notes.push(note);
+            return;
+        }
+        let s = (at_ms - closed) as f64 / 1000.0;
         let o = i.outputs.entry((transit, day)).or_default();
         let slot = match output {
             Output::Gl => &mut o.gl,
@@ -681,6 +712,8 @@ impl Measure {
             output_lag_s: output_lags,
             published_per_s: i.observed.published.iter().map(|(t, n)| (*t, *n)).collect(),
             accepted_per_s: i.accepted.iter().map(|(t, n)| (*t, *n)).collect(),
+            negative_publish_latencies: i.negative_publish,
+            notes: i.notes.iter().cloned().chain(negative_rolls(&i)).collect(),
         }
     }
 
@@ -717,6 +750,26 @@ fn by_outcome(by_type: &BTreeMap<String, u64>) -> ByOutcome {
     }
 }
 
+/// The rolls whose last close the broker stamped before the driver moved the clock.
+fn negative_rolls(i: &Inner) -> Vec<String> {
+    let mut out = Vec::new();
+    for (day, moved) in &i.clock {
+        let Ok(before) = day.yesterday() else {
+            continue;
+        };
+        for ((t, _), last) in i.observed.closes.iter().filter(|((_, d), _)| *d == before) {
+            if last < moved {
+                out.push(format!(
+                    "the roll of transit {t} on {day}: its last close is {} ms before the clock's \
+                     move (two clocks); left out",
+                    moved - last
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn rolls(i: &Inner) -> Vec<Roll> {
     let mut out = Vec::new();
     for (day, moved) in &i.clock {
@@ -724,12 +777,15 @@ fn rolls(i: &Inner) -> Vec<Roll> {
             continue;
         };
         // the transits that closed the day before, as the observer read them
+        // a close before the clock's move (two clocks) is left out: `negative_rolls` says so
         for ((t, _), last) in i.observed.closes.iter().filter(|((_, d), _)| *d == before) {
-            out.push(Roll {
-                transit: *t,
-                day: *day,
-                seconds: ((last - moved).max(0)) as f64 / 1000.0,
-            });
+            if last >= moved {
+                out.push(Roll {
+                    transit: *t,
+                    day: *day,
+                    seconds: (last - moved) as f64 / 1000.0,
+                });
+            }
         }
     }
     out
@@ -781,6 +837,11 @@ pub struct Figures {
     /// out).
     pub published_per_s: Vec<(i64, u64)>,
     pub accepted_per_s: Vec<(i64, u64)>,
+    /// Submit-to-published latencies below 0 (the broker's clock behind the driver's), not in
+    /// the histogram.
+    pub negative_publish_latencies: u64,
+    /// What a figure could not be (a negative output lag or roll).
+    pub notes: Vec<String>,
 }
 
 /// The queue's depth and parked messages: `pgmq.metrics`' length, and the messages of a FIFO
@@ -864,9 +925,13 @@ mod tests {
         assert!((p.p99 - 99.0).abs() < 0.1, "{p:?}");
         assert!((p.max - 100.0).abs() < 0.1, "{p:?}");
         assert_eq!(Latency::new().p(), P::default());
-        let mut neg = Latency::new();
-        neg.record_ms(-5);
-        assert_eq!(neg.p().count, 1);
+        // a negative publish latency is counted apart
+        let m = Measure::default();
+        m.published(-5);
+        m.published(7);
+        let f = m.figures();
+        assert_eq!(f.latency_ms.publish.count, 1);
+        assert_eq!(f.negative_publish_latencies, 1);
     }
 
     #[test]
@@ -917,6 +982,25 @@ mod tests {
         assert_eq!(median(&[]), None);
         assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
         assert_eq!(percentile(&[5.0, 1.0, 3.0], 5.0), Some(1.0));
+    }
+
+    #[test]
+    fn the_headline_window_is_the_days_first_to_last_publication_trimmed_up() {
+        // the intake window is 100..=199 (the driver's clock); publications from 120 to 149
+        let mut series = BTreeMap::new();
+        for t in 120..150 {
+            series.insert(t, 10);
+        }
+        series.insert(130, 0);
+        // 30 seconds: 5% is 1.5, rounded up to 2 at each end
+        let b = headline_buckets(&series, &[(100, 199)]);
+        assert_eq!(b.len(), 26);
+        assert_eq!(b.iter().filter(|n| **n == 0).count(), 1);
+        // a publication just outside the window (broker clock ahead) is found within the margin
+        series.insert(201, 10);
+        assert_eq!(headline_buckets(&series, &[(100, 199)]).len(), 72);
+        // a day with no publication adds nothing
+        assert!(headline_buckets(&series, &[(1_000, 1_100)]).is_empty());
     }
 
     #[test]
@@ -990,7 +1074,7 @@ mod tests {
         let m = Measure::new(vec![1]);
         let d = day("2027-01-01");
         assert!(m.pending_outputs().is_empty());
-        m.day_closed(d, 1_000);
+        m.barrier(d, 1_000);
         assert_eq!(m.pending_outputs().len(), 4);
         m.output_seen(1, d, Output::Gl, 3_000);
         m.output_seen(1, d, Output::ChecksGl, 4_000);

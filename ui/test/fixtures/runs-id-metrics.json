@@ -1,0 +1,8 @@
+{"at":"2026-12-09T10:21:52.418093Z","day":"2026-01-02","phase":"intake",
+ "throughput":{"accepted_per_s":[[1796811710,820],[1796811711,835],[1796811712,841]],"published_per_s":[[1796811710,790],[1796811711,812],[1796811712,830]],"by_outcome":{"deposited":5200,"withdrawn":4100,"rejected":37}},
+ "latency_ms":{"accept":{"p50":3.1,"p95":8.4,"p99":14.2,"max":61.0,"count":9337},"publish":{"p50":22.0,"p95":71.5,"p99":130.8,"max":410.2,"count":9300}},
+ "queue":{"depth":118,"parked":0},
+ "lag":{"readstore":42,"gl":17,"archiver":9},
+ "output_lag_s":{"gl":null,"recon_report":4.5,"recon_checks":null},
+ "roll_s":[{"transit":1,"day":"2026-01-01","seconds":1.8}],
+ "findings":{"expected":1,"unexpected":0}}

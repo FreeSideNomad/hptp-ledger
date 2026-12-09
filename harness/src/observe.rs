@@ -460,6 +460,10 @@ impl Observer {
             .set("group.id", format!("harness-observer-{}", Uuid::now_v7()))
             .set("enable.auto.commit", "false")
             .set("enable.partition.eof", "false")
+            // The partitions are assigned at Offset::Beginning before the new topic is
+            // ready; a failed fetch then resets them by this policy, and the default,
+            // latest, skipped the first events.
+            .set("auto.offset.reset", "earliest")
             .create()
             .map_err(|e| format!("observer: {e}"))?;
         let record = Arc::new(Mutex::new(Record::new()));

@@ -34,6 +34,7 @@ async fn start(url: &str) -> Running {
         clock: Clock::Simulated,
         sweep_interval: Duration::from_millis(200),
         lease: service::config::Lease::default(),
+        metrics_addr: None,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {

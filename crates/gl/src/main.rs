@@ -8,7 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt().init();
+    // KAFKA_DEBUG turns on librdkafka's debug contexts, which it logs at debug level
+    let level = match std::env::var("KAFKA_DEBUG") {
+        Ok(d) if !d.is_empty() => tracing::Level::DEBUG,
+        _ => tracing::Level::INFO,
+    };
+    tracing_subscriber::fmt().with_max_level(level).init();
     let stop = Arc::new(AtomicBool::new(false));
     let on_signal = stop.clone();
     tokio::spawn(async move {
@@ -18,6 +23,9 @@ async fn main() -> ExitCode {
     });
     let result = async {
         let config = Config::from_env()?;
+        telemetry::install(config.metrics_addr, &[])
+            .await
+            .map_err(gl::GlError::Config)?;
         let mut io = Io::connect(&config).await?;
         let product = io.ledger.product.clone();
         consumer::run(&config, &mut io, &product, jiff::Timestamp::now, &stop).await

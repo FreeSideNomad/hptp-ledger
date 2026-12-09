@@ -11,6 +11,7 @@
 //! last_day = "2027-03-03"
 //! faults = "all"                      # "all" | "consumer_restarts" | "none" | a table of flags
 //! drain_timeout_secs = 300
+//! postings_sample = 0.01              # optional, default 1: V4's and V6's per-account postings
 //! full_volume_days = [{ from = "2027-01-01", to = "2027-01-02" }]   # optional, inclusive
 //! [[transits]]
 //! id = 1
@@ -140,6 +141,10 @@ pub struct Profile {
     pub faults: FaultSet,
     pub drain_timeout: Duration,
     pub thresholds: Thresholds,
+    /// The share of accounts whose postings V4 and V6 compare one by one, a seeded sample
+    /// ([`crate::verify::Sample`]); 1 is every account. Positions and versions are checked for
+    /// every account whatever it is (spec, V4: a 1% sample in `throughput`).
+    pub postings_sample: f64,
 }
 
 #[derive(Debug)]
@@ -222,6 +227,12 @@ struct Raw {
     drain_timeout_secs: u64,
     #[serde(default)]
     thresholds: Thresholds,
+    #[serde(default = "default_postings_sample")]
+    postings_sample: f64,
+}
+
+fn default_postings_sample() -> f64 {
+    1.0
 }
 
 impl Profile {
@@ -274,6 +285,7 @@ impl Profile {
             faults,
             drain_timeout: Duration::from_secs(raw.drain_timeout_secs),
             thresholds: raw.thresholds,
+            postings_sample: raw.postings_sample,
         };
         profile.validate()?;
         Ok(profile)
@@ -294,6 +306,11 @@ impl Profile {
         }
         if self.accounts == 0 {
             return Err(ProfileError::Invalid("no accounts".into()));
+        }
+        if !(self.postings_sample > 0.0 && self.postings_sample <= 1.0) {
+            return Err(ProfileError::Invalid(
+                "postings_sample must be in (0, 1]".into(),
+            ));
         }
         if !(0.0..1.0).contains(&self.later_share) {
             return Err(ProfileError::Invalid(

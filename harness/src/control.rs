@@ -3,8 +3,8 @@
 //! prints the snapshots, and `hptp-load serve` ([`crate::api`]).
 //!
 //! A [`Run`] is one run's live state, fed by the driver and the sampler. A [`Backend`] is what
-//! runs a profile on a stack: [`LocalBackend`] starts a new `Local` stack per run; `Deployed`
-//! comes in Task 9, with the stack reset.
+//! runs a profile on a stack: [`LocalBackend`] starts a new `Local` stack per run;
+//! [`DeployedBackend`] runs on the deployed stack, which [`RunControl::reset`] recreates.
 //!
 //! Each run writes `runs/<UTC start>-<profile>/` (the run's id): `config.json` at its start,
 //! then `results.json`, `findings.json` and `latency.hlog` once it ends.
@@ -27,6 +27,7 @@ use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
 use crate::observe::Observer;
 use crate::profile::{Load, Profile, StackKind, Thresholds};
 use crate::stack::Stack;
+use crate::stack::deployed::Deployed;
 use crate::stack::local::{self, Local};
 use crate::verify::{Check, Finding};
 
@@ -500,6 +501,8 @@ pub struct StackStatus {
     pub fresh: bool,
     pub reasons: Vec<String>,
     pub reset: Option<ResetState>,
+    /// The run not ended, if any.
+    pub current_run: Option<String>,
 }
 
 /// What runs a profile on a stack.
@@ -525,12 +528,23 @@ pub trait Backend: Send + Sync + 'static {
         self: Arc<Self>,
         progress: ResetProgress,
     ) -> Option<BoxFuture<'static, Result<(), String>>>;
+    /// The image the ledger runs, as Docker names it (its image ID); `None` where there is no
+    /// container (`Local`) or Docker does not say.
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Why the control refused (the control API's error codes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlError {
-    RunActive,
+    /// The id of the run not ended.
+    RunActive(String),
+    /// The profile is for another stack than the one served.
+    StackMismatch {
+        profile: StackKind,
+        stack: StackKind,
+    },
     StackNotFresh(Vec<String>),
     NoProfile(String),
     BadOverride(String),
@@ -547,7 +561,8 @@ impl ControlError {
     /// The HTTP status and the error code.
     pub fn code(&self) -> (u16, &'static str) {
         match self {
-            ControlError::RunActive => (409, "run_active"),
+            ControlError::RunActive(_) => (409, "run_active"),
+            ControlError::StackMismatch { .. } => (409, "stack_mismatch"),
             ControlError::StackNotFresh(_) => (409, "stack_not_fresh"),
             ControlError::NoProfile(_) => (404, "no_profile"),
             ControlError::BadOverride(_) => (400, "bad_override"),
@@ -563,7 +578,12 @@ impl ControlError {
 
     pub fn message(&self) -> String {
         match self {
-            ControlError::RunActive => "a run is not ended".into(),
+            ControlError::RunActive(id) => format!("run {id} is not ended"),
+            ControlError::StackMismatch { profile, stack } => format!(
+                "the profile is for the {} stack; this serves the {} stack",
+                kind_name(*profile),
+                kind_name(*stack)
+            ),
             ControlError::StackNotFresh(r) => format!("the stack is not fresh: {}", r.join("; ")),
             ControlError::NoProfile(p) => format!("no profile {p}"),
             ControlError::BadOverride(e) => e.clone(),
@@ -575,6 +595,13 @@ impl ControlError {
             ControlError::NotDeployed => "only the deployed stack can be reset".into(),
             ControlError::Internal(e) => e.clone(),
         }
+    }
+}
+
+fn kind_name(k: StackKind) -> &'static str {
+    match k {
+        StackKind::Local => "local",
+        StackKind::Deployed => "deployed",
     }
 }
 
@@ -715,8 +742,11 @@ impl RunControl {
         lock(&self.inner.current).clone()
     }
 
-    fn active(&self) -> bool {
-        self.current().is_some_and(|r| !r.state().ended())
+    /// The id of the run not ended, if any.
+    pub fn active(&self) -> Option<String> {
+        self.current()
+            .filter(|r| !r.state().ended())
+            .map(|r| r.id())
     }
 
     /// Starts the profile named `name` (`POST /runs`).
@@ -726,8 +756,8 @@ impl RunControl {
         seed: Option<u64>,
         overrides: Overrides,
     ) -> Result<Arc<Run>, ControlError> {
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
         }
         let profile = self
             .profiles()
@@ -748,14 +778,20 @@ impl RunControl {
         overrides: Overrides,
     ) -> Result<Arc<Run>, ControlError> {
         let _starting = self.inner.starting.lock().await;
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
+        }
+        let backend = self.inner.backend.clone();
+        if profile.stack != backend.kind() {
+            return Err(ControlError::StackMismatch {
+                profile: profile.stack,
+                stack: backend.kind(),
+            });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);
         }
-        let backend = self.inner.backend.clone();
         let reasons = backend
             .freshness()
             .await
@@ -764,6 +800,17 @@ impl RunControl {
             return Err(ControlError::StackNotFresh(reasons));
         }
         let (profile, params) = overrides.apply(profile, seed, backend.default_workers());
+        if let Some(a) = overrides.accounts {
+            // the fault schedule must still find its cohorts among the accounts
+            // (generating the plans is CPU work: off the runtime's threads)
+            let p = profile.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::faults::Schedule::from(&p, &crate::generate::Generator::new(&p)).map(|_| ())
+            })
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))?
+            .map_err(|e| ControlError::BadOverride(format!("accounts {a}: {e}")))?;
+        }
         let started = Timestamp::now();
         let run_id = self.new_id(started, &profile.name);
         let dir = self.inner.runs.join(&run_id);
@@ -773,13 +820,19 @@ impl RunControl {
         let measure = Arc::new(Measure::new(transits));
         let run = Arc::new(Run::managed(run_id, &profile, backend.kind(), measure));
         let metrics = metrics_status(&self.inner.prometheus).await;
+        let mut commits = commits();
+        commits["ledger_image_id"] = json!(backend.ledger_image().await);
+        if let Some(w) = commit_mismatch(&commits) {
+            tracing::warn!("{w}");
+            eprintln!("hptp-load: WARNING: {w}");
+        }
         let config = json!({
             "run_id": run.id(),
             "params": params,
             "profile": profile_json(&profile),
             "overrides": overrides,
             "stack": { "kind": backend.kind(), "limits": backend.limits() },
-            "commits": commits(),
+            "commits": commits,
             "metrics": metrics,
         });
         write_json(&dir.join("config.json"), &config).map_err(ControlError::Internal)?;
@@ -860,6 +913,18 @@ impl RunControl {
              time: two clocks"
                 .to_string(),
         ];
+        notes.push(
+            "in a closed loop the publish latency of a command answered 202 includes the queue's \
+             backlog ahead of it"
+                .into(),
+        );
+        notes.push(
+            "the headline pools every full-volume day's 1-second buckets, each day windowed by \
+             its first and last publication (broker time) and trimmed by 5% at each end"
+                .into(),
+        );
+        notes.extend(figures.notes.iter().cloned());
+        notes.extend(commit_mismatch(&config["commits"]));
         if cfg!(target_os = "macos") {
             notes.push(
                 "macOS: the brokers run in Docker Desktop's VM, whose clock can drift from the \
@@ -890,14 +955,27 @@ impl RunControl {
             "notes": notes,
         });
         let dir = self.inner.runs.join(&status.run_id);
-        let written = write_json(&dir.join("findings.json"), &json!(findings))
-            .and_then(|()| {
-                let log = run.measure().hdr_log(status.started_at)?;
-                std::fs::write(dir.join("latency.hlog"), log).map_err(|e| e.to_string())
-            })
-            .and_then(|()| write_json(&dir.join("results.json"), &results));
-        if let Err(e) = written {
-            tracing::error!("run {}: writing its results: {e}", status.run_id);
+        // each file on its own: results.json first, and a failure of one leaves the others
+        let written = [
+            (
+                "results.json",
+                write_json(&dir.join("results.json"), &results),
+            ),
+            (
+                "findings.json",
+                write_json(&dir.join("findings.json"), &json!(findings)),
+            ),
+            (
+                "latency.hlog",
+                run.measure().hdr_log(status.started_at).and_then(|log| {
+                    std::fs::write(dir.join("latency.hlog"), log).map_err(|e| e.to_string())
+                }),
+            ),
+        ];
+        for (file, r) in written {
+            if let Err(e) = r {
+                tracing::error!("run {}: writing {file}: {e}", status.run_id);
+            }
         }
         run.end(state, criteria, results);
     }
@@ -999,6 +1077,7 @@ impl RunControl {
             fresh,
             reasons,
             reset: self.inner.reset.get(),
+            current_run: self.active(),
         }
     }
 
@@ -1007,8 +1086,8 @@ impl RunControl {
         if self.kind() != StackKind::Deployed {
             return Err(ControlError::NotDeployed);
         }
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
         }
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);
@@ -1121,11 +1200,16 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `git -C dir args`: its output, or `None` when git is missing (the image has none), the
+/// directory is not a clone, or git fails. `safe.directory=*`: a clone mounted into a container
+/// belongs to another user.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
-        .arg("-C")
+        .args(["-c", "safe.directory=*", "-C"])
         .arg(dir)
         .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
     out.status
@@ -1133,16 +1217,46 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The git commits of hptp-ledger, transaction-rules (beside it) and the harness's own tree,
-/// as built; null where not found.
+/// The git commits of hptp-ledger (`HPTP_REPO_DIR`, else the tree built from), transaction-rules
+/// (beside it) and the harness's own tree; null where not found, git missing (the image) included.
+/// Also `image`, the commit the image was built from (`HPTP_IMAGE_COMMIT`, baked into it), and
+/// `clone`, the commit of the clone it runs against (`HPTP_CLONE_COMMIT`, which make and
+/// run-local.sh pass): null when unset.
 pub fn commits() -> Value {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut c = commits_at(&crate::stack::repo_dir());
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+    c["image"] = json!(var("HPTP_IMAGE_COMMIT"));
+    c["clone"] = json!(var("HPTP_CLONE_COMMIT"));
+    c
+}
+
+/// A note when the image was built from another commit than the clone's (its profiles,
+/// products and compose file): the results then describe the image's code, run with the
+/// clone's settings. Nothing when either is unknown.
+pub fn commit_mismatch(commits: &Value) -> Option<String> {
+    let known = |k: &str| {
+        commits[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "unknown")
+    };
+    let (image, clone) = (known("image")?, known("clone")?);
+    (image != clone).then(|| {
+        format!(
+            "the image was built from commit {image}, the clone is at {clone}: the code run is \
+             the image's, the profiles, products and stack settings the clone's"
+        )
+    })
+}
+
+/// [`commits`] of the repository at `repo`.
+pub fn commits_at(repo: &Path) -> Value {
     let rules = repo.join("../transaction-rules-0.2");
     json!({
-        "hptp_ledger": git(&repo, &["rev-parse", "HEAD"]),
-        "hptp_ledger_dirty": git(&repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+        "hptp_ledger": git(repo, &["rev-parse", "HEAD"]),
+        "hptp_ledger_dirty": git(repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
         "transaction_rules": git(&rules, &["rev-parse", "HEAD"]),
-        "harness_tree": git(&repo, &["rev-parse", "HEAD:harness"]),
+        "harness_tree": git(repo, &["rev-parse", "HEAD:harness"]),
     })
 }
 
@@ -1260,6 +1374,95 @@ impl Backend for LocalBackend {
     }
 }
 
+/// Runs each profile on the deployed stack (`deploy/stack/compose.yaml`), which must be fresh:
+/// `make up`, or `POST /stack/reset` (`docker compose down -v`, `up -d`).
+pub struct DeployedBackend {
+    stack: Arc<Deployed>,
+}
+
+impl DeployedBackend {
+    pub fn new(stack: Deployed) -> DeployedBackend {
+        DeployedBackend {
+            stack: Arc::new(stack),
+        }
+    }
+}
+
+impl Backend for DeployedBackend {
+    fn kind(&self) -> StackKind {
+        StackKind::Deployed
+    }
+
+    fn default_workers(&self) -> u32 {
+        self.stack.workers()
+    }
+
+    /// The compose file sets no container limits: each container may use the host's.
+    fn limits(&self) -> Value {
+        json!("none")
+    }
+
+    fn freshness(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move { crate::drive::freshness(self.stack.as_ref()).await })
+    }
+
+    fn execute(
+        self: Arc<Self>,
+        profile: Profile,
+        workers: u32,
+        run: Arc<Run>,
+    ) -> BoxFuture<'static, Result<Summary, String>> {
+        // as `LocalBackend`: the driver runs on a thread and a runtime of its own
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stack = self.stack.clone();
+        let thread = std::thread::Builder::new()
+            .name("hptp-load-deployed".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(8)
+                    .enable_all()
+                    .build();
+                let r = match rt {
+                    Ok(rt) => rt.block_on(async move {
+                        run.set_phase(Phase::Setup);
+                        stack.check_first_day(profile.first_day).await?;
+                        stack.ensure_workers(workers).await?;
+                        stack.begin_run().await?;
+                        let observer = Arc::new(Observer::start(&stack.brokers()).await?);
+                        let stack: Arc<dyn Stack> = stack;
+                        let driver =
+                            Driver::new(profile, stack.clone(), observer.clone(), Model::new());
+                        drive_sampled(&driver, run, stack, observer).await
+                    }),
+                    Err(e) => Err(format!("the run's runtime: {e}")),
+                };
+                let _ = tx.send(r);
+            });
+        Box::pin(async move {
+            thread.map_err(|e| format!("the run's thread: {e}"))?;
+            rx.await
+                .unwrap_or_else(|_| Err("the run's thread ended without a result (a panic)".into()))
+        })
+    }
+
+    fn reset(
+        self: Arc<Self>,
+        progress: ResetProgress,
+    ) -> Option<BoxFuture<'static, Result<(), String>>> {
+        let stack = self.stack.clone();
+        Some(Box::pin(async move { stack.reset(&progress).await }))
+    }
+
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move { self.stack.image_id("ledger").await.ok() })
+    }
+}
+
+/// The deployed stack's backend, as `deploy/stack/.env` describes it.
+pub fn deployed_backend() -> Result<DeployedBackend, String> {
+    Deployed::open().map(DeployedBackend::new)
+}
+
 /// Runs `driver` with the sampler beside it, a sample a second, and one last sample after.
 pub async fn drive_sampled(
     driver: &Driver,
@@ -1312,6 +1515,39 @@ pub async fn drive_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_built_from_another_commit_than_the_clone_is_noted() {
+        let c = |image: Value, clone: Value| json!({ "image": image, "clone": clone });
+        assert_eq!(commit_mismatch(&c(json!("abc"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("unknown"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(Value::Null, json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("abc"), Value::Null)), None);
+        let note = commit_mismatch(&c(json!("abc"), json!("def"))).unwrap();
+        assert!(note.contains("abc") && note.contains("def"), "{note}");
+    }
+
+    #[test]
+    fn the_commits_are_null_outside_a_clone() {
+        let dir = std::env::temp_dir().join(format!("commits-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = commits_at(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        for k in ["hptp_ledger", "hptp_ledger_dirty", "harness_tree"] {
+            assert!(c[k].is_null(), "{k}: {c}");
+        }
+        // a directory that does not exist: null too, never an error
+        assert!(commits_at(Path::new("/nonexistent/hptp-ledger"))["hptp_ledger"].is_null());
+    }
+
+    #[test]
+    fn the_commits_of_this_clone_are_found() {
+        let c = commits_at(&crate::stack::repo_dir_from(None));
+        assert!(
+            c["hptp_ledger"].as_str().is_some_and(|h| h.len() == 40),
+            "{c}"
+        );
+    }
 
     #[test]
     fn the_scrape_interval_is_read_from_the_configuration() {

@@ -159,6 +159,15 @@ pub async fn commit(c: &mut Client, writes: &Writes) -> Result<(), GlError> {
         }
     }
     tx.commit().await?;
+    let lines: usize = writes
+        .0
+        .iter()
+        .map(|w| match w {
+            Write::AddLines(l) => l.len(),
+            _ => 0,
+        })
+        .sum();
+    metrics::counter!("hptp_gl_lines_total").increment(lines as u64);
     Ok(())
 }
 

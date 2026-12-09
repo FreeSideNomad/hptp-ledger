@@ -18,6 +18,7 @@ async fn main() -> ExitCode {
 
 async fn main_() -> Result<(), String> {
     let config = Config::from_env(|k| std::env::var(k).ok())?;
+    telemetry::install(config.metrics_addr, &[]).await?;
     tracing::info!(?config, "starting");
     let consumer = connect::consumer(&config).map_err(|e| e.to_string())?;
     let store = connect::store(&config, AmazonS3Builder::from_env()).map_err(|e| e.to_string())?;

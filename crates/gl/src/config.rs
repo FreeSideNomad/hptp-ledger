@@ -17,6 +17,8 @@ pub struct Config {
     pub bucket: String,
     pub batch: usize,
     pub first_day: Option<Date>,
+    /// `METRICS_ADDR`: where `GET /metrics` is served; unset or empty, no endpoint.
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 impl fmt::Debug for Config {
@@ -68,6 +70,7 @@ impl Config {
             bucket: required("GL_BUCKET")?,
             batch,
             first_day,
+            metrics_addr: telemetry::addr_from(get("METRICS_ADDR")).map_err(GlError::Config)?,
         })
     }
 }
@@ -118,6 +121,20 @@ mod tests {
         let c = vars(&[("GL_FIRST_DAY", "2027-01-04"), ("KAFKA_GROUP", "g")], &[]).unwrap();
         assert_eq!(c.first_day, Some("2027-01-04".parse().unwrap()));
         assert_eq!(c.group, "g");
+    }
+
+    #[test]
+    fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+        assert_eq!(vars(&[], &[]).unwrap().metrics_addr, None);
+        assert_eq!(
+            vars(&[("METRICS_ADDR", "")], &[]).unwrap().metrics_addr,
+            None
+        );
+        let c = vars(&[("METRICS_ADDR", "0.0.0.0:9100")], &[]).unwrap();
+        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+        assert!(
+            matches!(vars(&[("METRICS_ADDR", "x")], &[]), Err(GlError::Config(m)) if m.contains("METRICS_ADDR"))
+        );
     }
 
     #[test]

@@ -1,0 +1,117 @@
+# The `metrics` compose profile (plan 10b, Task 3): Prometheus, postgres_exporter and
+# kafka_exporter, plus the settings that make the platform processes and Kafka Connect scrapeable.
+#
+#   docker compose -f deploy/stack/compose.yaml -f deploy/stack/metrics.compose.yaml \
+#       --profile metrics up -d        (deploy/stack/metrics-up does this and the checks)
+#
+# What it relies on in compose.yaml (plan 10's, checked against it as built):
+#   services   ledger, archiver, gl, readstore, recon, connect, postgres, kafka-1, kafka-2, kafka-3
+#   Kafka      each broker's internal listener is kafka-N:9092
+#   PostgreSQL the superuser is $POSTGRES_USER (default postgres), the ledger's database is
+#              $METRICS_PG_DB (default ledger), reached as postgres:5432
+#   Connect    runs the quay.io/debezium/connect image of crates/cdc/tests/support (3.7.1.Final)
+# Nothing here is needed to run without metrics: leave this file out of the -f list. The `load`
+# service (the UI) reaches Prometheus as prometheus:9090 (PROM_URL in compose.yaml).
+
+x-metrics-env: &metrics-env
+  METRICS_ADDR: 0.0.0.0:9100
+
+services:
+  ledger:
+    environment: *metrics-env
+  archiver:
+    environment: *metrics-env
+  gl:
+    environment: *metrics-env
+  readstore:
+    environment: *metrics-env
+  recon:
+    environment: *metrics-env
+
+  # The exporter's role, created when the ledger's database is first initialised, so a
+  # `down -v` and `up` (the harness's reset) brings it back; metrics-up also applies it to a
+  # volume initialised without it.
+  postgres:
+    environment:
+      METRICS_PG_PASSWORD: ${METRICS_PG_PASSWORD:-hptp_metrics}
+    volumes:
+      - ./metrics-role.sql:/metrics/metrics-role.sql:ro
+      - ./metrics-role.sh:/docker-entrypoint-initdb.d/zz-metrics-role.sh:ro
+
+  # The harness in `load` drives compose itself (faults, POST /stack/reset): these make its
+  # calls name this override and the `metrics` profile too, so the metrics stay on. Paths are
+  # the clone's, mounted at its own path in the container (`:` is the Linux separator).
+  load:
+    environment:
+      COMPOSE_FILE: ${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/compose.yaml:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/metrics.compose.yaml
+      COMPOSE_PROFILES: metrics
+
+  # The image ships the Prometheus JMX agent's switch (ENABLE_JMX_EXPORTER) but not the agent:
+  # connect.Dockerfile adds the jar, and the switch loads it on 9404 with this rule file.
+  connect:
+    image: hptp-connect-jmx:3.7.1.Final
+    build:
+      context: .
+      dockerfile: connect.Dockerfile
+    environment:
+      ENABLE_JMX_EXPORTER: "true"
+    volumes:
+      - ./connect-jmx.yml:/kafka/config/metrics.yaml:ro
+
+  prometheus:
+    profiles: [metrics]
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=:9090
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+
+  # Only stat_database, stat_user_tables and replication_slots are collected (every other
+  # collector and the legacy default queries are off), through a role that reads nothing else.
+  postgres_exporter:
+    profiles: [metrics]
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    command:
+      - --disable-default-metrics
+      - --no-collector.database
+      - --no-collector.locks
+      - --no-collector.replication
+      - --no-collector.roles
+      - --no-collector.settings
+      - --no-collector.stat_activity
+      - --no-collector.stat_archiver
+      - --no-collector.stat_bgwriter
+      - --no-collector.stat_progress_vacuum
+      - --no-collector.stat_replication
+      - --no-collector.statio_user_tables
+      - --no-collector.wal
+    environment:
+      DATA_SOURCE_NAME: postgresql://hptp_metrics:${METRICS_PG_PASSWORD:-hptp_metrics}@postgres:5432/${METRICS_PG_DB:-ledger}?sslmode=disable
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  kafka_exporter:
+    profiles: [metrics]
+    image: danielqsj/kafka-exporter:v1.12.0
+    command:
+      - --kafka.server=kafka-1:9092
+      - --kafka.server=kafka-2:9092
+      - --kafka.server=kafka-3:9092
+      - --topic.filter=^events$$
+      - --web.listen-address=:9308
+    depends_on:
+      - kafka-1
+      - kafka-2
+      - kafka-3
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
