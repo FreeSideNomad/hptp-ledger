@@ -43,9 +43,9 @@ impl From<store::Error> for Error {
     }
 }
 
-/// Wait until `topic` exists with partitions (Debezium creates `events` with the first event),
-/// as the archiver does: a consumer that subscribes before then may find the topic only at
-/// librdkafka's next metadata refresh. False if `stop` turns true (or its sender is gone) first.
+/// Wait until `topic` exists with a leader for every partition (Debezium creates `events` with
+/// the first event), as the archiver does: a consumer that subscribes before then may find the
+/// topic only at librdkafka's next metadata refresh. False if `stop` turns true (or its sender is gone) first.
 async fn topic_exists(
     kafka: &StreamConsumer,
     topic: &str,
@@ -57,7 +57,15 @@ async fn topic_exists(
         }
         match kafka.fetch_metadata(Some(topic), Duration::from_secs(5)) {
             Ok(m) => match m.topics().first() {
-                Some(t) if t.error().is_none() && !t.partitions().is_empty() => return true,
+                Some(t)
+                    if t.error().is_none()
+                        && !t.partitions().is_empty()
+                        && t.partitions()
+                            .iter()
+                            .all(|p| p.error().is_none() && p.leader() >= 0) =>
+                {
+                    return true;
+                }
                 _ => tracing::info!("waiting for the topic {topic}"),
             },
             Err(e) => tracing::warn!(error = %e, "Kafka metadata"),
@@ -73,6 +81,23 @@ async fn topic_exists(
     }
 }
 
+/// How long the consumer may hold no partitions before it leaves the group and joins again. A
+/// single read store is the group's only member, so it should hold every partition.
+const UNASSIGNED_LIMIT: Duration = Duration::from_secs(30);
+
+fn consumer(config: &Config) -> Result<StreamConsumer, KafkaError> {
+    ClientConfig::new()
+        .set("bootstrap.servers", &config.brokers)
+        .set("group.id", &config.group_id)
+        .set("auto.offset.reset", "earliest")
+        // if the subscribe still saw the topic without its partitions, the group would get none
+        // until the next metadata refresh: 5 minutes by default
+        .set("topic.metadata.refresh.interval.ms", "5000")
+        .set("enable.auto.commit", "true")
+        .set("enable.auto.offset.store", "false")
+        .create()
+}
+
 /// Read `config.topic` in `config.group_id` until `stop` turns true (or its sender is gone),
 /// handling each message with `handler`. A store error stops it, after the offsets stored so
 /// far are committed.
@@ -81,17 +106,13 @@ pub async fn run(
     config: &Config,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    let kafka: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &config.brokers)
-        .set("group.id", &config.group_id)
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "true")
-        .set("enable.auto.offset.store", "false")
-        .create()?;
+    let mut kafka = consumer(config)?;
     if !topic_exists(&kafka, &config.topic, &mut stop).await {
         return Ok(());
     }
     kafka.subscribe(&[&config.topic])?;
+    // when no partitions have been assigned since then
+    let mut unassigned = Some(Instant::now());
     let retry_every = Duration::from_secs(REPAIR_RETRY.as_secs() as u64);
     let mut retried = Instant::now();
     let result = loop {
@@ -132,6 +153,24 @@ pub async fn run(
             }
         }
         if due {
+            match kafka.assignment() {
+                Ok(a) if a.count() > 0 => unassigned = None,
+                _ => {
+                    let since = *unassigned.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= UNASSIGNED_LIMIT {
+                        // A fresh stack has left the read store's one member with no partitions
+                        // for minutes, with or without a metadata refresh; a new consumer joined
+                        // and got them all, as a restart of the process did.
+                        tracing::warn!(
+                            "no partitions assigned for {UNASSIGNED_LIMIT:?}: joining again"
+                        );
+                        drop(kafka);
+                        kafka = consumer(config)?;
+                        kafka.subscribe(&[&config.topic])?;
+                        unassigned = Some(Instant::now());
+                    }
+                }
+            }
             if let Err(e) = handler.retry_due(Timestamp::now()).await {
                 break Err(e.into());
             }
