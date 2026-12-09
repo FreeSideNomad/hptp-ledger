@@ -1,7 +1,8 @@
 # The deployed stack for the load harness (deploy/stack) and its runs. Plain POSIX make.
 #   make up         the stack, then the control API (hptp-load serve) in the background
 #   make preflight  the Kafka broker and topic settings
-#   make smoke      preflight, then the smoke profile on the stack
+#   make smoke      preflight, then the smoke profile on the stack (a few minutes, no faults)
+#   make soak       preflight, then the soak profile (over half an hour, every fault)
 #   make down       the control API stopped, and the stack removed with its volumes
 .POSIX:
 
@@ -13,6 +14,8 @@ HPTP_LOAD = target/release/hptp-load
 SERVE_ADDR = 127.0.0.1:8090
 PIDFILE = runs/hptp-load-serve.pid
 SERVE_LOG = runs/hptp-load-serve.log
+# `make smoke PROFILE=...` runs another profile file the same way
+PROFILE = harness/profiles/smoke.toml
 # `make up UP_FLAGS=` uses the image as pulled or built before, without building it again
 UP_FLAGS = --build
 
@@ -22,6 +25,8 @@ help:
 	@echo "make down       stop the control API, then docker compose down -v"
 	@echo "make preflight  hptp-load preflight: the Kafka broker and topic settings"
 	@echo "make smoke      make preflight, then hptp-load run harness/profiles/smoke.toml"
+	@echo "                (a few minutes, no faults; PROFILE=<file> runs another profile)"
+	@echo "make soak       make preflight, then harness/profiles/soak.toml (every fault; long)"
 	@echo "make clean      scripts/docker-cleanup.sh --force"
 	@echo "make test       cargo test --workspace"
 	@echo "make help       this list"
@@ -57,7 +62,10 @@ preflight: $(HPTP_LOAD)
 	env -u PRODUCT_PATH $(HPTP_LOAD) preflight
 
 smoke: preflight
-	env -u PRODUCT_PATH $(HPTP_LOAD) run harness/profiles/smoke.toml
+	env -u PRODUCT_PATH $(HPTP_LOAD) run $(PROFILE)
+
+soak: preflight
+	env -u PRODUCT_PATH $(HPTP_LOAD) run harness/profiles/soak.toml
 
 clean:
 	scripts/docker-cleanup.sh --force
@@ -67,4 +75,4 @@ test:
 
 FORCE:
 
-.PHONY: help up down preflight smoke clean test FORCE
+.PHONY: help up down preflight smoke soak clean test FORCE

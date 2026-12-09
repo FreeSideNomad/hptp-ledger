@@ -1,6 +1,6 @@
 # The deployed stack
 
-The stack the load harness runs its longer profiles on (`smoke`, `throughput`): the whole platform in Docker Compose on one host, every port on `127.0.0.1`.
+The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throughput`): the whole platform in Docker Compose on one host, every port on `127.0.0.1`.
 
 | Service | What | Host port |
 |---|---|---|
@@ -23,7 +23,8 @@ From the repository root:
 make up          # docker compose up -d --build, wait for the ledger and init, then
                  # hptp-load serve --stack deployed on 127.0.0.1:8090 (pid in runs/)
 make preflight   # the brokers' settings, and the topic events once it exists
-make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml
+make smoke       # preflight, then hptp-load run harness/profiles/smoke.toml (a few minutes)
+make soak        # the same with soak.toml: 1,000 accounts, every fault, over half an hour
 make down        # the control API stopped, then docker compose down -v
 ```
 

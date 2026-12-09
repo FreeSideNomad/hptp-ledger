@@ -42,9 +42,17 @@ fn the_three_profiles_load() {
 
     let smoke = Profile::load(profile_path("smoke")).unwrap();
     assert_eq!(smoke.stack, StackKind::Deployed);
-    assert_eq!(smoke.transits.len(), 3);
-    assert_eq!(smoke.accounts, 1000);
+    assert_eq!(smoke.transits.len(), 2);
+    assert_eq!(smoke.accounts, 100);
     assert_eq!(smoke.first_day, date(2026, 12, 31));
+    assert_eq!(smoke.faults, FaultSet::none());
+
+    let soak = Profile::load(profile_path("soak")).unwrap();
+    assert_eq!(soak.stack, StackKind::Deployed);
+    assert_eq!(soak.transits.len(), 3);
+    assert_eq!(soak.accounts, 1000);
+    assert_eq!(soak.first_day, date(2026, 12, 31));
+    assert_eq!(soak.faults, FaultSet::all());
 
     let t = Profile::load(profile_path("throughput")).unwrap();
     assert_eq!(t.transits.len(), 4);

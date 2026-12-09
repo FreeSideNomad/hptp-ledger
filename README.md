@@ -8,6 +8,18 @@ A high-throughput deposit ledger on PostgreSQL. Commands such as deposits and wi
 
 The ledger is the source of truth. Each consumer detects when it has fallen out of step with the ledger and repairs itself by reading the ledger.
 
+## Quick start
+
+To run the whole stack on a Mac, you need Docker Desktop (with Compose) and git:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FreeSideNomad/hptp-ledger/main/scripts/run-local.sh | bash
+```
+
+It clones `~/hptp-ledger` (or updates it), pulls the latest image, starts the stack and prints its URLs. It builds nothing, so you don't need Rust. To stop the stack, run `make down` in `~/hptp-ledger`.
+
+The one-liner works once the load-harness work (plan 10) is merged to `main` and the image workflow has published the new `ghcr.io/freesidenomad/hptp-ledger:latest`. [`scripts/run-local.sh`](scripts/run-local.sh) lists its settings, for example `HPTP_DIR` and `HPTP_REF`.
+
 ## Layout
 
 | Crate | Binary | What it does |
@@ -67,7 +79,8 @@ The load harness (`harness/`, binary `hptp-load`) drives the whole platform thro
 ```bash
 make up         # the stack (three Kafka brokers, Debezium, PostgreSQL, MinIO, MongoDB,
                 # the service and its consumers), then the control API on 127.0.0.1:8090
-make smoke      # preflight, then the smoke profile
+make smoke      # preflight, then the smoke profile (a few minutes, no faults)
+make soak       # the soak profile: every fault, over half an hour
 make down       # everything removed: each run needs a new stack
 ```
 
