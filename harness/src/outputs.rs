@@ -673,10 +673,31 @@ fn short(items: &[String]) -> String {
     }
 }
 
+/// How long reconciliation's `late/` files must stay unchanged once everything else is there:
+/// three of its settles in `Local` (a late arrival is read from the ledger, then written at a
+/// settle).
+pub const LATE_QUIET: Duration = Duration::from_secs(3);
+
+/// Every `late/` file reconciliation has written, by path.
+async fn late_files(recon: &dyn ObjectStore) -> Result<BTreeSet<String>, String> {
+    let listed: Vec<_> = recon
+        .list(Some(&ObjectPath::from("reports")))
+        .try_collect()
+        .await
+        .map_err(|e| format!("listing reports/: {e}"))?;
+    Ok(listed
+        .into_iter()
+        .map(|m| m.location.to_string())
+        .filter(|p| p.contains("/late/"))
+        .collect())
+}
+
 /// The drain: polls, every second and for at most `timeout`, until the read store's, the GL's
-/// and the archiver's lag is 0, `observe` has read every message, and every (transit, day) of
-/// `first..=last` has the GL's manifest, `day-end.json` and both check objects. What is still
-/// missing then, or a consumer that stopped, is a liveness finding.
+/// and the archiver's lag is 0, `observe` has read every message, every (transit, day) of
+/// `first..=last` has the GL's manifest, `day-end.json` and both check objects, and
+/// reconciliation's `late/` files (a fault's late arrivals) have not changed for
+/// [`LATE_QUIET`]. What is still missing then, or a consumer that stopped, is a liveness
+/// finding.
 pub async fn drain(
     stack: &dyn Stack,
     observer: &Observer,
@@ -691,6 +712,9 @@ pub async fn drain(
         .collect();
     let start = Instant::now();
     let mut present = BTreeSet::new();
+    let recon = stack.objects(RECON_BUCKET);
+    // the late files as last listed, and since when they are so
+    let mut late: Option<(BTreeSet<String>, Instant)> = None;
     loop {
         let stopped = stack.consumer_failures();
         if !stopped.is_empty() {
@@ -699,10 +723,24 @@ pub async fn drain(
                 .map(|s| Finding::new(Check::Liveness, format!("a consumer stopped: {s}")))
                 .collect();
         }
-        let left = missing(stack, observer, &keys, &mut present).await;
+        let mut left = missing(stack, observer, &keys, &mut present).await;
         if left.is_empty() {
-            tracing::info!("drained in {:?}", start.elapsed());
-            return vec![];
+            match late_files(recon.as_ref()).await {
+                Ok(now) => match &late {
+                    Some((then, since)) if *then == now && since.elapsed() >= LATE_QUIET => {
+                        tracing::info!("drained in {:?}", start.elapsed());
+                        return vec![];
+                    }
+                    Some((then, _)) if *then == now => left.push("the late/ files settling".into()),
+                    _ => {
+                        late = Some((now, Instant::now()));
+                        left.push("the late/ files settling".into());
+                    }
+                },
+                Err(e) => left.push(e),
+            }
+        } else {
+            late = None;
         }
         if start.elapsed() > timeout {
             return vec![Finding::new(

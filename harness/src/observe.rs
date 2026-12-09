@@ -50,7 +50,23 @@ struct Envelope {
     txn_id: Option<Uuid>,
     #[serde(default)]
     day: Option<Date>,
+    #[serde(default)]
+    late: Option<bool>,
 }
+
+/// A message of a watched account, as read: for the fault schedule's rewrite, which produces an
+/// altered copy of one with the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Raw {
+    pub key: Option<Vec<u8>>,
+    pub value: Vec<u8>,
+    pub version: i64,
+    pub event_type: String,
+    pub booking_date: Date,
+}
+
+/// The watched account's messages kept: the most recent ones.
+const WATCHED_KEPT: usize = 64;
 
 /// One account's chain as far as it has been read.
 struct Track {
@@ -104,6 +120,14 @@ pub struct Record {
     /// Every distinct copy read, the rewritten one included (V5). Grows with the run: about
     /// 60 bytes an event.
     copies: HashSet<Copy>,
+    /// (account, day) of every `day_end_failed` read: the fault schedule waits on them. Only
+    /// failed accounts have any.
+    failed: BTreeSet<(i64, Date)>,
+    /// (account, day) of every `day_closed` with `late: true` read: a repair's late closes.
+    late: BTreeSet<(i64, Date)>,
+    /// The account whose messages are kept as read ([`Record::watch`]), and those messages.
+    watched: Option<i64>,
+    raw: Vec<Raw>,
 }
 
 impl Record {
@@ -113,6 +137,11 @@ impl Record {
 
     /// One message's value, with its broker timestamp in milliseconds.
     pub fn ingest(&mut self, bytes: &[u8], timestamp: Option<i64>) {
+        self.ingest_message(None, bytes, timestamp);
+    }
+
+    /// One message: its key, its value and its broker timestamp in milliseconds.
+    pub fn ingest_message(&mut self, key: Option<&[u8]>, bytes: &[u8], timestamp: Option<i64>) {
         self.messages += 1;
         let parsed = serde_json::from_slice::<serde_json::Value>(bytes).and_then(|v| {
             let env = Envelope::deserialize(&v)?;
@@ -134,6 +163,18 @@ impl Record {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let h = hex(&digest);
         let account = env.account_id;
+        if self.watched == Some(account) {
+            if self.raw.len() == WATCHED_KEPT {
+                self.raw.remove(0);
+            }
+            self.raw.push(Raw {
+                key: key.map(<[u8]>::to_vec),
+                value: bytes.to_vec(),
+                version: env.version,
+                event_type: env.event_type.clone(),
+                booking_date: env.booking_date,
+            });
+        }
         let finding = |detail: String| {
             Finding::new(Check::V1, detail)
                 .account(account)
@@ -207,6 +248,11 @@ impl Record {
             .filter(|_| matches!(env.event_type.as_str(), "day_closed" | "day_end_failed"))
         {
             self.closed.entry(day).or_default().insert(account);
+            if env.event_type == "day_end_failed" {
+                self.failed.insert((account, day));
+            } else if env.late == Some(true) {
+                self.late.insert((account, day));
+            }
         }
         self.days.entry(env.booking_date).or_default().push(Seen {
             account,
@@ -319,6 +365,29 @@ impl Record {
     /// Every distinct copy read (V5).
     pub fn copies(&self) -> &HashSet<Copy> {
         &self.copies
+    }
+
+    /// Whether `account`'s `day_end_failed` for `day` has been read.
+    pub fn announced(&self, account: i64, day: Date) -> bool {
+        self.failed.contains(&(account, day))
+    }
+
+    /// Whether `account`'s late `day_closed` for `day` has been read.
+    pub fn closed_late(&self, account: i64, day: Date) -> bool {
+        self.late.contains(&(account, day))
+    }
+
+    /// Keep `account`'s messages as read from now on (the most recent [`WATCHED_KEPT`]).
+    pub fn watch(&mut self, account: i64) {
+        if self.watched != Some(account) {
+            self.watched = Some(account);
+            self.raw.clear();
+        }
+    }
+
+    /// The watched account's messages kept, oldest first.
+    pub fn watched(&self) -> &[Raw] {
+        &self.raw
     }
 
     /// The fault schedule's rewrite: a differing copy of this version is not a finding.
@@ -464,7 +533,7 @@ async fn read(
                 let ts = m.timestamp().to_millis();
                 let mut r = record.lock().unwrap_or_else(|p| p.into_inner());
                 match m.payload() {
-                    Some(bytes) => r.ingest(bytes, ts),
+                    Some(bytes) => r.ingest_message(m.key(), bytes, ts),
                     None => r.findings.push(Finding::new(
                         Check::V1,
                         format!("a message with no value at offset {}", m.offset()),

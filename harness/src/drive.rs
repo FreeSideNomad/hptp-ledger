@@ -5,8 +5,10 @@
 //! After the last day the driver drains (every consumer's output for every (transit, day), or
 //! a liveness finding after the profile's `drain_timeout`), reads the outputs and runs V4 to V9.
 //!
-//! Task 7 adds the fault schedule's steps and Task 8 the measurements and the control API; here
-//! [`RunControl`] has a state and a stop only, and the schedule has no fault.
+//! Each day runs the fault schedule's steps ([`crate::faults::Schedule::steps`]): the clock, the
+//! restarts with the poisoned and the corrected product, the repair on F + 2, the intake with
+//! the day's kills, the barrier and the rewrite. Task 8 adds the measurements and the control
+//! API; here [`RunControl`] has a state and a stop only.
 //!
 //! A command that is never answered, or answered otherwise than its kind must be, is a V3
 //! finding and the run goes on: the driver waits only for what was accepted.
@@ -24,13 +26,13 @@ use jiff::civil::Date;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::faults::Schedule;
+use crate::faults::{self, Failure, Kill, Member, Product, Schedule, Step, When};
 use crate::generate::{AccountPlan, Generator, Kind, Planned, Side};
 use crate::observe::{Observer, Seen};
 use crate::outputs::{self, Outputs};
 use crate::profile::{Load, Profile};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
-use crate::verify::{self, Check, Finding};
+use crate::verify::{self, Allowed, Check, Finding, Rule};
 
 /// How long a command is sent again before it counts as unanswered (spec, M4's rule: longer
 /// than a service restart).
@@ -139,6 +141,26 @@ pub enum ModelOp {
         to: Date,
         booking: Booking,
     },
+    /// The fault schedule: the account's day-end failed after its commands on `day`.
+    Flag {
+        key: Uuid,
+        day: Date,
+    },
+    /// The sweep after the midnight before `run_date` found it still flagged.
+    Announce {
+        key: Uuid,
+        run_date: Date,
+    },
+    /// An operator cancelled a parked command.
+    Cancel {
+        key: Uuid,
+        txn_id: Uuid,
+        booking: Date,
+    },
+    /// A fix cleared the flag before any announcement.
+    Clear {
+        key: Uuid,
+    },
 }
 
 fn apply(m: &mut Model, op: &ModelOp) {
@@ -157,6 +179,18 @@ fn apply(m: &mut Model, op: &ModelOp) {
         ModelOp::Roll { key, to, booking } => {
             m.roll(*key, *to, *booking);
         }
+        ModelOp::Flag { key, day } => m.flag(*key, *day),
+        ModelOp::Announce { key, run_date } => {
+            m.announce(*key, *run_date);
+        }
+        ModelOp::Cancel {
+            key,
+            txn_id,
+            booking,
+        } => {
+            m.cancel(*key, *txn_id, *booking);
+        }
+        ModelOp::Clear { key } => m.clear(*key),
     }
 }
 
@@ -244,6 +278,10 @@ pub struct RunOutcome {
     pub discarded: u64,
     /// What V4 to V9 read, when the driver keeps the events ([`Driver::keep_events`]).
     pub outputs: Option<Outputs>,
+    /// The faults applied, in order: the day, what, and how long it took.
+    pub faults: Vec<String>,
+    /// Account X's id and the version rewritten, if the rewrite was produced.
+    pub rewritten: Option<(i64, i64)>,
 }
 
 impl RunOutcome {
@@ -337,6 +375,14 @@ pub struct Driver {
     keep_log: bool,
     /// Open loop: when the next command may start.
     next_slot: tokio::sync::Mutex<Instant>,
+    /// Findings a test causes on purpose ([`Driver::allow`]), besides the schedule's.
+    allowed: Allowed,
+    /// Whether the service runs the poisoned product now.
+    poisoned: AtomicBool,
+    /// Account X's id and the version rewritten.
+    rewritten: Mutex<Option<(i64, i64)>>,
+    /// The faults applied.
+    applied: Mutex<Vec<String>>,
 }
 
 impl Driver {
@@ -348,7 +394,7 @@ impl Driver {
     ) -> Driver {
         let generator = Generator::new(&profile);
         let plans = generator.accounts();
-        let schedule = Schedule::new(&profile);
+        let schedule = Schedule::from(&profile, &generator);
         let opened = model.accounts().collect();
         Driver {
             profile,
@@ -373,7 +419,23 @@ impl Driver {
             keep_events: false,
             keep_log: false,
             next_slot: tokio::sync::Mutex::new(Instant::now()),
+            allowed: Allowed::none(),
+            poisoned: AtomicBool::new(false),
+            rewritten: Mutex::new(None),
+            applied: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Findings `allowed` marks are expected, besides the fault schedule's: what a test does on
+    /// purpose (an opening whose answers it discards, [`Allowed::unanswered_opening`]).
+    pub fn allow(mut self, allowed: Allowed) -> Driver {
+        self.allowed.extend(allowed);
+        self
+    }
+
+    /// The run's fault schedule.
+    pub fn schedule(&self) -> &Schedule {
+        &self.schedule
     }
 
     /// Every answer goes through `hook` first.
@@ -421,15 +483,22 @@ impl Driver {
         }
     }
 
+    /// Records a command for V3, under the day it is booked: its send day, or for a parked
+    /// command the day it is retried or cancelled.
     fn record(&self, sent: verify::Sent, attempts: Vec<Answer>) {
         self.sent.fetch_add(1, Ordering::SeqCst);
         if sent.status == Some(202) {
             self.accepted.fetch_add(1, Ordering::SeqCst);
         }
+        let booked = self
+            .schedule
+            .booked_on(sent.txn_id)
+            .filter(|_| sent.outcome)
+            .unwrap_or(sent.day);
         self.commands
             .lock()
             .expect("the commands")
-            .entry(sent.day)
+            .entry(booked)
             .or_default()
             .push(Command {
                 sent,
@@ -587,6 +656,10 @@ impl Driver {
         while day <= last {
             if control.stopped() {
                 stopped = true;
+                // a stop between F and F + 2 leaves the corrected product deployed
+                if self.poisoned.load(Ordering::SeqCst) {
+                    self.restart_ledger(day, Product::Corrected).await?;
+                }
                 break;
             }
             control.set_day(day);
@@ -650,7 +723,11 @@ impl Driver {
             &mut *self.skipped.lock().expect("the skipped"),
         ));
         findings.extend(self.queue_empty(&admin).await);
+        findings.extend(self.tsq_empty().await);
         findings.extend(self.observer.take_findings());
+        let rewritten = *self.rewritten.lock().expect("the rewrite");
+        let mut allowed = self.schedule.allowed();
+        allowed.extend(self.allowed.clone());
         let mut kept = None;
         if !stopped {
             // V4 to V9, over the outputs read after the drain
@@ -674,6 +751,41 @@ impl Driver {
                 };
                 findings.extend(verify::outputs(&scope, &read));
             }
+            // the one required finding: the audit finds the rewrite, once
+            match rewritten {
+                Some((id, version)) => {
+                    allowed.add(
+                        Rule::new(Check::V5)
+                            .account(id)
+                            .detail(format!("the audit: version {version} rewritten")),
+                    );
+                    let found = read
+                        .archive
+                        .audit
+                        .iter()
+                        .filter(|f| {
+                            matches!(f, archiver::audit::Finding::Rewritten { account_id, version: v, .. }
+                                if *account_id == id && *v == version)
+                        })
+                        .count();
+                    if found != 1 {
+                        findings.push(
+                            Finding::new(
+                                Check::V5,
+                                format!(
+                                    "the audit found the rewrite of version {version} {found}                                      times, expected once"
+                                ),
+                            )
+                            .account(id),
+                        );
+                    }
+                }
+                None if self.schedule.rewrite().is_some() => findings.push(Finding::new(
+                    Check::V5,
+                    "the scheduled rewrite was not produced",
+                )),
+                None => {}
+            }
             if self.keep_events {
                 kept = Some(read);
             }
@@ -686,7 +798,7 @@ impl Driver {
             .await
             .map_err(|e| DriveError::Setup(format!("pgmq.metrics: {e}")))?
             .get(0);
-        self.schedule.allowed().mark(&mut findings);
+        allowed.mark(&mut findings, &self.observer.record().ids());
         let state = if stopped {
             RunState::Stopped
         } else if findings.iter().any(|f| !f.expected) {
@@ -710,6 +822,8 @@ impl Driver {
             answered_202: self.answered_202.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
             outputs: kept,
+            faults: std::mem::take(&mut *self.applied.lock().expect("the faults")),
+            rewritten,
         })
     }
 
@@ -780,6 +894,18 @@ impl Driver {
         }
     }
 
+    /// V3's last part: the TSQ is empty at the end, every parked command retried or cancelled.
+    async fn tsq_empty(&self) -> Vec<Finding> {
+        match self.operator(reqwest::Method::GET, "/tsq", None).await {
+            Ok((200, Value::Array(items))) if items.is_empty() => vec![],
+            Ok((status, list)) => vec![Finding::new(
+                Check::V3,
+                format!("the TSQ at the end: {status} {list}"),
+            )],
+            Err(e) => vec![Finding::new(Check::V3, format!("the TSQ at the end: {e}"))],
+        }
+    }
+
     /// The ids of the accounts opened before `day` (as the observer saw them opened).
     fn opened_before(&self, day: Date) -> Vec<i64> {
         let r = self.observer.record();
@@ -791,28 +917,324 @@ impl Driver {
     }
 
     /// Rolls every opened account of the model to `day`, as the sweep and each account's first
-    /// command after midnight roll the ledger (index item 5).
+    /// command after midnight roll the ledger (index item 5). A flagged account is not rolled:
+    /// the sweep announces it (`day_end_failed`, booked on `day`).
     fn roll_model(&self, day: Date) {
-        let due: Vec<Uuid> = {
+        let due: Vec<(Uuid, bool)> = {
             let m = self.model.lock().expect("the model");
             m.accounts()
-                .filter(|k| m.state(*k).open_day < day)
+                .map(|k| (k, m.state(k)))
+                .filter(|(_, s)| s.open_day < day)
+                .map(|(k, s)| (k, s.failed_day.is_some()))
                 .collect()
         };
-        for key in due {
-            self.feed(ModelOp::Roll {
-                key,
-                to: day,
-                booking: Booking::OwnDay,
+        for (key, flagged) in due {
+            self.feed(if flagged {
+                ModelOp::Announce { key, run_date: day }
+            } else {
+                ModelOp::Roll {
+                    key,
+                    to: day,
+                    booking: Booking::OwnDay,
+                }
             });
         }
     }
 
-    /// One simulated day: the clock, the openings, the commands, the barrier.
+    /// One simulated day: the schedule's steps in order (spec, "The clock and the day barrier"
+    /// and "The order on F + 2").
     async fn day(&self, admin: &tokio_postgres::Client, day: Date) -> Result<(), DriveError> {
-        self.set_clock(admin, day).await?;
-        self.roll_model(day);
+        for step in self.schedule.steps(day) {
+            match step {
+                Step::Clock => {
+                    self.set_clock(admin, day).await?;
+                    self.roll_model(day);
+                }
+                Step::RestartLedger(product) => self.restart_ledger(day, product).await?,
+                Step::WaitAnnounced(on) => {
+                    let a = self.held(|f| &f.cohort_a);
+                    self.wait(day, "cohort A's day_end_failed", || {
+                        let r = self.observer.record();
+                        a.iter()
+                            .filter(|(_, id)| !r.announced(*id, on))
+                            .map(|(_, id)| format!("account {id}'s day_end_failed for {on}"))
+                            .collect()
+                    })
+                    .await?;
+                }
+                Step::DepositCohortB => self.deposit_cohort_b(day).await?,
+                Step::WaitLateClosed => self.repair_cohort_a(day).await?,
+                Step::RollCohortB => self.roll_cohort_b(day).await?,
+                Step::RetryParked => self.resolve_parked(day, true).await?,
+                Step::CancelParked => self.resolve_parked(day, false).await?,
+                Step::Intake(kills) => self.intake(day, &kills).await?,
+                Step::Barrier => self.barrier(day).await?,
+                Step::Rewrite => self.rewrite(day).await?,
+            }
+        }
+        Ok(())
+    }
 
+    /// The members of the failure's `cohort` the model holds, with their ledger ids.
+    fn held(&self, cohort: impl Fn(&Failure) -> &Vec<Member>) -> Vec<(Member, i64)> {
+        let Some(f) = self.schedule.failure() else {
+            return vec![];
+        };
+        cohort(f)
+            .iter()
+            .filter(|m| self.holds(m.opening_txn))
+            .filter_map(|m| self.observer.account_id(m.opening_txn).map(|id| (*m, id)))
+            .collect()
+    }
+
+    /// The service restarted gracefully with `product` (the poisoned one written into the
+    /// stack's products directory first).
+    async fn restart_ledger(&self, day: Date, product: Product) -> Result<(), DriveError> {
+        let path = match product {
+            Product::Poisoned => {
+                let dir = self.stack.products_dir();
+                faults::write_poisoned_product(&dir).map_err(DriveError::Setup)?
+            }
+            Product::Corrected => crate::stack::product_path(),
+        };
+        let started = Instant::now();
+        self.stack
+            .faults()
+            .restart_ledger(Some(&path), true)
+            .await
+            .map_err(|e| DriveError::Setup(format!("restarting the service: {e}")))?;
+        self.poisoned
+            .store(product == Product::Poisoned, Ordering::SeqCst);
+        self.wait_healthy().await?;
+        self.note(
+            day,
+            format!("the service restarted with the {product:?} product"),
+            started,
+        );
+        Ok(())
+    }
+
+    /// Step 3 on F + 2: cohort B's deposits of the threshold, before the fix; each accepted one
+    /// flags its account (the model is told), and their outcome events are awaited.
+    async fn deposit_cohort_b(&self, day: Date) -> Result<(), DriveError> {
+        let f = self.schedule.failure().expect("a failure");
+        let mut want = BTreeSet::new();
+        for (m, id) in self.held(|f| &f.cohort_b) {
+            let c = f.deposits[&m.number].clone();
+            let p = &self.plans[m.number as usize];
+            if self.command(p, id, day, &c, &HashMap::new()).await? == Some(202) {
+                self.feed(ModelOp::Flag {
+                    key: m.opening_txn,
+                    day,
+                });
+                want.insert(c.txn_id);
+            }
+        }
+        self.wait(day, "cohort B's deposits", || {
+            self.observer
+                .record()
+                .missing_outcomes(day, &want)
+                .into_iter()
+                .map(|t| format!("the outcome of {t}"))
+                .collect()
+        })
+        .await
+    }
+
+    /// Step 5 on F + 2: the fixed service's sweep rolls cohort A's F and F + 1, booked late on
+    /// F + 2; the model rolls them so.
+    async fn repair_cohort_a(&self, day: Date) -> Result<(), DriveError> {
+        let f = self.schedule.failure().expect("a failure");
+        let flagged: Vec<(Member, i64)> = {
+            let m = self.model();
+            self.held(|f| &f.cohort_a)
+                .into_iter()
+                .filter(|(a, _)| m.state(a.opening_txn).failed_day.is_some())
+                .collect()
+        };
+        let days = [f.day, f.second()];
+        self.wait(day, "cohort A's late day_closed", || {
+            let r = self.observer.record();
+            flagged
+                .iter()
+                .flat_map(|(_, id)| days.iter().map(move |d| (*id, *d)))
+                .filter(|(id, d)| !r.closed_late(*id, *d))
+                .map(|(id, d)| format!("account {id}'s late day_closed for {d}"))
+                .collect()
+        })
+        .await?;
+        for (m, _) in flagged {
+            self.feed(ModelOp::Roll {
+                key: m.opening_txn,
+                to: day,
+                booking: Booking::Late(day),
+            });
+        }
+        Ok(())
+    }
+
+    /// Sends `body` to the operator API, resending after a transport error or a `5xx` (the
+    /// service may be restarting), until another answer or [`STALL_LIMIT`].
+    async fn operator(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value), DriveError> {
+        let start = Instant::now();
+        loop {
+            let url = format!("{}{path}", self.stack.operator_url());
+            let mut req = self
+                .http
+                .request(method.clone(), url)
+                .bearer_auth(self.stack.operator_token())
+                .timeout(REQUEST_TIMEOUT);
+            if let Some(b) = &body {
+                req = req.json(b);
+            }
+            let last = match req.send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let value = r.json::<Value>().await.unwrap_or(Value::Null);
+                    if status < 500 && status != 409 {
+                        return Ok((status, value));
+                    }
+                    format!("{status} {value}")
+                }
+                Err(e) => e.to_string(),
+            };
+            if start.elapsed() > STALL_LIMIT {
+                return Err(DriveError::Setup(format!(
+                    "the operator API, {method} {path}: {last}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Step 5 on F + 2: each cohort B account rolled through the operator API, which clears
+    /// its flag (the fix recomputes its pending); nothing is booked, nothing announced.
+    async fn roll_cohort_b(&self, day: Date) -> Result<(), DriveError> {
+        for (m, id) in self.held(|f| &f.cohort_b) {
+            if self.model().state(m.opening_txn).failed_day.is_none() {
+                continue; // its deposit was not accepted
+            }
+            let (status, r) = self
+                .operator(reqwest::Method::POST, &format!("/accounts/{id}/roll"), None)
+                .await?;
+            let cleared = status == 200
+                && r["failed"].is_null()
+                && r["rolled"].as_array().is_some_and(|a| a.is_empty())
+                && r["announced_now"] == false;
+            if !cleared {
+                self.skip(
+                    Finding::new(
+                        Check::V4,
+                        format!(
+                            "cohort B: the operator's roll answered {status} {r}, expected the \
+                             account cleared with nothing rolled or announced"
+                        ),
+                    )
+                    .day(day)
+                    .account(id),
+                );
+            }
+            self.feed(ModelOp::Clear { key: m.opening_txn });
+        }
+        Ok(())
+    }
+
+    /// Step 5 on F + 2: the parked command retried (`retry`) or cancelled through the TSQ, and
+    /// its outcome awaited, booked on F + 2.
+    async fn resolve_parked(&self, day: Date, retry: bool) -> Result<(), DriveError> {
+        let f = self.schedule.failure().expect("a failure");
+        let p = if retry { &f.retried } else { &f.cancelled };
+        let txn = p.command.txn_id;
+        let accepted = self
+            .commands
+            .lock()
+            .expect("the commands")
+            .get(&day)
+            .into_iter()
+            .flatten()
+            .any(|c| c.sent.txn_id == txn && c.sent.status == Some(202));
+        if !accepted {
+            return Ok(()); // never queued: V3 reports it
+        }
+        // the entry appears once a worker has run the command and parked it
+        let mut entry = None;
+        let start = Instant::now();
+        while entry.is_none() {
+            let (status, list) = self.operator(reqwest::Method::GET, "/tsq", None).await?;
+            entry = list.as_array().and_then(|items| {
+                items
+                    .iter()
+                    .find(|i| i["message"]["txn_id"] == txn.to_string())
+                    .and_then(|i| i["id"].as_i64())
+            });
+            if entry.is_none() {
+                if start.elapsed() > STALL_LIMIT {
+                    return Err(DriveError::Stalled {
+                        day,
+                        detail: format!("{txn} is not in the TSQ ({status} {list})"),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let entry = entry.expect("found");
+        let key = p.member.opening_txn;
+        let (status, body) = if retry {
+            self.operator(reqwest::Method::POST, &format!("/tsq/{entry}/retry"), None)
+                .await?
+        } else {
+            self.operator(
+                reqwest::Method::POST,
+                &format!("/tsq/{entry}/cancel"),
+                Some(json!({ "note": "plan 10 harness: the repair's second parked command" })),
+            )
+            .await?
+        };
+        let want = if retry { 202 } else { 204 };
+        if status != want {
+            return Err(DriveError::Setup(format!(
+                "the TSQ entry {entry} of {txn}: answered {status} {body}, expected {want}"
+            )));
+        }
+        if retry {
+            self.feed(ModelOp::Post {
+                key,
+                cmd: Cmd {
+                    txn_id: txn,
+                    kind: match p.command.side {
+                        Side::Deposit => ModelKind::Deposit,
+                        Side::Withdrawal => ModelKind::Withdrawal,
+                    },
+                    amount: p.command.amount,
+                    value_date: p.command.value_date,
+                },
+                accepted: f.second(),
+                business: day,
+            });
+        } else {
+            self.feed(ModelOp::Cancel {
+                key,
+                txn_id: txn,
+                booking: day,
+            });
+        }
+        self.wait(day, "a parked command's outcome", || {
+            if self.observer.record().has_outcome(day, txn) {
+                vec![]
+            } else {
+                vec![format!("the outcome of {txn}")]
+            }
+        })
+        .await
+    }
+
+    /// The openings, then the day's commands, many accounts at once; the day's kills meanwhile.
+    async fn intake(&self, day: Date, kills: &[(Kill, When)]) -> Result<(), DriveError> {
         // openings, then the ids of those accepted, from `account_opened`
         let opening: Vec<&AccountPlan> = self.plans.iter().filter(|p| p.open_day == day).collect();
         let workers = self.workers();
@@ -854,6 +1276,12 @@ impl Driver {
                 .collect()
         })
         .await?;
+        // account X's messages are kept for its rewrite
+        if let Some((_, x)) = self.schedule.rewrite() {
+            if let Some(id) = self.observer.account_id(x.opening_txn) {
+                self.observer.record().watch(id);
+            }
+        }
 
         // each account's commands in order, many accounts at once
         let mut directed: BTreeMap<u32, Vec<Planned>> = BTreeMap::new();
@@ -877,56 +1305,118 @@ impl Driver {
                 }
                 cmds.extend(directed.remove(&p.number).unwrap_or_default());
                 cmds.extend(self.generator.day(p.number, day));
-                (p, cmds)
+                (p, self.schedule.commands(day, p.number, cmds))
             })
             .filter(|(_, cmds)| !cmds.is_empty())
             .collect();
+        let total: u64 = accounts.iter().map(|(_, c)| c.len() as u64).sum();
+        let flagged: HashMap<u32, Uuid> = self
+            .schedule
+            .flagged_after(day)
+            .into_iter()
+            .map(|(m, txn)| (m.number, txn))
+            .collect();
+        let base = self.sent.load(Ordering::SeqCst);
+        let done = AtomicBool::new(false);
         let failed = Mutex::new(None);
-        futures::stream::iter(accounts)
-            .for_each_concurrent(workers, |(p, cmds)| {
-                let failed = &failed;
-                async move {
-                    let id = self
-                        .observer
-                        .account_id(p.opening_txn)
-                        .filter(|_| self.holds(p.opening_txn));
-                    let Some(id) = id else {
-                        // its opening is a V3 finding of its own
-                        self.skip(
-                            Finding::new(
-                                Check::V3,
-                                format!(
-                                    "{} commands for account number {} not sent: its opening \
-                                     {} was not accepted",
-                                    cmds.len(),
-                                    p.number,
-                                    p.opening_txn
-                                ),
-                            )
-                            .day(day),
-                        );
-                        return;
-                    };
-                    let mut answered: HashMap<Uuid, Option<u16>> = HashMap::new();
-                    for c in &cmds {
-                        match self.command(p, id, day, c, &answered).await {
-                            Ok(status) => {
-                                answered.entry(c.txn_id).or_insert(status);
+        let send = async {
+            futures::stream::iter(accounts)
+                .for_each_concurrent(workers, |(p, cmds)| {
+                    let (failed, flagged) = (&failed, &flagged);
+                    async move {
+                        let id = self
+                            .observer
+                            .account_id(p.opening_txn)
+                            .filter(|_| self.holds(p.opening_txn));
+                        let Some(id) = id else {
+                            // its opening is a V3 finding of its own
+                            self.skip(
+                                Finding::new(
+                                    Check::V3,
+                                    format!(
+                                        "{} commands for account number {} not sent: its \
+                                         opening {} was not accepted",
+                                        cmds.len(),
+                                        p.number,
+                                        p.opening_txn
+                                    ),
+                                )
+                                .day(day),
+                            );
+                            return;
+                        };
+                        let mut answered: HashMap<Uuid, Option<u16>> = HashMap::new();
+                        for c in &cmds {
+                            match self.command(p, id, day, c, &answered).await {
+                                Ok(status) => {
+                                    answered.entry(c.txn_id).or_insert(status);
+                                }
+                                Err(e) => {
+                                    *failed.lock().expect("the failure") = Some(e);
+                                    return;
+                                }
                             }
-                            Err(e) => {
-                                *failed.lock().expect("the failure") = Some(e);
-                                return;
+                        }
+                        // the threshold deposit flags the account (the fault schedule)
+                        if let Some(txn) = flagged.get(&p.number) {
+                            if answered.get(txn).copied().flatten() == Some(202) {
+                                self.feed(ModelOp::Flag {
+                                    key: p.opening_txn,
+                                    day,
+                                });
                             }
                         }
                     }
+                })
+                .await;
+            done.store(true, Ordering::SeqCst);
+        };
+        let kill = async {
+            for (k, when) in kills {
+                match when {
+                    When::Halfway => {
+                        while !done.load(Ordering::SeqCst)
+                            && self.sent.load(Ordering::SeqCst) - base < total / 2
+                        {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    When::Closes => {
+                        let want = self.opened_before(day);
+                        let before = day.yesterday().expect("a day after the first");
+                        self.wait(day, "the closes before a kill", || {
+                            self.observer
+                                .record()
+                                .missing_closed(before, &want)
+                                .into_iter()
+                                .map(|a| format!("account {a}'s close of {before}"))
+                                .collect()
+                        })
+                        .await?;
+                    }
                 }
-            })
-            .await;
+                let started = Instant::now();
+                let faults = self.stack.faults();
+                let r = match k {
+                    Kill::Ledger => faults.restart_ledger(None, false).await,
+                    Kill::Connect => faults.restart_connect().await,
+                    Kill::Consumer(name) => faults.restart_consumer(name).await,
+                };
+                r.map_err(|e| DriveError::Setup(format!("{k:?}: {e}")))?;
+                self.note(day, format!("{k:?} killed and started ({when:?})"), started);
+            }
+            Ok::<(), DriveError>(())
+        };
+        let ((), killed) = tokio::join!(send, kill);
         if let Some(e) = failed.into_inner().expect("the failure") {
             return Err(e);
         }
+        killed
+    }
 
-        // the barrier: every accepted command's outcome, and every account's previous day closed
+    /// The barrier: every accepted command's outcome (the parked ones on the day they are
+    /// resolved), and every account's previous day closed or announced failed.
+    async fn barrier(&self, day: Date) -> Result<(), DriveError> {
         let parked = self.schedule.parked(day);
         let want_outcomes: BTreeSet<Uuid> = self
             .commands
@@ -956,6 +1446,66 @@ impl Driver {
             missing
         })
         .await
+    }
+
+    /// After the barrier: a copy of one of account X's posting events, with the same key and
+    /// version and another amount, produced onto `events` (spec, the rewritten event).
+    async fn rewrite(&self, day: Date) -> Result<(), DriveError> {
+        let (_, x) = self.schedule.rewrite().expect("a rewrite");
+        let Some(id) = self.observer.account_id(x.opening_txn) else {
+            self.skip(Finding::new(
+                Check::V5,
+                format!("the rewrite: account number {} was never opened", x.number),
+            ));
+            return Ok(());
+        };
+        let raw = self
+            .observer
+            .record()
+            .watched()
+            .iter()
+            .rev()
+            .find(|r| matches!(r.event_type.as_str(), "deposited" | "withdrawn"))
+            .cloned();
+        let Some(raw) = raw else {
+            self.skip(
+                Finding::new(
+                    Check::V5,
+                    "the rewrite: no posting event of account X was read",
+                )
+                .account(id),
+            );
+            return Ok(());
+        };
+        let altered = rewritten(&raw.value).map_err(DriveError::Setup)?;
+        self.observer.record().allow_rewrite(id, raw.version);
+        let key = raw
+            .key
+            .clone()
+            .unwrap_or_else(|| id.to_string().into_bytes());
+        let started = Instant::now();
+        self.stack
+            .faults()
+            .produce_raw(&key, &altered)
+            .await
+            .map_err(|e| DriveError::Setup(format!("the rewrite: {e}")))?;
+        *self.rewritten.lock().expect("the rewrite") = Some((id, raw.version));
+        self.note(
+            day,
+            format!(
+                "account {id}'s version {} ({}, booked {}) rewritten",
+                raw.version, raw.event_type, raw.booking_date
+            ),
+            started,
+        );
+        Ok(())
+    }
+
+    /// A fault applied: what, when, and how long it took.
+    fn note(&self, day: Date, what: String, started: Instant) {
+        let line = format!("{day}: {what} in {:?}", started.elapsed());
+        tracing::info!("{line}");
+        self.applied.lock().expect("the faults").push(line);
     }
 
     fn workers(&self) -> usize {
@@ -1060,7 +1610,8 @@ impl Driver {
             | Kind::CertainOverdraft => {
                 let path = format!("/accounts/{id}/{side}");
                 let (status, attempts) = self.send(&path, &body, c.txn_id).await;
-                if status == Some(202) {
+                // a parked command is fed to the model when it is retried
+                if status == Some(202) && self.schedule.booked_on(c.txn_id).is_none() {
                     self.feed(ModelOp::Post {
                         key: p.opening_txn,
                         cmd: Cmd {
@@ -1087,4 +1638,18 @@ impl Driver {
         };
         Ok(status)
     }
+}
+
+/// An event's bytes with its `amount` 1.00 more: the rewrite's altered copy, the same account,
+/// version and key.
+fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
+    let mut e: Value =
+        serde_json::from_slice(value).map_err(|e| format!("the rewrite's original: {e}"))?;
+    let amount: rust_decimal::Decimal = e["amount"]
+        .as_str()
+        .ok_or("the rewrite's original has no amount")?
+        .parse()
+        .map_err(|e| format!("the rewrite's original amount: {e}"))?;
+    e["amount"] = Value::String((amount + rust_decimal::Decimal::ONE).to_string());
+    serde_json::to_vec(&e).map_err(|e| e.to_string())
 }

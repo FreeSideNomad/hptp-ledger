@@ -6,20 +6,20 @@
 //! with the read store, the GL, the archiver and reconciliation; the checks after it reuse what
 //! the run read. The second stack runs the `ci` profile with its faults turned off.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use harness::drive::{self, AnswerHook, Driver, RunControl, RunOutcome, RunState};
-use harness::generate::{AccountPlan, Generator};
+use harness::generate::Generator;
 use harness::observe::Observer;
 use harness::outputs::Outputs;
 use harness::profile::{FaultSet, Profile};
 use harness::stack::Stack;
 use harness::stack::local::Local;
-use harness::verify::{self, Check, Finding, Scope, Truth};
+use harness::verify::{self, Allowed, Check, Finding, Scope, Truth};
 use harness_model::Model;
 use jiff::ToSpan;
 use jiff::civil::Date;
@@ -72,35 +72,17 @@ impl AnswerHook for Hook {
 
 /// The ghost: a first-day account whose opening answers are all discarded. The ledger and every
 /// consumer hold it; the model never does.
-struct Ghost<'a> {
-    plan: &'a AccountPlan,
+struct Ghost {
     id: i64,
+    allowed: Allowed,
+    ids: BTreeMap<Uuid, i64>,
 }
 
-impl Ghost<'_> {
-    /// The findings the ghost must cause, and only these: V2 and V3 as in `local.rs`, and V4's
-    /// one finding that the ledger holds an account the model never opened. V6 to V9 hold the
-    /// consumers to the ledger's record of it, so it causes nothing there.
+impl Ghost {
+    /// The findings the ghost must cause, and only these: what the driver's allowed list for an
+    /// unanswered opening marks expected ([`Allowed::unanswered_opening`]).
     fn caused(&self, f: &Finding) -> bool {
-        let txn = self.plan.opening_txn.to_string();
-        match f.check {
-            Check::V3 => {
-                f.detail.starts_with(&txn)
-                    || f.detail
-                        .contains(&format!("for account number {} not sent", self.plan.number))
-            }
-            Check::V2 => {
-                f.account == Some(self.id)
-                    && f.detail
-                        .starts_with("events for an account the model never opened")
-            }
-            Check::V4 => {
-                f.account == Some(self.id)
-                    && f.detail
-                        .starts_with("the ledger holds an account the model never opened")
-            }
-            _ => false,
-        }
+        self.allowed.allows(f, &self.ids)
     }
 }
 
@@ -149,6 +131,10 @@ async fn every_consumer_in_the_local_stack() {
             ghost: ghost_plan.opening_txn,
             done: AtomicBool::new(false),
         }))
+        .allow(Allowed::unanswered_opening(
+            ghost_plan.number,
+            ghost_plan.opening_txn,
+        ))
         .with_resend_limit(RESEND_LIMIT)
         .keep_events();
         let control = RunControl::new();
@@ -156,8 +142,9 @@ async fn every_consumer_in_the_local_stack() {
         let outcome = driver.run(&control).await.unwrap();
         eprintln!("run, drain and checks took {:?}", ran.elapsed());
         let ghost = Ghost {
-            plan: ghost_plan,
             id: outcome.ids[&ghost_plan.opening_txn],
+            allowed: Allowed::unanswered_opening(ghost_plan.number, ghost_plan.opening_txn),
+            ids: outcome.ids.clone(),
         };
 
         a_short_run_is_consistent_everywhere(&profile, &outcome, &ghost);
@@ -186,7 +173,18 @@ fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome,
             "the ghost causes a {check:?} finding"
         );
     }
-    assert_eq!(outcome.state, RunState::Failed, "the ghost's findings");
+    // each of the ghost's findings on the allowed list, so the run passes
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .all(|f| f.expected == ghost.caused(f))
+    );
+    assert_eq!(
+        outcome.state,
+        RunState::Passed,
+        "the ghost's findings are expected"
+    );
     assert!(outcome.last_closed);
 
     let out = outcome.outputs.as_ref().expect("the outputs read");

@@ -98,15 +98,82 @@ impl fmt::Display for Finding {
     }
 }
 
-/// The findings the fault schedule makes right (spec, "Expected findings"). Task 7 fills it from
-/// the schedule; with no faults it allows nothing.
+/// Whose findings a [`Rule`] allows: a ledger account id, or the account opened by a `txn_id`
+/// (resolved when the findings are marked, as the ids are known only once observed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Id(i64),
+    OpenedBy(Uuid),
+}
+
+/// One kind of finding the run makes right: its check, and optionally its account, its days
+/// and a text its detail contains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub check: Check,
+    pub account: Option<Who>,
+    pub days: Option<BTreeSet<Date>>,
+    pub detail: Option<String>,
+}
+
+impl Rule {
+    pub fn new(check: Check) -> Rule {
+        Rule {
+            check,
+            account: None,
+            days: None,
+            detail: None,
+        }
+    }
+
+    pub fn account(mut self, id: i64) -> Rule {
+        self.account = Some(Who::Id(id));
+        self
+    }
+
+    pub fn opened_by(mut self, txn_id: Uuid) -> Rule {
+        self.account = Some(Who::OpenedBy(txn_id));
+        self
+    }
+
+    pub fn on(mut self, days: impl IntoIterator<Item = Date>) -> Rule {
+        self.days = Some(days.into_iter().collect());
+        self
+    }
+
+    /// The finding's detail contains `text`.
+    pub fn detail(mut self, text: impl Into<String>) -> Rule {
+        self.detail = Some(text.into());
+        self
+    }
+
+    fn allows(&self, f: &Finding, ids: &BTreeMap<Uuid, i64>) -> bool {
+        if f.check != self.check {
+            return false;
+        }
+        let account = match self.account {
+            None => true,
+            Some(Who::Id(id)) => f.account == Some(id),
+            Some(Who::OpenedBy(txn)) => ids.get(&txn).is_some_and(|id| f.account == Some(*id)),
+        };
+        let day = self
+            .days
+            .as_ref()
+            .is_none_or(|days| f.day.is_some_and(|d| days.contains(&d)));
+        let detail = self
+            .detail
+            .as_ref()
+            .is_none_or(|t| f.detail.contains(t.as_str()));
+        account && day && detail
+    }
+}
+
+/// The findings the run makes right (spec, "Expected findings"): the fault schedule's
+/// ([`crate::faults::Schedule::allowed`]), and any a test adds for what it does on purpose
+/// ([`Allowed::unanswered_opening`]). With no faults it allows nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Allowed {
-    /// (check, account) pairs allowed on any day.
-    pub accounts: BTreeSet<(Check, i64)>,
-    /// (check, account, day): allowed on that day only (cohort A in a failed list on F and
-    /// F + 1).
-    pub account_days: BTreeSet<(Check, i64, Date)>,
+    pub rules: Vec<Rule>,
 }
 
 impl Allowed {
@@ -114,18 +181,43 @@ impl Allowed {
         Allowed::default()
     }
 
-    pub fn allows(&self, f: &Finding) -> bool {
-        f.account.is_some_and(|a| {
-            self.accounts.contains(&(f.check, a))
-                || f.day
-                    .is_some_and(|d| self.account_days.contains(&(f.check, a, d)))
-        })
+    pub fn add(&mut self, rule: Rule) {
+        self.rules.push(rule);
+    }
+
+    pub fn extend(&mut self, other: Allowed) {
+        self.rules.extend(other.rules);
+    }
+
+    /// An account whose opening was sent and never answered (every answer lost on the way
+    /// back): the ledger opens it, the model never does. Its findings, and only these: V3, its
+    /// opening never answered and its outcome event unexpected, and its commands not sent; V2,
+    /// the ledger's events for an account the model never opened; V4, the ledger holds it. V6 to
+    /// V9 hold the consumers to the ledger's record of it, so it causes nothing there.
+    pub fn unanswered_opening(number: u32, opening_txn: Uuid) -> Allowed {
+        Allowed {
+            rules: vec![
+                Rule::new(Check::V3).detail(opening_txn.to_string()),
+                Rule::new(Check::V3).detail(format!("for account number {number} not sent")),
+                Rule::new(Check::V2)
+                    .opened_by(opening_txn)
+                    .detail("events for an account the model never opened"),
+                Rule::new(Check::V4)
+                    .opened_by(opening_txn)
+                    .detail("the ledger holds an account the model never opened"),
+            ],
+        }
+    }
+
+    /// Whether a rule allows `f`; `ids` maps opening `txn_id`s to the ledger's ids.
+    pub fn allows(&self, f: &Finding, ids: &BTreeMap<Uuid, i64>) -> bool {
+        self.rules.iter().any(|r| r.allows(f, ids))
     }
 
     /// Marks each finding the list allows as expected.
-    pub fn mark(&self, findings: &mut [Finding]) {
+    pub fn mark(&self, findings: &mut [Finding], ids: &BTreeMap<Uuid, i64>) {
         for f in findings {
-            f.expected = self.allows(f);
+            f.expected = self.allows(f, ids);
         }
     }
 }

@@ -64,6 +64,10 @@ pub trait Stack: Send + Sync {
     /// Kafka's bootstrap servers.
     fn brokers(&self) -> String;
     fn objects(&self, bucket: &str) -> Arc<dyn ObjectStore>;
+    /// Where the harness writes a product the service is restarted with (the poisoned one):
+    /// `Local`'s temporary directory, which its service task reads; `Deployed`'s
+    /// `deploy/stack/products/`, mounted into the service's container.
+    fn products_dir(&self) -> PathBuf;
     fn mongo(&self) -> MongoUris;
     /// The consumers that have stopped, each with why: a stopped consumer never catches up, so
     /// the drain reports it rather than wait.

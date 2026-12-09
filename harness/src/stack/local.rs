@@ -96,6 +96,8 @@ pub struct Local {
     minio_endpoint: String,
     mongo: MongoUris,
     first_day: Date,
+    /// The products the service may be restarted with (the poisoned one), removed on drop.
+    products: PathBuf,
     urls: RwLock<Urls>,
     service: Mutex<Service>,
     consumers: std::sync::Mutex<BTreeMap<&'static str, Running>>,
@@ -115,6 +117,7 @@ impl Drop for Local {
         for r in consumers.values() {
             r.task.abort();
         }
+        let _ = std::fs::remove_dir_all(&self.products);
     }
 }
 
@@ -634,6 +637,7 @@ impl Local {
 
         let product = product_path();
         let (service, urls) = spawn_service(&admin_db_url, &product).await;
+        let products = std::env::temp_dir().join(format!("{net}-products"));
         let local = Local {
             net,
             admin_db_url,
@@ -644,6 +648,7 @@ impl Local {
             minio_endpoint,
             mongo: mongo_uris,
             first_day: profile.first_day,
+            products,
             urls: RwLock::new(urls),
             service: Mutex::new(service),
             consumers: std::sync::Mutex::new(BTreeMap::new()),
@@ -845,6 +850,10 @@ impl Stack for Local {
 
     fn mongo(&self) -> MongoUris {
         self.mongo.clone()
+    }
+
+    fn products_dir(&self) -> PathBuf {
+        self.products.clone()
     }
 
     fn consumer_failures(&self) -> Vec<String> {
