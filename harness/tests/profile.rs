@@ -69,6 +69,18 @@ fn the_three_profiles_load() {
     assert_eq!(t.drain_timeout.as_secs(), 3600);
     assert_eq!(t.postings_sample, 0.01);
     assert_eq!(smoke.postings_sample, 1.0);
+
+    // plan 11's baseline: one full-volume day, about 100,000 commands
+    let b = Profile::load(profile_path("baseline")).unwrap();
+    assert_eq!(b.stack, StackKind::Deployed);
+    assert_eq!(b.transits.len(), 4);
+    assert_eq!(b.accounts, 5000);
+    assert_eq!(b.faults, FaultSet::none());
+    assert_eq!(
+        b.full_volume_days.unwrap(),
+        vec![date(2027, 1, 1)..date(2027, 1, 2)]
+    );
+    assert_eq!(b.drain_timeout.as_secs(), 1800);
 }
 
 #[test]

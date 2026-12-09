@@ -1,0 +1,42 @@
+# Deployed stack, run by hand (plan 11): the steady-state rate of the ledger's worker shapes,
+# fixed length. Each run overrides `workers` and `worker_containers` (POST /runs with
+# "overrides") and drives the one full-volume day long enough to read a rate; the shapes are
+# compared on published/s, worker busy time and the database's time. Small enough that opening
+# the accounts is a short warm-up and a run ends, drained and verified, in about 20 minutes.
+name = "baseline"
+stack = "deployed"
+seed = 20261233
+accounts = 5000
+later_share = 0.05
+commands_per_day = 20
+first_day = "2026-12-31"
+last_day = "2027-01-02"
+faults = "none"
+drain_timeout_secs = 1800
+# V4 and V6 compare the postings of a seeded 1% of the accounts (positions: all of them)
+postings_sample = 0.01
+
+# about 100,000 commands, all on 1 January; the other days only roll every account
+full_volume_days = [
+    { from = "2027-01-01", to = "2027-01-01" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+[load]
+kind = "closed"
+c = 256

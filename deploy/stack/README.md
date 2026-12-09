@@ -106,3 +106,14 @@ The harness applies the profile's faults with `docker compose kill <service>` (o
 |---|---|---|---|---|---|---|
 | `20261209T223008Z-smoke` | `make up`, `make smoke` | 287 | 22.4 ms | 1146 ms | 0.98 s | 191 s |
 | `20261209T223547Z-smoke` | a fresh clone through `scripts/run-local.sh` (`HPTP_SMOKE=1`) | 282 | 12.6 ms | 973 ms | 0.98 s | 225 s |
+
+**Plan 11 baseline: the worker shapes (2026-12-09).** Profile `harness/profiles/baseline.toml` (5,000 accounts, one full-volume day of about 110,000 commands, closed load c = 256), each run on a fresh `make metrics` stack (the metrics profile on), image 1a25318, 10 CPUs and 20.9 GB in Docker. The day's intake lasted 91–270 s, so each window is that intake (not 5 minutes). Busy is `rate(hptp_worker_handle_seconds_sum)` per container, in workers' worth.
+
+| Shape (containers × workers) | Published/s median / p5 | Accept p99 | Publish p99 | Worker busy | `read_grouped_head` share | Postgres CPU mean / peak | Outcome |
+|---|---|---|---|---|---|---|---|
+| B1: 1 × 4 | 272 / 208 (Prometheus) | 399 ms | n/a | 1.0 of 4 | 49.0 % (7.1 ms/call) | 297 % / 442 % | failed liveness: queue to 78k; a conflict waited over 120 s behind it |
+| B2: 2 × 4 | 668.5 / 196 | 1,264 ms | 13,533 ms | 2.0 + 2.0 of 8 | 46.0 % (1.9 ms) | 291 % / 390 % | passed; queue to 7.6k |
+| B4: 4 × 4 | 840 / 322 | 684 ms | 1,400 ms | 1.2 each, 4.7 of 16 | 45.4 % (1.6 ms) | 312 % / 342 % | passed; queue under 200 |
+| C16: 1 × 16 | 841.5 / 297 | 841 ms | 1,532 ms | 7.0 of 16 | 46.1 % (1.6 ms) | 322 % / 403 % | passed (drained, verified, 0 findings) |
+
+One container of 4 workers is worker-bound (about 270/s while accept runs at about 1,300/s); two containers reach about 650/s; at 16 workers, in four containers or one, the run is bound by accept (the single `api` at about 285 ms p50 under c = 256, near 850/s) and the workers are mostly idle, so this load cannot separate process from database. One process of 16 spends about 50 % more handle time per command than four of 4 (8.9 vs 6.0 ms). pgmq's `read_grouped_head` is 45–49 % of database time in every shape and its cost grows with queue depth (7.1 ms per call at B1's backlog, 1.6 ms when shallow); Postgres used about 3 of 10 cores. B1's failure is the harness's 120 s stall limit on a single missing outcome, not the ledger. Full figures: the research repo's plan 11 baseline results.
