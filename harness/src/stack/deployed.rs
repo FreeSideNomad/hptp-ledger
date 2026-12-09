@@ -256,9 +256,14 @@ impl Deployed {
 
     fn compose_command(&self) -> tokio::process::Command {
         let s = self.ledger_settings();
-        let file_set = std::env::var_os("COMPOSE_FILE").is_some_and(|f| !f.is_empty());
+        let file = std::env::var_os("COMPOSE_FILE");
+        let (args, honoured) = compose_args(&self.dir, file.as_deref());
         let mut c = tokio::process::Command::new("docker");
-        c.args(compose_args(&self.dir, file_set))
+        if !honoured {
+            // not this stack's (a user's shell, another project): none of it applies
+            c.env_remove("COMPOSE_FILE").env_remove("COMPOSE_PROFILES");
+        }
+        c.args(args)
             .env("PRODUCT_PATH", &s.product)
             .env("WORKERS", s.workers.to_string())
             .stdin(Stdio::null());
@@ -732,49 +737,87 @@ impl Faults for Deployed {
     }
 }
 
-/// `docker compose`'s first arguments: `-f compose.yaml` unless `COMPOSE_FILE` is set (the
-/// `metrics` override sets it, with `COMPOSE_PROFILES`, in the `load` container, so a fault's
-/// restart and `POST /stack/reset` keep the metrics on), and the stack's directory as the
-/// project's.
-fn compose_args(dir: &Path, compose_file_set: bool) -> Vec<std::ffi::OsString> {
+/// `docker compose`'s first arguments, and whether `compose_file` (`COMPOSE_FILE`) is honoured:
+/// it is when its first entry is the stack's own `compose.yaml` (the `metrics` override sets it,
+/// with `COMPOSE_PROFILES`, in the `load` container, so a fault's restart and `POST /stack/reset`
+/// keep the metrics on), and then no `-f` is given. Otherwise `-f compose.yaml`: a
+/// `COMPOSE_FILE` for another project never gets this stack's `down -v`. The stack's directory
+/// is the project's either way.
+fn compose_args(
+    dir: &Path,
+    compose_file: Option<&std::ffi::OsStr>,
+) -> (Vec<std::ffi::OsString>, bool) {
+    let own = dir.join("compose.yaml");
+    let honoured = compose_file
+        .and_then(|f| f.to_str())
+        .and_then(|f| f.split(':').next())
+        .is_some_and(|first| Path::new(first) == own);
     let mut a = vec!["compose".into()];
-    if !compose_file_set {
+    if !honoured {
         a.push("-f".into());
         a.push(dir.join("compose.yaml").into_os_string());
     }
     a.push("--project-directory".into());
     a.push(dir.as_os_str().to_owned());
-    a
+    (a, honoured)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// With `COMPOSE_FILE` set (the `metrics` override sets it in `load`), compose's own file
-    /// list is used: no `-f`, the project directory kept.
+    /// With `COMPOSE_FILE` naming the stack's own compose.yaml first (the `metrics` override
+    /// sets it in `load`), compose's own file list is used: no `-f`, the project directory
+    /// kept. Unset, empty, or another project's (a user's shell): `-f compose.yaml`, and the
+    /// variable is not passed on.
     #[test]
-    fn compose_names_its_file_unless_compose_file_is_set() {
+    fn compose_names_its_file_unless_compose_file_is_the_stacks() {
         let dir = Path::new("/repo/deploy/stack");
-        let args = |set| {
-            compose_args(dir, set)
+        let args = |file: Option<&str>| {
+            let (args, honoured) = compose_args(dir, file.map(std::ffi::OsStr::new));
+            let args = args
                 .into_iter()
                 .map(|a| a.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (args, honoured)
         };
+        let own = |honoured| {
+            (
+                vec![
+                    "compose".to_string(),
+                    "-f".into(),
+                    "/repo/deploy/stack/compose.yaml".into(),
+                    "--project-directory".into(),
+                    "/repo/deploy/stack".into(),
+                ],
+                honoured,
+            )
+        };
+        assert_eq!(args(None), own(false));
+        assert_eq!(args(Some("")), own(false));
+        // another project's files: ignored, so a reset cannot `down -v` that project
+        assert_eq!(args(Some("/elsewhere/compose.yaml")), own(false));
         assert_eq!(
-            args(false),
-            [
-                "compose",
-                "-f",
-                "/repo/deploy/stack/compose.yaml",
-                "--project-directory",
-                "/repo/deploy/stack"
-            ]
+            args(Some(
+                "/elsewhere/compose.yaml:/repo/deploy/stack/compose.yaml"
+            )),
+            own(false)
         );
+        // the stack's own, alone or with the metrics override
+        let honoured = (
+            vec![
+                "compose".to_string(),
+                "--project-directory".into(),
+                "/repo/deploy/stack".into(),
+            ],
+            true,
+        );
+        assert_eq!(args(Some("/repo/deploy/stack/compose.yaml")), honoured);
         assert_eq!(
-            args(true),
-            ["compose", "--project-directory", "/repo/deploy/stack"]
+            args(Some(
+                "/repo/deploy/stack/compose.yaml:/repo/deploy/stack/metrics.compose.yaml"
+            )),
+            honoured
         );
     }
 
