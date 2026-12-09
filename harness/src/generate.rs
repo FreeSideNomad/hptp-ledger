@@ -116,7 +116,7 @@ pub struct Generator {
     first_day: Date,
     last_day: Date,
     command_days: u32,
-    full_volume: Option<Vec<std::ops::Range<Date>>>,
+    profile: Profile,
     plans: Vec<AccountPlan>,
     reserved: HashSet<u32>,
     directed: BTreeMap<Date, Vec<Directed>>,
@@ -173,18 +173,16 @@ impl Generator {
             });
         }
 
-        let has = |d: Date| match &profile.full_volume_days {
-            None => true,
-            Some(r) => r.iter().any(|r| r.contains(&d)),
-        };
-        let command_days = day_range(first, last).filter(|d| has(*d)).count() as u32;
+        let command_days = day_range(first, last)
+            .filter(|d| profile.has_commands(*d))
+            .count() as u32;
 
         // The directed cases.
         let mut directed: BTreeMap<Date, Vec<Directed>> = BTreeMap::new();
         let mut reserved = HashSet::new();
 
         // negative back-valued withdrawals: the day after each month-end, and mid-month
-        // (the 15th) when the days around it allow, on days that carry commands
+        // (the 15th) when the days around it allow, whether or not the day carries random commands
         let mut negative_days: Vec<(Date, Date)> = Vec::new(); // (day, value date)
         let mut months: Vec<Date> = Vec::new();
         for d in day_range(first, last) {
@@ -196,13 +194,13 @@ impl Generator {
         let mut cases: Vec<(Date, Date)> = Vec::new();
         for m in &month_ends {
             let day = *m + 1.day();
-            if day <= last && has(day) {
+            if day <= last {
                 cases.push((day, *m));
             }
         }
         for m in &months {
             let day = m.with().day(15).build().expect("the 15th exists");
-            if day - 2.days() >= first && day <= last && has(day) {
+            if day - 2.days() >= first && day <= last {
                 cases.push((day, day - 2.days()));
             }
         }
@@ -244,7 +242,7 @@ impl Generator {
         for m in month_ends.iter().filter(|m| **m < last) {
             for k in 1..=3 {
                 let day = *m + k.days();
-                if day > last || !has(day) {
+                if day > last {
                     continue;
                 }
                 let mut rng = stream(seed, TAG_DIRECTED, day_key(day), u64::MAX);
@@ -282,7 +280,7 @@ impl Generator {
             first_day: first,
             last_day: last,
             command_days,
-            full_volume: profile.full_volume_days.clone(),
+            profile: profile.clone(),
             plans,
             reserved,
             directed,
@@ -295,10 +293,7 @@ impl Generator {
 
     /// Does `day` carry the random mix?
     pub fn has_commands(&self, day: Date) -> bool {
-        match &self.full_volume {
-            None => true,
-            Some(r) => r.iter().any(|r| r.contains(&day)),
-        }
+        self.profile.has_commands(day)
     }
 
     /// Is the account kept out of the random mix (a directed negative-day account)?

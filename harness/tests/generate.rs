@@ -188,7 +188,10 @@ fn back_valued_and_out_of_window_value_dates_are_what_the_spec_says() {
             }
         }
     }
-    let _ = (back, oow);
+    assert!(
+        back > 0 && oow > 0,
+        "saw {back} back-valued, {oow} out-of-window"
+    );
 }
 
 #[test]
@@ -336,7 +339,7 @@ fn directed_cases_are_placed_after_each_month_end_and_before_it() {
                 .collect();
             let want: Vec<Date> = (1..=3)
                 .map(|k| m.checked_add(k.days()).unwrap())
-                .filter(|d| *d <= p.last_day && p.has_commands(*d))
+                .filter(|d| *d <= p.last_day)
                 .collect();
             assert_eq!(backdated, want, "{name}: back-dated deposits after {m}");
         }
@@ -379,9 +382,17 @@ fn days_without_commands_in_the_throughput_profile_have_none() {
             any |= !g.day(a, d).is_empty();
         }
         assert_eq!(any, in_volume, "{d}");
-        if !in_volume {
-            assert!(g.directed(d).iter().all(|x| x.commands.is_empty()), "{d}");
-        }
+    }
+    // directed cases are placed on their spec days, gap days included
+    let gap_directed = |d| {
+        g.directed(d)
+            .iter()
+            .any(|x| x.case != Case::OpenedBeforeMonthEnd && !x.commands.is_empty())
+    };
+    for d in [(2027, 1, 3), (2027, 1, 15)] {
+        let d = jiff::civil::date(d.0, d.1, d.2);
+        assert!(!p.has_commands(d));
+        assert!(gap_directed(d), "{d} is a gap day with a directed case");
     }
 }
 
