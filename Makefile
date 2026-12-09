@@ -11,11 +11,16 @@
 # The ledger's product: a caller's PRODUCT_PATH never leaks into the stack; give
 # STACK_PRODUCT_PATH (a path inside the container) to start it with another product.
 STACK_PRODUCT_PATH = /app/products/everyday_savings.v2.json
-# HPTP_REPO_DIR: the clone, mounted at this same path in the `load` container
-COMPOSE = env PRODUCT_PATH=$(STACK_PRODUCT_PATH) HPTP_REPO_DIR=$(CURDIR) docker compose -f deploy/stack/compose.yaml
+# HPTP_REPO_DIR: the clone, mounted at this same path in the `load` container. The clone's HEAD
+# goes to the image build (GIT_SHA, baked in as HPTP_IMAGE_COMMIT) and to the load containers
+# (HPTP_CLONE_COMMIT): each run records both.
+CLONE_COMMIT = $$(git rev-parse HEAD 2>/dev/null || echo unknown)
+COMPOSE = env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
+	GIT_SHA="$(CLONE_COMMIT)" HPTP_CLONE_COMMIT="$(CLONE_COMMIT)" \
+	docker compose -f deploy/stack/compose.yaml
 # hptp-load in a one-off container of the `load` service: on the stack's network, the clone
 # and the Docker socket mounted, runs written to the clone's runs/
-IMAGE_LOAD = $(COMPOSE) --profile load run --rm --no-deps --entrypoint hptp-load load
+IMAGE_LOAD = $(COMPOSE) --profile load run --rm --no-deps -T --entrypoint hptp-load load
 # HOST_LOAD=1: hptp-load (serve, preflight, run) on this machine, built with cargo
 HOST_LOAD =
 HOST_LOAD_BIN = target/release/hptp-load
@@ -33,6 +38,7 @@ help:
 	@echo "                http://$(SERVE_ADDR)); builds the image only when"
 	@echo "                ../transaction-rules-0.2 exists, else uses the pulled image"
 	@echo "make down       docker compose --profile load down -v: the stack and load removed"
+	@echo "                (always stop with make down: a plain compose down leaves load running)"
 	@echo "make preflight  hptp-load preflight in the image: the Kafka broker and topic settings"
 	@echo "make smoke      make preflight, then hptp-load run harness/profiles/smoke.toml in"
 	@echo "                the image (about 5 minutes, no faults; PROFILE=<file> runs another)"
@@ -45,56 +51,61 @@ help:
 up:
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
 		cargo build --release -p harness --bin hptp-load || exit 1; \
-		echo "$(COMPOSE) up -d $(UP_FLAGS)"; $(COMPOSE) up -d $(UP_FLAGS); \
+		echo "docker compose -f deploy/stack/compose.yaml up -d $(UP_FLAGS)"; $(COMPOSE) up -d $(UP_FLAGS); \
 	else \
-		echo "$(COMPOSE) --profile load up -d $(UP_FLAGS)"; $(COMPOSE) --profile load up -d $(UP_FLAGS); \
+		echo "docker compose -f deploy/stack/compose.yaml --profile load up -d $(UP_FLAGS)"; $(COMPOSE) --profile load up -d $(UP_FLAGS); \
 	fi
 	@echo "waiting for the ledger's health and init's exit"
 	@i=0; until [ "$$($(COMPOSE) ps -a --format '{{.State}} {{.ExitCode}}' init)" = "exited 0" ]; do \
 		case "$$($(COMPOSE) ps -a --format '{{.State}}' init)" in exited) \
-			echo "init failed: $(COMPOSE) logs init"; exit 1;; esac; \
+			echo "init failed: docker compose -f deploy/stack/compose.yaml logs init"; exit 1;; esac; \
 		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "init did not finish"; exit 1; }; sleep 1; \
 	done
-	@i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q ledger))" = healthy ]; do \
+	@i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q ledger) 2>/dev/null)" = healthy ]; do \
 		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "the ledger is not healthy"; exit 1; }; sleep 1; \
 	done
 	@mkdir -p runs
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
-		if [ -f $(PIDFILE) ] && kill -0 "$$(cat $(PIDFILE))" 2>/dev/null; then \
-			echo "the control API runs already (pid $$(cat $(PIDFILE)))"; \
+		if [ -f "$(PIDFILE)" ] && kill -0 "$$(cat "$(PIDFILE)")" 2>/dev/null; then \
+			echo "the control API runs already (pid $$(cat "$(PIDFILE)"))"; \
 		else \
-			env -u PRODUCT_PATH nohup $(HOST_LOAD_BIN) serve --stack deployed --addr $(SERVE_ADDR) > $(SERVE_LOG) 2>&1 & \
-			echo $$! > $(PIDFILE); \
+			env -u PRODUCT_PATH nohup "$(HOST_LOAD_BIN)" serve --stack deployed --addr $(SERVE_ADDR) > "$(SERVE_LOG)" 2>&1 & \
+			echo $$! > "$(PIDFILE)"; \
 		fi; \
 		echo "the stack is up; the control API on http://$(SERVE_ADDR) (log: $(SERVE_LOG))"; \
 	else \
-		i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) --profile load ps -q load))" = healthy ]; do \
-			i=$$((i + 1)); [ $$i -lt 60 ] || { echo "load is not healthy: $(COMPOSE) --profile load logs load"; exit 1; }; sleep 1; \
+		i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) --profile load ps -q load) 2>/dev/null)" = healthy ]; do \
+			i=$$((i + 1)); [ $$i -lt 60 ] || { echo "load is not healthy: docker compose -f deploy/stack/compose.yaml --profile load logs load"; exit 1; }; sleep 1; \
 		done; \
 		echo "the stack is up; the control API on http://$(SERVE_ADDR) (the load service)"; \
 	fi
 
 down:
-	@if [ -f $(PIDFILE) ]; then kill "$$(cat $(PIDFILE))" 2>/dev/null || true; rm -f $(PIDFILE); fi
+	@if [ -f "$(PIDFILE)" ]; then kill "$$(cat "$(PIDFILE)")" 2>/dev/null || true; rm -f "$(PIDFILE)"; fi
 	$(COMPOSE) --profile load down -v --remove-orphans
 
-preflight:
+# preflight, smoke and soak need a stack: its ledger running
+stack-up:
+	@[ -n "$$($(COMPOSE) ps --status running -q ledger 2>/dev/null)" ] || \
+		{ echo "the stack is not up: run \`make up\` first"; exit 1; }
+
+preflight: stack-up
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
-		cargo build --release -p harness --bin hptp-load && env -u PRODUCT_PATH $(HOST_LOAD_BIN) preflight; \
+		cargo build --release -p harness --bin hptp-load && env -u PRODUCT_PATH "$(HOST_LOAD_BIN)" preflight; \
 	else \
 		$(IMAGE_LOAD) preflight; \
 	fi
 
-smoke: preflight
+smoke: stack-up preflight
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
-		env -u PRODUCT_PATH $(HOST_LOAD_BIN) run $(PROFILE); \
+		env -u PRODUCT_PATH "$(HOST_LOAD_BIN)" run "$(PROFILE)"; \
 	else \
-		$(IMAGE_LOAD) run $(PROFILE); \
+		$(IMAGE_LOAD) run "$(PROFILE)"; \
 	fi
 
-soak: preflight
+soak: stack-up preflight
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
-		env -u PRODUCT_PATH $(HOST_LOAD_BIN) run harness/profiles/soak.toml; \
+		env -u PRODUCT_PATH "$(HOST_LOAD_BIN)" run harness/profiles/soak.toml; \
 	else \
 		$(IMAGE_LOAD) run harness/profiles/soak.toml; \
 	fi
@@ -108,4 +119,4 @@ clean:
 test:
 	cargo test --workspace
 
-.PHONY: help up down preflight smoke soak build clean test
+.PHONY: help up down stack-up preflight smoke soak build clean test

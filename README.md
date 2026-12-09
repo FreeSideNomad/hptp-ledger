@@ -23,7 +23,9 @@ make smoke      # the smoke profile, from the image (about 5 minutes)
 make down       # stop and remove the stack
 ```
 
-`HPTP_SMOKE=1` makes the script run the smoke profile itself.
+Always stop the stack with `make down`: a plain `docker compose down` leaves the `load` service running. `HPTP_SMOKE=1` makes the script run the smoke profile itself.
+
+Each run's `results.json` records, under `commits`, the commit the image was built from (`image`) and the clone's (`clone`), and notes it when they differ: the image is `:latest`, built from `main`, so with another `HPTP_REF` the code run is `main`'s while the profiles and stack settings are the branch's (the script warns).
 
 The control API runs in the stack's `load` service, which mounts `/var/run/docker.sock`: it restarts services and resets the stack itself, so it has full control of this machine's Docker. That is acceptable for a local test stack only; don't run it on a shared host.
 

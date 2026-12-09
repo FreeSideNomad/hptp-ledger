@@ -120,7 +120,8 @@ pub async fn start<L: LedgerRead>(
 /// librdkafka's next metadata refresh. False if `stop` is set first.
 async fn topic_exists(kafka: &StreamConsumer, stop: &AtomicBool) -> bool {
     while !stop.load(Ordering::Relaxed) {
-        match kafka.fetch_metadata(Some(TOPIC), WATERMARK_TIMEOUT) {
+        // short, as the read store's: a stop is noticed between tries
+        match kafka.fetch_metadata(Some(TOPIC), Duration::from_secs(5)) {
             Ok(m) => match m.topics().first() {
                 Some(t) if t.error().is_none() && !t.partitions().is_empty() => return true,
                 _ => tracing::info!("waiting for the topic {TOPIC}"),

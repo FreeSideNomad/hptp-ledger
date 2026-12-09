@@ -193,6 +193,9 @@ services:
       context: ../..
       additional_contexts:
         engine: ../../../transaction-rules-0.2
+      # the commit built (HPTP_IMAGE_COMMIT in the image): `make up`/`make build` pass HEAD
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
     command: ["all"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -244,8 +247,9 @@ services:
   gl:
     <<: *platform
     command: ["gl"]
-    # hptp-gl stops on Ctrl-C (SIGINT)
+    # hptp-gl stops on Ctrl-C (SIGINT), and may take a while to write its open day
     stop_signal: SIGINT
+    stop_grace_period: 30s
     depends_on:
       <<: *after-init
       minio: { condition: service_healthy }
@@ -336,6 +340,8 @@ services:
     environment:
       HPTP_REPO_DIR: ${HPTP_REPO_DIR:-}
       HPTP_STACK_NETWORK: "1"
+      # the clone's HEAD, recorded with each run beside the image's own commit
+      HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ../..:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}

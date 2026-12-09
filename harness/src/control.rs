@@ -528,6 +528,11 @@ pub trait Backend: Send + Sync + 'static {
         self: Arc<Self>,
         progress: ResetProgress,
     ) -> Option<BoxFuture<'static, Result<(), String>>>;
+    /// The image the ledger runs, as Docker names it (its image ID); `None` where there is no
+    /// container (`Local`) or Docker does not say.
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Why the control refused (the control API's error codes).
@@ -815,13 +820,19 @@ impl RunControl {
         let measure = Arc::new(Measure::new(transits));
         let run = Arc::new(Run::managed(run_id, &profile, backend.kind(), measure));
         let metrics = metrics_status(&self.inner.prometheus).await;
+        let mut commits = commits();
+        commits["ledger_image_id"] = json!(backend.ledger_image().await);
+        if let Some(w) = commit_mismatch(&commits) {
+            tracing::warn!("{w}");
+            eprintln!("hptp-load: WARNING: {w}");
+        }
         let config = json!({
             "run_id": run.id(),
             "params": params,
             "profile": profile_json(&profile),
             "overrides": overrides,
             "stack": { "kind": backend.kind(), "limits": backend.limits() },
-            "commits": commits(),
+            "commits": commits,
             "metrics": metrics,
         });
         write_json(&dir.join("config.json"), &config).map_err(ControlError::Internal)?;
@@ -913,6 +924,7 @@ impl RunControl {
                 .into(),
         );
         notes.extend(figures.notes.iter().cloned());
+        notes.extend(commit_mismatch(&config["commits"]));
         if cfg!(target_os = "macos") {
             notes.push(
                 "macOS: the brokers run in Docker Desktop's VM, whose clock can drift from the \
@@ -1207,8 +1219,34 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// The git commits of hptp-ledger (`HPTP_REPO_DIR`, else the tree built from), transaction-rules
 /// (beside it) and the harness's own tree; null where not found, git missing (the image) included.
+/// Also `image`, the commit the image was built from (`HPTP_IMAGE_COMMIT`, baked into it), and
+/// `clone`, the commit of the clone it runs against (`HPTP_CLONE_COMMIT`, which make and
+/// run-local.sh pass): null when unset.
 pub fn commits() -> Value {
-    commits_at(&crate::stack::repo_dir())
+    let mut c = commits_at(&crate::stack::repo_dir());
+    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+    c["image"] = json!(var("HPTP_IMAGE_COMMIT"));
+    c["clone"] = json!(var("HPTP_CLONE_COMMIT"));
+    c
+}
+
+/// A note when the image was built from another commit than the clone's (its profiles,
+/// products and compose file): the results then describe the image's code, run with the
+/// clone's settings. Nothing when either is unknown.
+pub fn commit_mismatch(commits: &Value) -> Option<String> {
+    let known = |k: &str| {
+        commits[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && *v != "unknown")
+    };
+    let (image, clone) = (known("image")?, known("clone")?);
+    (image != clone).then(|| {
+        format!(
+            "the image was built from commit {image}, the clone is at {clone}: the code run is \
+             the image's, the profiles, products and stack settings the clone's"
+        )
+    })
 }
 
 /// [`commits`] of the repository at `repo`.
@@ -1414,6 +1452,10 @@ impl Backend for DeployedBackend {
         let stack = self.stack.clone();
         Some(Box::pin(async move { stack.reset(&progress).await }))
     }
+
+    fn ledger_image(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move { self.stack.image_id("ledger").await.ok() })
+    }
 }
 
 /// The deployed stack's backend, as `deploy/stack/.env` describes it.
@@ -1473,6 +1515,17 @@ pub async fn drive_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_built_from_another_commit_than_the_clone_is_noted() {
+        let c = |image: Value, clone: Value| json!({ "image": image, "clone": clone });
+        assert_eq!(commit_mismatch(&c(json!("abc"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("unknown"), json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(Value::Null, json!("abc"))), None);
+        assert_eq!(commit_mismatch(&c(json!("abc"), Value::Null)), None);
+        let note = commit_mismatch(&c(json!("abc"), json!("def"))).unwrap();
+        assert!(note.contains("abc") && note.contains("def"), "{note}");
+    }
 
     #[test]
     fn the_commits_are_null_outside_a_clone() {

@@ -38,14 +38,18 @@ make soak        # the same with soak.toml: 1,000 accounts, every fault, over ha
 make down        # docker compose --profile load down -v
 ```
 
-`make preflight`, `smoke` and `soak` run `hptp-load` from the image, in a one-off container of the `load` service (`docker compose --profile load run --rm --no-deps --entrypoint hptp-load load ...`). With `HOST_LOAD=1` they, and the control API of `make up`, run `hptp-load` on the host instead (built with cargo; the stack's 127.0.0.1 ports).
+`make preflight`, `smoke` and `soak` run `hptp-load` from the image, in a one-off container of the `load` service (`docker compose --profile load run --rm --no-deps -T --entrypoint hptp-load load ...`). With `HOST_LOAD=1` they, and the control API of `make up`, run `hptp-load` on the host instead (built with cargo; the stack's 127.0.0.1 ports).
+
+Always stop the stack with `make down`: a plain `docker compose down` (no `--profile load`) leaves `load` running. `make preflight`, `smoke` and `soak` refuse to start unless the stack is up (`make up` first).
+
+Each run records, in `results.json`'s `commits`, the image's commit (`image`: `HPTP_IMAGE_COMMIT`, baked in from the build argument `GIT_SHA`, which CI sets to the commit and `make up`/`make build` to the clone's HEAD), the clone's (`clone`: `HPTP_CLONE_COMMIT`, passed by make and `scripts/run-local.sh`) and the ledger container's image ID (`ledger_image_id`). When the image and the clone differ, the run says so at its start and in `results.json`'s `notes`; it is not failed.
 
 Without make, from the repository root:
 
 ```bash
-export HPTP_REPO_DIR=$PWD
+export HPTP_REPO_DIR=$PWD HPTP_CLONE_COMMIT=$(git rev-parse HEAD)
 docker compose -f deploy/stack/compose.yaml --profile load up -d
-docker compose -f deploy/stack/compose.yaml --profile load run --rm --no-deps \
+docker compose -f deploy/stack/compose.yaml --profile load run --rm --no-deps -T \
     --entrypoint hptp-load load run harness/profiles/smoke.toml
 docker compose -f deploy/stack/compose.yaml --profile load down -v
 ```

@@ -312,6 +312,12 @@ impl Deployed {
         }
     }
 
+    /// The image ID a service's container runs.
+    pub async fn image_id(&self, service: &str) -> Result<String, String> {
+        let id = self.container(service).await?;
+        self.inspect(&id, "{{.Image}}").await
+    }
+
     /// A service's container environment.
     pub async fn container_env(&self, service: &str) -> Result<Vec<String>, String> {
         let id = self.container(service).await?;

@@ -43,5 +43,10 @@ ENV PRODUCT_PATH=/app/products/everyday_savings.v2.json \
     OPERATOR_ADDR=0.0.0.0:8081
 EXPOSE 8080 8081
 USER ledger
+# The commit built (CI: github.sha; `make up`/`make build`: the clone's HEAD). Last, so a new
+# commit rebuilds only these layers.
+ARG GIT_SHA=unknown
+ENV HPTP_IMAGE_COMMIT=$GIT_SHA
+LABEL org.opencontainers.image.revision=$GIT_SHA
 ENTRYPOINT ["hptp"]
 CMD ["help"]
