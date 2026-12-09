@@ -12,7 +12,7 @@ describe("queries", () => {
   test("every query is keyed by node and field and uses the spec's metric names", () => {
     const text = QUERIES.map((q) => buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })).join("\n");
     for (const m of [
-      "hptp_worker_commands_total", "hptp_worker_busy_seconds_total", "hptp_worker_handle_seconds_bucket",
+      "hptp_worker_commands_total", "hptp_worker_handle_seconds_bucket",
       "hptp_intake_requests_total", "hptp_rolls_total", "kafka_topic_partition_current_offset",
       "pg_stat_user_tables_n_live_tup", "pg_stat_database_xact_commit",
       "debezium_metrics_TotalNumberOfEventsSeen", "debezium_metrics_MilliSecondsBehindSource",
@@ -25,7 +25,7 @@ describe("queries", () => {
     const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
     const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);
     expect(q("workers.commands_per_s")).toBe("sum by (worker) (rate(hptp_worker_commands_total[10s]))");
-    expect(q("workers.busy")).toBe("rate(hptp_worker_busy_seconds_total[10s])");
+    expect(q("workers.busy")).toBe("rate(hptp_worker_handle_seconds_sum[10s])");
     expect(q("workers.p99_s")).toBe("histogram_quantile(0.99, sum by (worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))");
     expect(q("intake.by_status")).toBe("sum by (status) (rate(hptp_intake_requests_total[10s]))");
     expect(q("rolls.by")).toBe("sum by (by) (rate(hptp_rolls_total[10s]))");

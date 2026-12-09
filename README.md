@@ -43,7 +43,7 @@ into `<dir>`, one JSON-lines file per kind. Use the UI as normal, then stop it w
 | File | One line per | Fields |
 |---|---|---|
 | `harness.jsonl` | plain (non-stream) harness answer | `{t_ms, method, path, status, body}`; `path` is the harness path with its query string, `body` the parsed JSON (or text) |
-| `stream.jsonl` | SSE event of `/runs/{id}/metrics/stream` | `{t_ms, event, data}`; `data` is the parsed JSON |
+| `stream.jsonl` | SSE event of `/runs/{id}/metrics/stream` | `{t_ms, run, event, data}`; `run` is the run id the stream belongs to, `data` the parsed JSON |
 | `prom.jsonl` | Prometheus instant query | `{t_ms, query, body}`; `body` is Prometheus's JSON answer |
 
 `--replay <dir>` answers:
@@ -52,8 +52,9 @@ into `<dir>`, one JSON-lines file per kind. Use the UI as normal, then stop it w
   `t_ms` is at or before the elapsed time** (the clock starts at the first request); before the
   first recorded answer's time, the first one. Unrecorded requests get `404 not_recorded`, so a
   `POST` (start, stop, reset) only works if it was recorded;
-- the metrics stream of any run id by replaying `stream.jsonl` with its recorded spacing, each
-  time a client connects;
+- the metrics stream of a run id by replaying only that run's rows of `stream.jsonl` (rows without
+  a `run` belong to every run), rebased to that run's first row: each is sent when its `t_ms`
+  spacing from that first row has passed since the client connected;
 - a Prometheus query the same way as a plain request, matched on the `query` parameter.
 
 Hand-written fixtures, one per route of the control API, are in `test/fixtures/`.

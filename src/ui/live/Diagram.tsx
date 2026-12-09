@@ -1,0 +1,181 @@
+import type { ReactNode } from "react";
+import { useProm } from "../../store/prom";
+import { useRun } from "../../store/run";
+import type { Snapshot } from "../../api/types";
+import { Edge } from "./Edge";
+import { Node, Row, type Box } from "./Node";
+import { WorkerTiles, workerIds } from "./WorkerTiles";
+import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, sum, where, type Samples } from "./format";
+import { lastValue } from "./Kpis";
+
+const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
+const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--text-magenta)", amber: "var(--text-amber)", muted: "var(--text-muted)" };
+const W = 1240;
+const CONSUMER_X = [20, 270, 520, 770, 1020];
+
+const lagColor = (n: number | null) => (n !== null && n > 50000 ? T.magenta : n !== null && n > 5000 ? T.amber : T.lime);
+const isNull = (...s: Samples[]) => s.every((x) => !x);
+
+/** The component diagram: SVG edges and HTML nodes at fixed coordinates, 1240 px wide. */
+export function Diagram() {
+  const v = useProm((s) => s.values);
+  const snap: Snapshot | undefined = useRun((s) => s.snapshots.at(-1));
+
+  const workers = workerIds(v);
+  const rows = Math.max(1, Math.ceil(workers.length / 4));
+  const dy = (rows - 1) * 80;
+  const H = 760 + dy;
+
+  const acceptedRate = snap ? lastValue(snap.throughput.accepted_per_s) : null;
+  const publishedRate = snap ? lastValue(snap.throughput.published_per_s) : null;
+  const status = v["intake.by_status"];
+  const r202 = where(status, "status", "202");
+  const workerRate = sum(v["workers.commands_per_s"]);
+  const rolls = sum(v["rolls.by"]);
+  // events/s into the topic: Prometheus when it answers, the harness's published/s otherwise
+  const kafkaIn = sum(v["kafka.in_per_s"]) ?? publishedRate;
+
+  const wkBox: Box = { x: 690, y: 20, w: 280, h: 200 + dy };
+  const sweepBox: Box = { x: 690, y: 240 + dy, w: 280, h: 78 };
+  const pgBox: Box = { x: 1010, y: 20, w: 210, h: 298 + dy };
+  const debBox: Box = { x: 1010, y: 354 + dy, w: 210, h: 110 };
+  const kafkaBox: Box = { x: 560, y: 354 + dy, w: 350, h: 110 };
+  const consY = 500 + dy, storeY = 640 + dy;
+
+  const edges: Array<{ d: string; color: string; rate: number | null }> = [
+    { d: "M210 90 L250 90", color: C.cyan, rate: acceptedRate },
+    { d: "M420 90 L460 90", color: C.cyan, rate: r202 },
+    { d: "M650 90 L690 90", color: C.cyan, rate: workerRate },
+    { d: "M970 110 L1010 110", color: C.lime, rate: workerRate },
+    { d: `M970 ${278 + dy} L1010 ${278 + dy}`, color: C.lime, rate: rolls },
+    { d: `M1115 ${318 + dy} L1115 ${354 + dy}`, color: C.magenta, rate: kafkaIn },
+    { d: `M1010 ${409 + dy} L910 ${409 + dy}`, color: C.magenta, rate: kafkaIn },
+    ...CONSUMER_X.map((x) => ({ d: `M735 ${464 + dy} C735 ${494 + dy}, ${x + 100} ${484 + dy}, ${x + 100} ${consY}`, color: C.magenta, rate: kafkaIn })),
+    ...CONSUMER_X.slice(0, 4).map((x) => ({ d: `M${x + 100} ${consY + 100} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
+  ];
+
+  const label = (x: number, y: number, text: string, color: string): ReactNode => (
+    <div key={text + x} aria-hidden="true" className="edge-label" style={{ left: x, top: y, color }}>{text}</div>
+  );
+
+  const rows3 = byLabel(v["postgres.live_rows"], "relname");
+  const writes = byLabel(v["readstore.writes"], "collection");
+  const q = (k: string) => v[k];
+  const off = (...keys: string[]) => isNull(...keys.map(q));
+  const val = (k: string, f: (n: number | null) => string) => f(sum(q(k)));
+
+  const lag = snap?.lag, outLag = snap?.output_lag_s;
+  const byRoll = (by: string) => fmtRate(where(v["rolls.by"], "by", by));
+  const stat = (s: string) => fmtRate(where(status, "status", s));
+  const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
+  const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
+
+  const consumerLag = (n: number | undefined) => (n === undefined ? DASH : fmt(n));
+
+  return (
+    <div className="diagram-wrap">
+      <div className="legend">
+        <span>
+          <span style={{ color: T.cyan }}>━</span> commands <span style={{ color: T.lime }}>━</span> SQL writes{" "}
+          <span style={{ color: T.magenta }}>━</span> events <span style={{ color: T.amber }}>━</span> consumer writes
+        </span>
+        <span>{snap ? `${snap.day} · ${snap.phase}` : "no snapshot yet"}</span>
+      </div>
+      <div className="diagram" style={{ height: H }}>
+        {edges.map((e, i) => <Edge key={i} d={e.d} color={e.color} rate={e.rate} width={W} height={H} />)}
+        {label(208, 100, fmtRate(acceptedRate), T.cyan)}
+        {label(1122, 322 + dy, "WAL", T.magenta)}
+        {label(920, 372 + dy, fmtRate(kafkaIn), T.magenta)}
+
+        <Node name="hptp-load driver" title="hptp-load driver" sub="plan 10 drive" color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
+          <Row k="accepted/s" v={snap ? fmt(acceptedRate) : DASH} />
+          <Row k="p99 accept" v={fmtMs(snap?.latency_ms.accept.p99)} />
+        </Node>
+
+        <Node name="intake API" title="intake API" sub="hptp-ledger :8080" color={T.cyan} box={{ x: 250, y: 20, w: 170, h: 140 }} off={off("intake.by_status")}>
+          <Row k="202/s" v={stat("202")} />
+          <Row k="400/404/409" v={bad === null ? DASH : fmtRate(bad)} />
+          <Row k="5xx/s" v={serverErr === null ? DASH : fmtRate(serverErr)} />
+        </Node>
+
+        <Node name="pgmq queue" title="pgmq queue" sub="ledger_commands" color={snap && snap.queue.depth > 2000 ? T.magenta : snap && snap.queue.depth > 300 ? T.amber : T.cyan} glow box={{ x: 460, y: 20, w: 190, h: 140 }}>
+          <Row k="depth" v={snap ? fmt(snap.queue.depth) : DASH} bold />
+          <Row k="parked (TSQ)" v={snap ? fmt(snap.queue.parked) : DASH} />
+        </Node>
+
+        <Node name="intake workers" title={`intake workers × ${workers.length}`} sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
+          off={off("workers.commands_per_s", "workers.busy", "workers.p99_s")}>
+          <WorkerTiles values={v} />
+        </Node>
+
+        <Node name="day rolls" title="day rolls" sub="ledger::dayend::book" color={T.lime} box={sweepBox} off={off("rolls.by")}>
+          <Row k="catch_up" v={byRoll("catch_up")} />
+          <Row k="command" v={byRoll("command")} />
+        </Node>
+
+        <Node name="PostgreSQL" title="PostgreSQL" sub="ledger database" color={T.lime} glow box={pgBox}
+          off={off("postgres.commits_per_s", "postgres.live_rows", "postgres.slot_lag_bytes")}>
+          <Row k="commits/s" v={val("postgres.commits_per_s", fmtRate)} />
+          <div className="rule" />
+          <Row k="account" v={q("postgres.live_rows") ? fmt(rows3.get("account") ?? 0) : DASH} />
+          <Row k="ledger_entry" v={q("postgres.live_rows") ? fmt(rows3.get("ledger_entry") ?? 0) : DASH} />
+          <Row k="command_outcome" v={q("postgres.live_rows") ? fmt(rows3.get("command_outcome") ?? 0) : DASH} />
+          <div className="rule" />
+          <Row k="slot lag" v={val("postgres.slot_lag_bytes", fmtBytes)} />
+        </Node>
+
+        <Node name="Debezium" title="Debezium" sub="ledger-outbox" color={T.magenta} box={debBox} off={off("debezium.events_seen", "debezium.behind_ms")}>
+          <Row k="events seen" v={val("debezium.events_seen", fmt)} />
+          <Row k="behind source" v={val("debezium.behind_ms", fmtMs)} />
+        </Node>
+
+        <Node name="Kafka events" title="Kafka" sub={<>topic <code>events</code></>} color={T.magenta} glow box={kafkaBox} off={off("kafka.records", "kafka.in_per_s")}>
+          <Row k="records" v={val("kafka.records", fmt)} bold />
+          <Row k="in/s" v={q("kafka.in_per_s") ? fmtRate(sum(q("kafka.in_per_s"))) : DASH} />
+        </Node>
+
+        <Consumer x={CONSUMER_X[0]!} y={consY} name="archiver" title="archiver" sub="hptp-archiver · group archiver" lag={lag?.archiver} />
+        <Consumer x={CONSUMER_X[1]!} y={consY} name="GL" title="GL" sub="hptp-gl · group gl" lag={lag?.gl}>
+          <Row k="output lag" v={fmtSeconds(outLag?.gl)} />
+        </Consumer>
+        <Consumer x={CONSUMER_X[2]!} y={consY} name="read store" title="read store" sub="hptp-readstore · group readstore" lag={lag?.readstore} />
+        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · own checkpoint" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: 100 }}>
+          <Row k="output lag report" v={fmtSeconds(outLag?.recon_report)} />
+          <Row k="output lag checks" v={fmtSeconds(outLag?.recon_checks)} />
+        </Node>
+        <Node name="harness observe" title="harness observe" sub="no group · assigns partitions" color={T.magenta} box={{ x: CONSUMER_X[4]!, y: consY, w: 200, h: 100 }}>
+          <Row k="expected" v={snap ? fmt(snap.findings.expected) : DASH} />
+          <Row k="unexpected" v={snap ? fmt(snap.findings.unexpected) : DASH} color={snap && snap.findings.unexpected > 0 ? T.magenta : undefined} bold />
+        </Node>
+
+        <Node name="MinIO archive bucket" title="MinIO" sub="archive bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[0]!, y: storeY, w: 200, h: 94 }} off={off("archiver.objects", "archiver.bytes")}>
+          <Row k="objects" v={val("archiver.objects", fmt)} />
+          <Row k="bytes" v={val("archiver.bytes", fmtBytes)} />
+        </Node>
+        <Node name="GL schema + bucket" title="GL" sub="schema gl + GL bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[1]!, y: storeY, w: 200, h: 94 }} off={off("gl.lines", "gl.manifests")}>
+          <Row k="gl.line rows" v={val("gl.lines", fmt)} />
+          <Row k="manifests" v={val("gl.manifests", fmt)} />
+        </Node>
+        <Node name="MongoDB" title="MongoDB" sub="readstore" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[2]!, y: storeY, w: 200, h: 112 }} off={off("readstore.writes")}>
+          {["accounts", "postings", "rejections", "position_history"].map((c) => (
+            <Row key={c} k={c} v={q("readstore.writes") ? fmt(writes.get(c) ?? 0) : DASH} />
+          ))}
+        </Node>
+        <Node name="reports bucket" title="reports" sub="reports bucket" color={T.amber} borderColor="#ffc40066" box={{ x: CONSUMER_X[3]!, y: storeY, w: 200, h: 94 }} off={off("recon.reports", "recon.checks")}>
+          <Row k="reports" v={val("recon.reports", fmt)} />
+          <Row k="checks" v={val("recon.checks", fmt)} />
+        </Node>
+      </div>
+    </div>
+  );
+
+  function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | undefined; children?: ReactNode }) {
+    const l = lag ?? null;
+    return (
+      <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: 100 }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
+        <Row k="lag" v={consumerLag(lag)} color={lagColor(l)} bold />
+        {children}
+      </Node>
+    );
+  }
+}

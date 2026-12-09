@@ -25,7 +25,7 @@ const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`
 export const QUERIES: readonly Query[] = [
   q("intake", "by_status", "sum by (status) (rate(hptp_intake_requests_total[10s]))"),
   q("workers", "commands_per_s", "sum by (worker) (rate(hptp_worker_commands_total[10s]))"),
-  q("workers", "busy", "rate(hptp_worker_busy_seconds_total[10s])"),
+  q("workers", "busy", "rate(hptp_worker_handle_seconds_sum[10s])"),
   q("workers", "p99_s", "histogram_quantile(0.99, sum by (worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))"),
   q("rolls", "by", "sum by (by) (rate(hptp_rolls_total[10s]))"),
   q("postgres", "commits_per_s", "rate(pg_stat_database_xact_commit[10s])"),
