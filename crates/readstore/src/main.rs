@@ -30,6 +30,7 @@ async fn serve() -> Result<(), String> {
         let _ = stop.send(true);
     });
     let config = Config::from_env()?;
+    telemetry::install(config.metrics_addr, &[]).await?;
     tracing::info!(?config, "starting");
     let product = ledger::product::load(std::path::Path::new(&config.product_path))
         .map_err(|e| format!("PRODUCT_PATH {}: {e}", config.product_path))?;

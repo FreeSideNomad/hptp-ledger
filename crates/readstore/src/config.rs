@@ -11,6 +11,8 @@ pub struct Config {
     /// The ledger's primary, as the read-only role (contract 3).
     pub ledger_repair_url: String,
     pub product_path: String,
+    /// `METRICS_ADDR`: where `GET /metrics` is served; unset or empty, no endpoint.
+    pub metrics_addr: Option<std::net::SocketAddr>,
 }
 
 impl fmt::Debug for Config {
@@ -44,6 +46,7 @@ impl Config {
             mongodb_database: or("MONGODB_DATABASE", "readstore"),
             ledger_repair_url: required("LEDGER_REPAIR_URL")?,
             product_path: required("PRODUCT_PATH")?,
+            metrics_addr: telemetry::addr_from(value("METRICS_ADDR"))?,
         })
     }
 }
@@ -87,6 +90,25 @@ mod tests {
         let c = Config::from_vars(vars(&all)).unwrap();
         assert_eq!((c.topic.as_str(), c.group_id.as_str()), ("t", "g"));
         assert_eq!(c.mongodb_database, "d");
+    }
+
+    #[test]
+    fn metrics_addr_is_optional_and_a_bad_one_is_named() {
+        let c = Config::from_vars(vars(&REQUIRED)).unwrap();
+        assert_eq!(c.metrics_addr, None);
+        let mut v = REQUIRED.to_vec();
+        v.push(("METRICS_ADDR", ""));
+        assert_eq!(Config::from_vars(vars(&v)).unwrap().metrics_addr, None);
+        v.push(("METRICS_ADDR", "0.0.0.0:9100"));
+        let c = Config::from_vars(vars(&v)).unwrap();
+        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+        let mut v = REQUIRED.to_vec();
+        v.push(("METRICS_ADDR", "x"));
+        assert!(
+            Config::from_vars(vars(&v))
+                .unwrap_err()
+                .contains("METRICS_ADDR")
+        );
     }
 
     #[test]
