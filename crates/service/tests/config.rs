@@ -1,5 +1,5 @@
 use ledger::clock::Clock;
-use service::config::Config;
+use service::config::{ApiConfig, Config, Lease, MigrateConfig, Role, SweepConfig, WorkerConfig};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -82,4 +82,174 @@ fn neither_the_token_nor_the_database_url_is_in_the_debug_output() {
     assert!(!shown.contains("s3cret"), "{shown}");
     // the other settings are shown
     assert!(shown.contains("workers: 4"), "{shown}");
+}
+
+/// The environment of `env`, minus the named variables.
+fn env_without(pairs: &[(&str, &str)], drop: &[&str]) -> impl Fn(&str) -> Option<String> {
+    let inner = env(pairs);
+    let drop: Vec<String> = drop.iter().map(|s| s.to_string()).collect();
+    move |k| {
+        if drop.iter().any(|d| d == k) {
+            None
+        } else {
+            inner(k)
+        }
+    }
+}
+
+#[test]
+fn a_role_is_named_or_defaults_to_all() {
+    assert_eq!(Role::from_arg(None).unwrap(), Role::All);
+    for (name, role) in [
+        ("migrate", Role::Migrate),
+        ("api", Role::Api),
+        ("worker", Role::Worker),
+        ("sweep", Role::Sweep),
+        ("all", Role::All),
+    ] {
+        assert_eq!(Role::from_arg(Some(name)).unwrap(), role);
+        assert_eq!(role.name(), name);
+    }
+    for bad in ["ledger", "nope"] {
+        let e = Role::from_arg(Some(bad)).unwrap_err();
+        for name in ["migrate", "api", "worker", "sweep", "all"] {
+            assert!(e.contains(name), "{bad}: {e}");
+        }
+    }
+}
+
+#[test]
+fn migrate_needs_only_the_database_url() {
+    let only_url = |k: &str| (k == "DATABASE_URL").then(|| URL.to_string());
+    assert_eq!(MigrateConfig::from_env(only_url).unwrap().database_url, URL);
+    let e = MigrateConfig::from_env(env_without(&[], &["DATABASE_URL"])).unwrap_err();
+    assert!(e.contains("DATABASE_URL"), "{e}");
+}
+
+#[test]
+fn worker_and_sweep_start_without_an_operator_token() {
+    let w = WorkerConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap();
+    assert_eq!(w.workers, 4);
+    SweepConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap();
+}
+
+#[test]
+fn api_and_all_need_the_operator_token() {
+    let e = ApiConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap_err();
+    assert!(e.contains("OPERATOR_TOKEN"), "{e}");
+    let e = Config::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap_err();
+    assert!(e.contains("OPERATOR_TOKEN"), "{e}");
+    let e = ApiConfig::from_env(env(&[("OPERATOR_TOKEN", "short")])).unwrap_err();
+    assert!(e.contains("OPERATOR_TOKEN"), "{e}");
+}
+
+#[test]
+fn every_role_but_migrate_needs_the_product_path() {
+    let none = || env_without(&[], &["PRODUCT_PATH"]);
+    for e in [
+        ApiConfig::from_env(none()).unwrap_err(),
+        WorkerConfig::from_env(none()).unwrap_err(),
+        SweepConfig::from_env(none()).unwrap_err(),
+        Config::from_env(none()).unwrap_err(),
+    ] {
+        assert!(e.contains("PRODUCT_PATH"), "{e}");
+    }
+    MigrateConfig::from_env(none()).unwrap();
+}
+
+#[test]
+fn the_new_defaults() {
+    let a = ApiConfig::from_env(env(&[])).unwrap();
+    assert_eq!(a.schema_wait, Duration::from_secs(300));
+    assert_eq!(a.command_addr, "0.0.0.0:8080".parse().unwrap());
+    assert_eq!(a.operator_addr, "0.0.0.0:8081".parse().unwrap());
+    assert_eq!(a.clock, Clock::Wall);
+    let w = WorkerConfig::from_env(env(&[])).unwrap();
+    assert_eq!(w.health_addr, "0.0.0.0:8080".parse().unwrap());
+    assert_eq!(w.schema_wait, Duration::from_secs(300));
+    assert_eq!(w.workers, 4);
+    assert_eq!(w.lease, Lease::default());
+    let s = SweepConfig::from_env(env(&[])).unwrap();
+    assert_eq!(s.health_addr, "0.0.0.0:8080".parse().unwrap());
+    assert_eq!(s.sweep_interval, Duration::from_secs(60));
+    assert_eq!(s.schema_wait, Duration::from_secs(300));
+    assert_eq!(
+        Lease::default(),
+        Lease {
+            visibility_secs: 30,
+            statement_timeout_secs: 20
+        }
+    );
+    let w = WorkerConfig::from_env(env(&[
+        ("HEALTH_ADDR", "127.0.0.1:9100"),
+        ("SCHEMA_WAIT_SECS", "7"),
+        ("WORKERS", "2"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        (w.health_addr.port(), w.schema_wait, w.workers),
+        (9100, Duration::from_secs(7), 2)
+    );
+    let e = SweepConfig::from_env(env(&[("SCHEMA_WAIT_SECS", "0")])).unwrap_err();
+    assert!(e.contains("SCHEMA_WAIT_SECS"), "{e}");
+}
+
+#[test]
+fn the_lease_keeps_the_statement_timeout_below_the_visibility() {
+    let l = Lease::from_env(env(&[])).unwrap();
+    assert_eq!(l, Lease::default());
+    for pairs in [
+        vec![("COMMAND_STATEMENT_TIMEOUT_SECS", "30")],
+        vec![("COMMAND_STATEMENT_TIMEOUT_SECS", "0")],
+        vec![("COMMAND_VISIBILITY_SECS", "0")],
+        vec![("COMMAND_STATEMENT_TIMEOUT_SECS", "-1")],
+    ] {
+        let e = Lease::from_env(env(&pairs)).unwrap_err();
+        assert!(e.contains("COMMAND_"), "{pairs:?}: {e}");
+    }
+    let l = Lease::from_env(env(&[
+        ("COMMAND_VISIBILITY_SECS", "3"),
+        ("COMMAND_STATEMENT_TIMEOUT_SECS", "2"),
+    ]))
+    .unwrap();
+    let w = l.worker_config();
+    assert_eq!((w.visibility_secs, w.statement_timeout_secs), (3, 2));
+    let d = reliable_command::worker::Config::default();
+    assert_eq!(
+        reliable_command::worker::Config {
+            visibility_secs: d.visibility_secs,
+            statement_timeout_secs: d.statement_timeout_secs,
+            ..w
+        },
+        d
+    );
+    // every role that runs workers refuses a bad lease
+    let bad = [("COMMAND_STATEMENT_TIMEOUT_SECS", "30")];
+    assert!(WorkerConfig::from_env(env(&bad)).is_err());
+    assert!(Config::from_env(env(&bad)).is_err());
+    assert_eq!(Config::from_env(env(&[])).unwrap().lease, Lease::default());
+}
+
+#[test]
+fn the_settings_of_another_role_are_ignored() {
+    WorkerConfig::from_env(env(&[("COMMAND_ADDR", "garbage")])).unwrap();
+    WorkerConfig::from_env(env(&[("SWEEP_INTERVAL_SECS", "garbage")])).unwrap();
+    SweepConfig::from_env(env(&[("WORKERS", "garbage")])).unwrap();
+    ApiConfig::from_env(env(&[("WORKERS", "garbage"), ("HEALTH_ADDR", "x")])).unwrap();
+    MigrateConfig::from_env(env(&[("CLOCK", "lunar"), ("PRODUCT_PATH", "")])).unwrap();
+}
+
+#[test]
+fn no_role_shows_the_url_or_the_token_in_debug() {
+    let shown = [
+        format!("{:?}", MigrateConfig::from_env(env(&[])).unwrap()),
+        format!("{:?}", ApiConfig::from_env(env(&[])).unwrap()),
+        format!("{:?}", WorkerConfig::from_env(env(&[])).unwrap()),
+        format!("{:?}", SweepConfig::from_env(env(&[])).unwrap()),
+        format!("{:?}", Config::from_env(env(&[])).unwrap()),
+    ];
+    for s in shown {
+        assert!(!s.contains(TOKEN), "{s}");
+        assert!(!s.contains("s3cret"), "{s}");
+    }
 }

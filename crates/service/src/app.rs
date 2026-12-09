@@ -85,7 +85,7 @@ pub async fn serve(
         tasks.spawn(workers::supervise(
             url.clone(),
             handler.clone(),
-            reliable_command::worker::Config::default(),
+            config.lease.worker_config(),
             stopped.clone(),
         ));
     }

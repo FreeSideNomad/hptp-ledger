@@ -28,6 +28,8 @@ pub struct Config {
     pub clock: Clock,
     /// `SWEEP_INTERVAL_SECS`, default 60, at least 1: the pause between sweep passes.
     pub sweep_interval: Duration,
+    /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the workers' lease.
+    pub lease: Lease,
 }
 
 impl fmt::Debug for Config {
@@ -42,9 +44,177 @@ impl fmt::Debug for Config {
             .field("workers", &self.workers)
             .field("clock", &self.clock)
             .field("sweep_interval", &self.sweep_interval)
+            .field("lease", &self.lease)
             .finish()
     }
 }
+
+/// Which part of the service a process runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Migrate,
+    Api,
+    Worker,
+    Sweep,
+    All,
+}
+
+impl Role {
+    /// The role named on the command line; none means `all`.
+    pub fn from_arg(arg: Option<&str>) -> Result<Role, String> {
+        match arg {
+            None | Some("all") => Ok(Role::All),
+            Some("migrate") => Ok(Role::Migrate),
+            Some("api") => Ok(Role::Api),
+            Some("worker") => Ok(Role::Worker),
+            Some("sweep") => Ok(Role::Sweep),
+            Some(other) => Err(format!(
+                "unknown role {other:?}: migrate, api, worker, sweep or all"
+            )),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Role::Migrate => "migrate",
+            Role::Api => "api",
+            Role::Worker => "worker",
+            Role::Sweep => "sweep",
+            Role::All => "all",
+        }
+    }
+}
+
+/// The workers' lease on a command: how long it stays hidden, and the statement timeout below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    /// `COMMAND_VISIBILITY_SECS`, default 30, at least 1.
+    pub visibility_secs: i32,
+    /// `COMMAND_STATEMENT_TIMEOUT_SECS`, default 20, at least 1 and below the visibility.
+    pub statement_timeout_secs: i32,
+}
+
+impl Default for Lease {
+    fn default() -> Self {
+        Lease {
+            visibility_secs: 30,
+            statement_timeout_secs: 20,
+        }
+    }
+}
+
+impl Lease {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Lease, String> {
+        let visibility_secs: i32 = parse(&var, "COMMAND_VISIBILITY_SECS", "30")?;
+        let statement_timeout_secs: i32 = parse(&var, "COMMAND_STATEMENT_TIMEOUT_SECS", "20")?;
+        if visibility_secs < 1 {
+            return Err("COMMAND_VISIBILITY_SECS must be at least 1".into());
+        }
+        if statement_timeout_secs < 1 {
+            return Err("COMMAND_STATEMENT_TIMEOUT_SECS must be at least 1".into());
+        }
+        if statement_timeout_secs >= visibility_secs {
+            return Err(format!(
+                "COMMAND_STATEMENT_TIMEOUT_SECS ({statement_timeout_secs}) must be below \
+                 COMMAND_VISIBILITY_SECS ({visibility_secs})"
+            ));
+        }
+        Ok(Lease {
+            visibility_secs,
+            statement_timeout_secs,
+        })
+    }
+
+    /// The default worker settings with this lease.
+    pub fn worker_config(&self) -> reliable_command::worker::Config {
+        reliable_command::worker::Config {
+            visibility_secs: self.visibility_secs,
+            statement_timeout_secs: self.statement_timeout_secs,
+            ..reliable_command::worker::Config::default()
+        }
+    }
+}
+
+/// The `migrate` role's settings.
+#[derive(Clone, PartialEq)]
+pub struct MigrateConfig {
+    /// `DATABASE_URL`, required.
+    pub database_url: String,
+}
+
+/// The `api` role's settings.
+#[derive(Clone, PartialEq)]
+pub struct ApiConfig {
+    pub database_url: String,
+    pub product_path: PathBuf,
+    pub clock: Clock,
+    pub command_addr: SocketAddr,
+    pub operator_addr: SocketAddr,
+    pub operator_token: String,
+    /// `SCHEMA_WAIT_SECS`, default 300, at least 1.
+    pub schema_wait: Duration,
+}
+
+/// The `worker` role's settings.
+#[derive(Clone, PartialEq)]
+pub struct WorkerConfig {
+    pub database_url: String,
+    pub product_path: PathBuf,
+    pub clock: Clock,
+    /// `HEALTH_ADDR`, default `0.0.0.0:8080`.
+    pub health_addr: SocketAddr,
+    pub workers: usize,
+    pub lease: Lease,
+    pub schema_wait: Duration,
+}
+
+/// The `sweep` role's settings.
+#[derive(Clone, PartialEq)]
+pub struct SweepConfig {
+    pub database_url: String,
+    pub product_path: PathBuf,
+    pub clock: Clock,
+    pub health_addr: SocketAddr,
+    pub sweep_interval: Duration,
+    pub schema_wait: Duration,
+}
+
+macro_rules! debug_hiding_secrets {
+    ($t:ident { $($f:ident),* }) => {
+        impl fmt::Debug for $t {
+            /// Everything but the token and the database URL, which may hold a password.
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut s = f.debug_struct(stringify!($t));
+                s.field("database_url", &"(set)");
+                $(s.field(stringify!($f), &self.$f);)*
+                s.finish()
+            }
+        }
+    };
+}
+debug_hiding_secrets!(MigrateConfig {});
+debug_hiding_secrets!(ApiConfig {
+    product_path,
+    clock,
+    command_addr,
+    operator_addr,
+    schema_wait
+});
+debug_hiding_secrets!(WorkerConfig {
+    product_path,
+    clock,
+    health_addr,
+    workers,
+    lease,
+    schema_wait
+});
+debug_hiding_secrets!(SweepConfig {
+    product_path,
+    clock,
+    health_addr,
+    sweep_interval,
+    schema_wait
+});
 
 fn parse<T: FromStr>(
     var: &impl Fn(&str) -> Option<String>,
@@ -58,44 +228,113 @@ where
     v.parse().map_err(|e| format!("{name}={v:?}: {e}"))
 }
 
+fn required(var: &impl Fn(&str) -> Option<String>, name: &str) -> Result<String, String> {
+    var(name)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{name} is required"))
+}
+
+fn operator_token(var: &impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let token = required(var, "OPERATOR_TOKEN")?;
+    if token.len() < MIN_TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "OPERATOR_TOKEN must be at least {MIN_TOKEN_LEN} visible ASCII characters, no spaces"
+        ));
+    }
+    Ok(token)
+}
+
+fn clock(var: &impl Fn(&str) -> Option<String>) -> Result<Clock, String> {
+    match var("CLOCK").as_deref().unwrap_or("wall") {
+        "wall" => Ok(Clock::Wall),
+        "simulated" => Ok(Clock::Simulated),
+        other => Err(format!("CLOCK={other:?}: wall or simulated")),
+    }
+}
+
+/// A whole number of seconds, at least 1.
+fn seconds(
+    var: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: &str,
+) -> Result<Duration, String> {
+    let secs: u64 = parse(var, name, default)?;
+    if secs == 0 {
+        return Err(format!("{name} must be at least 1"));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn workers(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
+    let workers: usize = parse(var, "WORKERS", "4")?;
+    if workers == 0 {
+        return Err("WORKERS must be at least 1".into());
+    }
+    Ok(workers)
+}
+
+impl MigrateConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<MigrateConfig, String> {
+        Ok(MigrateConfig {
+            database_url: required(&var, "DATABASE_URL")?,
+        })
+    }
+}
+
+impl ApiConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<ApiConfig, String> {
+        Ok(ApiConfig {
+            operator_token: operator_token(&var)?,
+            clock: clock(&var)?,
+            database_url: required(&var, "DATABASE_URL")?,
+            product_path: required(&var, "PRODUCT_PATH")?.into(),
+            command_addr: parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?,
+            operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
+            schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+        })
+    }
+}
+
+impl WorkerConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<WorkerConfig, String> {
+        Ok(WorkerConfig {
+            clock: clock(&var)?,
+            workers: workers(&var)?,
+            lease: Lease::from_env(&var)?,
+            database_url: required(&var, "DATABASE_URL")?,
+            product_path: required(&var, "PRODUCT_PATH")?.into(),
+            health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
+            schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+        })
+    }
+}
+
+impl SweepConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<SweepConfig, String> {
+        Ok(SweepConfig {
+            clock: clock(&var)?,
+            sweep_interval: seconds(&var, "SWEEP_INTERVAL_SECS", "60")?,
+            database_url: required(&var, "DATABASE_URL")?,
+            product_path: required(&var, "PRODUCT_PATH")?.into(),
+            health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
+            schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+        })
+    }
+}
+
 impl Config {
     /// Read the settings through `var` (`std::env::var` in the binary, a map in tests).
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
-        let required = |name: &str| {
-            var(name)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("{name} is required"))
-        };
-        let operator_token = required("OPERATOR_TOKEN")?;
-        if operator_token.len() < MIN_TOKEN_LEN
-            || !operator_token.bytes().all(|b| b.is_ascii_graphic())
-        {
-            return Err(format!(
-                "OPERATOR_TOKEN must be at least {MIN_TOKEN_LEN} visible ASCII characters, no spaces"
-            ));
-        }
-        let clock = match var("CLOCK").as_deref().unwrap_or("wall") {
-            "wall" => Clock::Wall,
-            "simulated" => Clock::Simulated,
-            other => return Err(format!("CLOCK={other:?}: wall or simulated")),
-        };
-        let workers: usize = parse(&var, "WORKERS", "4")?;
-        if workers == 0 {
-            return Err("WORKERS must be at least 1".into());
-        }
-        let sweep_secs: u64 = parse(&var, "SWEEP_INTERVAL_SECS", "60")?;
-        if sweep_secs == 0 {
-            return Err("SWEEP_INTERVAL_SECS must be at least 1".into());
-        }
         Ok(Config {
-            database_url: required("DATABASE_URL")?,
-            product_path: required("PRODUCT_PATH")?.into(),
+            operator_token: operator_token(&var)?,
+            clock: clock(&var)?,
+            workers: workers(&var)?,
+            sweep_interval: seconds(&var, "SWEEP_INTERVAL_SECS", "60")?,
+            lease: Lease::from_env(&var)?,
+            database_url: required(&var, "DATABASE_URL")?,
+            product_path: required(&var, "PRODUCT_PATH")?.into(),
             command_addr: parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?,
             operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
-            operator_token,
-            workers,
-            clock,
-            sweep_interval: Duration::from_secs(sweep_secs),
         })
     }
 }

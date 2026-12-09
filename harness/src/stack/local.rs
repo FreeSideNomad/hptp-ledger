@@ -530,6 +530,7 @@ async fn spawn_service(db_url: &str, product: &Path, workers: usize) -> (Service
         workers,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(1),
+        lease: service::config::Lease::default(),
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(service::app::serve(config, command, operator, async {
