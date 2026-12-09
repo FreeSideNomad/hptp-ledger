@@ -6,6 +6,7 @@ members = ["crates/ledger", "crates/intake", "crates/service", "crates/cdc", "cr
 edition = "2024"
 rust-version = "1.85"
 publish = false
+license = "MIT"
 
 # ../transaction-rules-0.2, from the workspace root, is a sibling of this repository.
 [workspace.dependencies]
