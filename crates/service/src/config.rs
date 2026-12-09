@@ -91,10 +91,7 @@ impl Config {
         if sweep_secs == 0 {
             return Err("SWEEP_INTERVAL_SECS must be at least 1".into());
         }
-        let metrics_addr = match var("METRICS_ADDR").filter(|v| !v.is_empty()) {
-            None => None,
-            Some(v) => Some(v.parse().map_err(|e| format!("METRICS_ADDR={v:?}: {e}"))?),
-        };
+        let metrics_addr = telemetry::addr_from(var("METRICS_ADDR"))?;
         Ok(Config {
             database_url: required("DATABASE_URL")?,
             product_path: required("PRODUCT_PATH")?.into(),

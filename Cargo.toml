@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver"]
+members = ["harness", "harness/model", "crates/ledger", "crates/intake", "crates/service", "crates/cdc", "crates/skeleton", "crates/completeness", "crates/readstore", "crates/gl", "crates/recon", "crates/archiver", "crates/telemetry"]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +17,7 @@ readstore = { path = "crates/readstore" }
 gl = { path = "crates/gl" }
 recon = { path = "crates/recon" }
 archiver = { path = "crates/archiver" }
+telemetry = { path = "crates/telemetry" }
 reliable-command = "0.1"
 transaction-rules = { path = "../transaction-rules-0.2" }
 tokio = { version = "1", features = ["full"] }
