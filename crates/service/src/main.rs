@@ -1,5 +1,5 @@
-//! `hptp-ledger [migrate|api|worker|sweep|all]`: the ledger service, one role per process (no
-//! role is `all`). Settings come from the environment (`service::config`).
+//! `hptp-ledger [migrate|api|worker|sweep|all]`: the ledger service, one role per process (with
+//! no argument it runs `all`). Settings come from the environment (`service::config`).
 //!
 //! Each listener it binds is printed to stdout as `hptp-ledger listening <name> <addr>`
 //! (`command`, `operator`, `health` or `metrics`; the bound address, so port 0 shows its real port).
