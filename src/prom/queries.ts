@@ -1,0 +1,93 @@
+// Every PromQL query the UI sends, keyed by node and field (plan 10b spec, "The component
+// diagram", node table). `poll()` sends them in parallel to `<base>/api/v1/query`.
+
+import type { FetchFn } from "../api/harness";
+
+export interface QueryContext {
+  /** Start of the run, ms since the epoch; undefined when no run is going. */
+  runStartedAtMs: number | undefined;
+  nowMs: number;
+}
+export interface Query {
+  node: string;
+  field: string;
+  /** PromQL, given the run's duration in whole seconds (at least 1). */
+  promql: (runSeconds: number) => string;
+}
+export interface Sample { labels: Record<string, string>; value: number }
+export type PollResult = Record<string, Sample[] | null>;
+
+const q = (node: string, field: string, promql: string | ((d: number) => string)): Query =>
+  ({ node, field, promql: typeof promql === "string" ? () => promql : promql });
+
+const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`;
+
+export const QUERIES: readonly Query[] = [
+  q("intake", "by_status", "sum by (status) (rate(hptp_intake_requests_total[10s]))"),
+  q("workers", "commands_per_s", "sum by (worker) (rate(hptp_worker_commands_total[10s]))"),
+  q("workers", "busy", "rate(hptp_worker_busy_seconds_total[10s])"),
+  q("workers", "p99_s", "histogram_quantile(0.99, sum by (worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))"),
+  q("rolls", "by", "sum by (by) (rate(hptp_rolls_total[10s]))"),
+  q("postgres", "commits_per_s", "rate(pg_stat_database_xact_commit[10s])"),
+  q("postgres", "live_rows", 'pg_stat_user_tables_n_live_tup{relname=~"account|ledger_entry|command_outcome"}'),
+  q("postgres", "slot_lag_bytes",
+    'pg_replication_slot_slot_current_wal_lsn{slot_name="ledger_outbox"} - pg_replication_slot_slot_confirmed_flush_lsn{slot_name="ledger_outbox"}'),
+  q("debezium", "events_seen", "debezium_metrics_TotalNumberOfEventsSeen"),
+  q("debezium", "behind_ms", "debezium_metrics_MilliSecondsBehindSource"),
+  q("kafka", "records", 'sum(kafka_topic_partition_current_offset{topic="events"})'),
+  q("kafka", "in_per_s", 'sum(rate(kafka_topic_partition_current_offset{topic="events"}[10s]))'),
+  q("archiver", "objects", run("hptp_archiver_objects_total")),
+  q("archiver", "bytes", run("hptp_archiver_bytes_total")),
+  q("gl", "lines", run("hptp_gl_lines_total")),
+  q("gl", "manifests", run("hptp_gl_manifests_total")),
+  q("readstore", "writes", (d) => `sum by (collection) (increase(hptp_readstore_writes_total[${d}s]))`),
+  q("recon", "reports", run("hptp_recon_reports_total")),
+  q("recon", "checks", run("hptp_recon_checks_total")),
+];
+
+export const keyOf = (query: Query): string => `${query.node}.${query.field}`;
+
+export function buildQuery(query: Query, ctx: QueryContext): string {
+  const secs = ctx.runStartedAtMs === undefined ? 1 : Math.max(1, Math.round((ctx.nowMs - ctx.runStartedAtMs) / 1000));
+  return query.promql(secs);
+}
+
+function parseVector(json: unknown): Sample[] | null {
+  const j = json as { status?: unknown; data?: { resultType?: unknown; result?: unknown } } | null;
+  if (!j || j.status !== "success" || !Array.isArray(j.data?.result)) return null;
+  const out: Sample[] = [];
+  for (const r of j.data.result as Array<{ metric?: Record<string, string>; value?: [number, string] }>) {
+    const v = Number(r.value?.[1]);
+    if (!Number.isFinite(v)) continue; // NaN (e.g. a quantile of nothing) is no value
+    out.push({ labels: r.metric ?? {}, value: v });
+  }
+  return out;
+}
+
+/** One instant query with its own timeout; null on any failure. */
+async function one(base: string, promql: string, timeoutMs: number, fetchImpl: FetchFn): Promise<Sample[] | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${base}/api/v1/query?query=${encodeURIComponent(promql)}`, { signal: ac.signal });
+    if (!res.ok) return null;
+    return parseVector(await res.json());
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Sends every query in parallel; a failed or timed-out query is null. */
+export async function poll(
+  base = "/prom",
+  ctx: QueryContext = { runStartedAtMs: undefined, nowMs: Date.now() },
+  timeoutMs = 500,
+  fetchImpl: FetchFn = (url, init) => fetch(url, init),
+): Promise<PollResult> {
+  const entries = await Promise.all(
+    QUERIES.map(async (query) => [keyOf(query), await one(base, buildQuery(query, ctx), timeoutMs, fetchImpl)] as const),
+  );
+  return Object.fromEntries(entries);
+}

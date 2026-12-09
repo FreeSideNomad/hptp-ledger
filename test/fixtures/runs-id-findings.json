@@ -1,0 +1,5 @@
+[
+  {"check":"V3","transit":"T1","day":"2026-01-02","account":"acct-0007","detail":"posting missing from read store","expected":false},
+  {"check":"liveness","detail":"reader paused by fault schedule","expected":true},
+  {"check":"preflight","detail":"stack fresh","expected":true}
+]

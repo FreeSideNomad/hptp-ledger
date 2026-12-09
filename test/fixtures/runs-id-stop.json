@@ -1,0 +1,1 @@
+{"run_id":"20261209T101500-smoke","profile":"smoke","seed":42,"stack":"deployed","state":"draining","day":"2026-01-02","phase":"drain","started_at":"2026-12-09T10:15:00Z","criteria":{"correctness":"pending","liveness":"pending","performance":"not_set"}}

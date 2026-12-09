@@ -1,0 +1,1 @@
+{"stack":"deployed","fresh":false,"reasons":["ledger_entry has 1204 rows","topic events has 1204 records"],"reset":{"state":"running","step":"up -d","detail":"waiting for health"}}

@@ -1,0 +1,5 @@
+[
+  {"name":"smoke","path":"profiles/smoke.toml","stack":"deployed","accounts":200,"first_day":"2026-01-01","last_day":"2026-01-05"},
+  {"name":"throughput","path":"profiles/throughput.toml","stack":"deployed","accounts":100000,"first_day":"2026-01-01","last_day":"2026-02-02"},
+  {"name":"ci","path":"profiles/ci.toml","stack":"local","accounts":50,"first_day":"2026-01-01","last_day":"2026-01-03"}
+]
