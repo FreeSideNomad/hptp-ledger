@@ -112,13 +112,13 @@ printf '%s\n' "$images" | while read -r image; do
         continue
     fi
     say "  $image"
-    status=0
-    with_limit "$HPTP_PULL_TIMEOUT" docker pull --quiet "$image" >/dev/null || status=$?
-    if [ "$status" = 124 ]; then
+    pull_rc=0
+    with_limit "$HPTP_PULL_TIMEOUT" docker pull --quiet "$image" >/dev/null || pull_rc=$?
+    if [ "$pull_rc" = 124 ]; then
         printf 'run-local: pulling %s took longer than %ss\n' "$image" "$HPTP_PULL_TIMEOUT" >&2
         keychain_hint
         exit 1
-    elif [ "$status" != 0 ]; then
+    elif [ "$pull_rc" != 0 ]; then
         fail "could not pull $image"
     fi
 done
