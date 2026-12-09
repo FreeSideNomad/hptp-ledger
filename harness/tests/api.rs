@@ -31,6 +31,8 @@ struct Fake {
     kind: StackKind,
     not_fresh: Mutex<Vec<String>>,
     release: AtomicBool,
+    /// The stack's default workers per container (on the deployed stack, the last run's).
+    default_workers: Mutex<u32>,
     /// The profile and worker shape the last run was given.
     given: Mutex<Option<(Profile, WorkerShape)>>,
     reset_gate: AtomicBool,
@@ -41,6 +43,7 @@ impl Fake {
         Arc::new(Fake {
             kind,
             not_fresh: Mutex::new(vec![]),
+            default_workers: Mutex::new(4),
             release: AtomicBool::new(false),
             given: Mutex::new(None),
             reset_gate: AtomicBool::new(false),
@@ -54,7 +57,7 @@ impl Backend for Fake {
     }
 
     fn default_workers(&self) -> u32 {
-        4
+        *self.default_workers.lock().unwrap()
     }
 
     fn limits(&self) -> Value {
@@ -1126,6 +1129,50 @@ async fn a_local_stack_runs_one_worker_container_only() {
         .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["run_id"].as_str().unwrap().to_string();
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+}
+
+/// The total is checked as the run would have it: a missing `workers` is the stack's default
+/// (on the deployed stack the last run's, or `.env`'s `WORKERS`), not 1.
+#[tokio::test]
+async fn the_worker_total_counts_the_stacks_default_workers() {
+    let a = api(StackKind::Deployed);
+    *a.fake.default_workers.lock().unwrap() = 64;
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke", "overrides": { "worker_containers": 3 } }),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::BAD_REQUEST, "bad_override"),
+        "{v}"
+    );
+    let m = v["message"].as_str().unwrap();
+    assert!(
+        m.contains("64") && m.contains("192") && m.contains("128"),
+        "{m}"
+    );
+    // two containers of the default 64: 128, accepted
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke", "overrides": { "worker_containers": 2 } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.until(&id, "running").await;
+    let (_, shape) = a.fake.given.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        shape,
+        WorkerShape {
+            workers: 64,
+            containers: 2
+        }
+    );
     a.control.stop(&id).unwrap();
     a.until(&id, "stopped").await;
 }

@@ -618,8 +618,8 @@ impl Deployed {
         }
     }
 
-    /// `docker compose down -v` and `up -d`, then `migrate` and `init` exited 0 and `api`
-    /// healthy (`POST /stack/reset`). The products the harness wrote are removed.
+    /// `docker compose down -v` and `up -d`, then `migrate` and `init` exited 0 and `api` and
+    /// `sweep` healthy (`POST /stack/reset`). The products the harness wrote are removed.
     pub async fn reset(&self, progress: &ResetProgress) -> Result<(), String> {
         progress.step("docker compose down -v");
         self.compose(&["down", "-v", "--remove-orphans"]).await?;
@@ -630,16 +630,16 @@ impl Deployed {
         }
         progress.step("docker compose up -d");
         self.compose(&["up", "-d"]).await?;
-        progress.step("waiting for migrate's and init's exit and api's health");
+        progress.step("waiting for migrate's and init's exit and api's and sweep's health");
         self.wait_ready().await
     }
 
-    /// `migrate` and `init` exited 0, and `api` healthy.
+    /// `migrate` and `init` exited 0, and `api` and `sweep` healthy.
     pub async fn wait_ready(&self) -> Result<(), String> {
         for one_shot in ["migrate", "init"] {
             self.wait_exited_ok(one_shot).await?;
         }
-        self.wait_services_healthy(&["api"]).await
+        self.wait_services_healthy(&["api", "sweep"]).await
     }
 
     /// A one-shot service's container exited 0, within [`HEALTH_LIMIT`].

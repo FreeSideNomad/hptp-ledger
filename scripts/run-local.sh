@@ -305,7 +305,7 @@ main() {
     say "starting the stack and its load service"
     stack up -d --no-build
 
-    say "waiting for the ledger's migrations, the stack's one-shot init and the ledger's api"
+    say "waiting for the ledger's migrations, the stack's one-shot init, and the ledger's api and sweep"
     for one in migrate init; do
         i=0
         until [ "$(stack ps -a --format '{{.State}} {{.ExitCode}}' "$one")" = "exited 0" ]; do
@@ -317,11 +317,13 @@ main() {
             sleep 1
         done
     done
-    i=0
-    until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q api)" 2>/dev/null)" = healthy ]; do
-        i=$((i + 1))
-        [ "$i" -lt 300 ] || fail "api is not healthy after 300 s; see: docker compose -f $STACK_FILE logs api"
-        sleep 1
+    for svc in api sweep; do
+        i=0
+        until [ "$(docker inspect --format '{{.State.Health.Status}}' "$(stack ps -q "$svc")" 2>/dev/null)" = healthy ]; do
+            i=$((i + 1))
+            [ "$i" -lt 300 ] || fail "$svc is not healthy after 300 s; see: docker compose -f $STACK_FILE logs $svc"
+            sleep 1
+        done
     done
 
     i=0

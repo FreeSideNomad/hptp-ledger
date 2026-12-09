@@ -147,12 +147,10 @@ impl Overrides {
         range("workers", self.workers, 1, 64)?;
         range("worker_containers", self.worker_containers, 1, 8)?;
         if let (Some(w), Some(n)) = (self.workers, self.worker_containers) {
-            let total = w * n;
-            if total > MAX_WORKERS_TOTAL {
-                return Err(format!(
-                    "workers {w} × worker_containers {n} = {total} is above {MAX_WORKERS_TOTAL}"
-                ));
-            }
+            check_total(WorkerShape {
+                workers: w,
+                containers: n,
+            })?;
         }
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
@@ -162,6 +160,15 @@ impl Overrides {
                 Err(format!("shape open: rate {rate} must be above 0"))
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The run's worker shape: the overrides over the stack's default workers per container
+    /// (`default_workers`) and one worker container.
+    pub fn worker_shape(&self, default_workers: u32) -> WorkerShape {
+        WorkerShape {
+            workers: self.workers.unwrap_or(default_workers),
+            containers: self.worker_containers.unwrap_or(1),
         }
     }
 
@@ -185,8 +192,10 @@ impl Overrides {
         if let Some(s) = self.shape {
             profile.load = s.into();
         }
-        let workers = self.workers.unwrap_or(workers);
-        let worker_containers = self.worker_containers.unwrap_or(1);
+        let WorkerShape {
+            workers,
+            containers: worker_containers,
+        } = self.worker_shape(workers);
         let params = Params {
             profile: profile.name.clone(),
             seed: profile.seed,
@@ -204,6 +213,21 @@ impl Overrides {
 /// The most intake workers a run may have in all (`workers` × `worker_containers`): the
 /// deployed PostgreSQL's `max_connections=300` leaves room for the rest of the stack.
 pub const MAX_WORKERS_TOTAL: u32 = 128;
+
+/// The shape's total of workers within [`MAX_WORKERS_TOTAL`], or why not.
+pub fn check_total(shape: WorkerShape) -> Result<(), String> {
+    let WorkerShape {
+        workers: w,
+        containers: n,
+    } = shape;
+    let total = w * n;
+    if total > MAX_WORKERS_TOTAL {
+        return Err(format!(
+            "workers {w} × worker_containers {n} = {total} is above {MAX_WORKERS_TOTAL}"
+        ));
+    }
+    Ok(())
+}
 
 /// A run's workers: `workers` per container, in `containers` worker containers (plan 11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -830,6 +854,10 @@ impl RunControl {
             });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
+        // the total as the run would have it: a missing `workers` is the stack's default (on the
+        // deployed stack, the last run's), so the overrides alone cannot tell
+        check_total(overrides.worker_shape(backend.default_workers()))
+            .map_err(ControlError::BadOverride)?;
         let containers = overrides.worker_containers.filter(|n| *n != 1);
         if let (StackKind::Local, Some(n)) = (backend.kind(), containers) {
             return Err(ControlError::BadOverride(format!(

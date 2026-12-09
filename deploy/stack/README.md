@@ -36,8 +36,8 @@ From the repository root:
 
 ```bash
 make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
-                 # exists), wait for migrate and init to exit 0, api's health and
-                 # load's; prints the UI's URL,
+                 # exists), wait for migrate and init to exit 0, api's and sweep's
+                 # health and load's; prints the UI's URL,
                  # http://127.0.0.1:8090/ (the control API on the same address)
 make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the
                  # platform's /metrics on (METRICS.md); prints http://127.0.0.1:9090
@@ -69,7 +69,7 @@ docker compose -f deploy/stack/compose.yaml --profile load down -v
 
 [`.env`](.env) holds the shared settings: passwords (test values; the stack listens on `127.0.0.1` only), host ports, and:
 - **`GL_FIRST_DAY`**: the GL's and reconciliation's first day. Set it to the profile's first day before `make up` (`smoke` and `throughput` start on 2026-12-31). A run refuses a stack whose GL starts on another day.
-- **`WORKERS`** and **`WORKER_CONTAINERS`**: the ledger's intake workers per worker container, and the `worker` containers (default 1), unless a run overrides them (`POST /runs` `overrides.workers` and `overrides.worker_containers`, or `hptp-load run --workers N --worker-containers N`). `worker_containers` is 1–8 and the total, `workers` × `worker_containers`, at most 128 (PostgreSQL's `max_connections=300` leaves room for the rest). The harness passes both on every compose call; at a run's start it runs `up -d --no-deps worker` with the run's values, waits until every worker container is healthy, and checks the number of running `worker` containers and each one's `WORKERS`; it checks again after each ledger restart, and a difference stops the run. `results.json`'s `params` records `workers`, `worker_containers` and `workers_total`.
+- **`WORKERS`** and **`WORKER_CONTAINERS`**: the ledger's intake workers per worker container, and the `worker` containers the stack starts with. A run overrides them with `POST /runs` `overrides.workers` and `overrides.worker_containers`, or `hptp-load run --workers N --worker-containers N`. Without the overrides, a run uses `WORKERS` from here (or the last run's workers) and always one worker container: `.env`'s `WORKER_CONTAINERS` is not a run's default. `worker_containers` is 1–8 and the total, `workers` × `worker_containers`, at most 128 (PostgreSQL's `max_connections=300` leaves room for the rest), counted with the default `workers` when only `worker_containers` is given. The harness passes both on every compose call; at a run's start it runs `up -d --no-deps worker` with the run's values, waits until every worker container is healthy, and checks the number of running `worker` containers and each one's `WORKERS`; it checks again after each ledger restart, and a difference stops the run. `results.json`'s `params` records `workers`, `worker_containers` and `workers_total`.
 
 To change the shape by hand, name only `worker` (a bare `up -d` would run the one-shot `migrate` and `init` again), with the Makefile's settings:
 

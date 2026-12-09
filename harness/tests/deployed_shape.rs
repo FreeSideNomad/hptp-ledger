@@ -292,3 +292,28 @@ async fn applying_the_shape_never_starts_the_one_shot_services() {
     assert_eq!(get(&ups[0].1, "WORKER_CONTAINERS"), Some("3"));
     assert_eq!(d.workers(), 16);
 }
+
+#[tokio::test]
+async fn the_stack_is_ready_once_api_and_sweep_are_healthy() {
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[
+        ("migrate", "m1", &e),
+        ("init", "i1", &e),
+        ("api", "a1", &e),
+        ("sweep", "s1", &e),
+    ]);
+    let d = dir.deployed(&fake);
+    d.wait_ready().await.unwrap();
+    let health: Vec<_> = fake
+        .compose_calls()
+        .into_iter()
+        .filter(|(a, _)| a.iter().any(|x| x == "json"))
+        .map(|(a, _)| a)
+        .collect();
+    assert_eq!(
+        health,
+        [["ps", "-a", "--format", "json", "api", "sweep"]],
+        "{health:?}"
+    );
+}

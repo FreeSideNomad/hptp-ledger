@@ -69,7 +69,7 @@ up:
 	else \
 		echo "docker compose -f deploy/stack/compose.yaml --profile load up -d $(UP_FLAGS)"; $(COMPOSE) --profile load up -d $(UP_FLAGS); \
 	fi
-	@echo "waiting for migrate's and init's exit and api's health"
+	@echo "waiting for migrate's and init's exit and api's and sweep's health"
 	@for one in migrate init; do \
 		i=0; until [ "$$($(COMPOSE) ps -a --format '{{.State}} {{.ExitCode}}' $$one)" = "exited 0" ]; do \
 			case "$$($(COMPOSE) ps -a --format '{{.State}}' $$one)" in exited) \
@@ -77,8 +77,10 @@ up:
 			i=$$((i + 1)); [ $$i -lt 300 ] || { echo "$$one did not finish"; exit 1; }; sleep 1; \
 		done; \
 	done
-	@i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q api) 2>/dev/null)" = healthy ]; do \
-		i=$$((i + 1)); [ $$i -lt 300 ] || { echo "api is not healthy"; exit 1; }; sleep 1; \
+	@for svc in api sweep; do \
+		i=0; until [ "$$(docker inspect --format '{{.State.Health.Status}}' $$($(COMPOSE) ps -q $$svc) 2>/dev/null)" = healthy ]; do \
+			i=$$((i + 1)); [ $$i -lt 300 ] || { echo "$$svc is not healthy"; exit 1; }; sleep 1; \
+		done; \
 	done
 	@mkdir -p runs
 	@if [ "$(HOST_LOAD)" = 1 ]; then \
