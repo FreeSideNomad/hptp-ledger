@@ -5,7 +5,11 @@
 //! hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N]
 //!                              [--commands-per-day N] [--runs DIR]
 //! hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR]
+//!                 [--allow-remote]
 //! ```
+//!
+//! `serve` listens on a loopback address only, unless `--allow-remote` is given: the API has
+//! no authentication.
 //!
 //! The `Local` stack (testcontainers) is the only one until Task 9 adds `Deployed`.
 
@@ -18,31 +22,49 @@ use std::time::Duration;
 use harness::api::{self, Access};
 use harness::control::{LocalBackend, Overrides, RunControl, RunState};
 use harness::measure::Snapshot;
-use harness::profile::{Profile, StackKind};
+use harness::profile::Profile;
 
 const USAGE: &str = "usage:
   hptp-load run <profile.toml> [--seed N] [--workers N] [--accounts N] [--commands-per-day N] [--runs DIR]
-  hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR]";
+  hptp-load serve [--addr 127.0.0.1:8090] [--ui-origin URL] [--profiles DIR] [--runs DIR] [--allow-remote]";
 
 struct Args {
     positional: Vec<String>,
     flags: Vec<(String, String)>,
+    /// Flags without a value.
+    switches: Vec<String>,
 }
+
+/// The flags that take no value.
+const SWITCHES: [&str; 1] = ["allow-remote"];
 
 impl Args {
     fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
         let mut positional = Vec::new();
         let mut flags = Vec::new();
+        let mut switches = Vec::new();
         let mut it = args.peekable();
         while let Some(a) = it.next() {
-            if let Some(name) = a.strip_prefix("--") {
+            if let Some(name) = a.strip_prefix("--").filter(|n| SWITCHES.contains(n)) {
+                switches.push(name.to_string());
+            } else if let Some(name) = a.strip_prefix("--") {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
                 flags.push((name.to_string(), v));
             } else {
                 positional.push(a);
             }
         }
-        Ok(Args { positional, flags })
+        Ok(Args {
+            positional,
+            flags,
+            switches,
+        })
+    }
+
+    fn switch(&mut self, name: &str) -> bool {
+        let had = self.switches.iter().any(|s| s == name);
+        self.switches.retain(|s| s != name);
+        had
     }
 
     fn take(&mut self, name: &str) -> Option<String> {
@@ -60,9 +82,9 @@ impl Args {
     }
 
     fn done(&self) -> Result<(), String> {
-        match self.flags.first() {
-            Some((n, _)) => Err(format!("unknown option --{n}")),
-            None => Ok(()),
+        match (self.flags.first(), self.switches.first()) {
+            (Some((n, _)), _) | (None, Some(n)) => Err(format!("unknown option --{n}")),
+            (None, None) => Ok(()),
         }
     }
 }
@@ -101,11 +123,6 @@ async fn run(mut args: Args) -> Result<ExitCode, String> {
         return Err(USAGE.into());
     };
     let profile = Profile::load(path).map_err(|e| format!("{path}: {e}"))?;
-    if profile.stack != StackKind::Local {
-        return Err(format!(
-            "{path}: the deployed stack comes with Task 9; only local profiles run for now"
-        ));
-    }
     let seed = args.number("seed")?;
     let overrides = Overrides {
         workers: args.number("workers")?,
@@ -161,6 +178,19 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         .unwrap_or_else(|| "127.0.0.1:8090".into())
         .parse()
         .map_err(|e| format!("--addr: {e}"))?;
+    let allow_remote = args.switch("allow-remote");
+    if !addr.ip().is_loopback() {
+        if !allow_remote {
+            return Err(format!(
+                "--addr {addr} is not a loopback address: the API has no authentication; give \
+                 --allow-remote to serve it anyway"
+            ));
+        }
+        eprintln!(
+            "hptp-load: WARNING: serving the control API on {addr}, which is not loopback; it \
+             has no authentication"
+        );
+    }
     let ui_origin = args.take("ui-origin");
     let profiles = args
         .take("profiles")

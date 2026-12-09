@@ -586,6 +586,48 @@ pub struct Scope<'a> {
     pub transits: Vec<i32>,
     pub first: Date,
     pub last: Date,
+    /// The accounts whose postings V4 and V6 compare one by one.
+    pub sample: Sample,
+}
+
+/// A seeded sample of the accounts, by opening `txn_id` (spec, V4: "a seeded 1% sample in
+/// `throughput`"): an account is in it when the SHA-256 of the run's seed and its opening
+/// `txn_id`, read as a fraction of 2^64, is below `share`. The same seed gives the same sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub seed: u64,
+    pub share: f64,
+}
+
+impl Sample {
+    /// Every account.
+    pub fn all() -> Sample {
+        Sample {
+            seed: 0,
+            share: 1.0,
+        }
+    }
+
+    /// The profile's: its `postings_sample` share, seeded by its seed.
+    pub fn of(profile: &crate::profile::Profile) -> Sample {
+        Sample {
+            seed: profile.seed,
+            share: profile.postings_sample,
+        }
+    }
+
+    pub fn holds(&self, key: Uuid) -> bool {
+        if self.share >= 1.0 {
+            return true;
+        }
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.seed.to_le_bytes());
+        h.update(key.as_bytes());
+        let d = h.finalize();
+        let n = u64::from_le_bytes(d[..8].try_into().expect("8 bytes"));
+        (n as f64 / 18_446_744_073_709_551_616.0) < self.share
+    }
 }
 
 impl Scope<'_> {
@@ -622,6 +664,8 @@ pub struct TruthAccount {
     /// The model holds it; otherwise it is the ledger's record (V4 reports it).
     pub known: bool,
     pub postings: Vec<Line>,
+    /// Its postings are compared one by one (V6): in the [`Sample`], or the ledger's record.
+    pub sampled: bool,
     /// The model's last day closed (known accounts only).
     pub closed_through: Option<Date>,
 }
@@ -687,6 +731,7 @@ impl Truth {
                         opened_on,
                         known: true,
                         postings,
+                        sampled: scope.sample.holds(*key),
                         closed_through: scope.model.state(*key).closed_through,
                     },
                 );
@@ -710,6 +755,7 @@ impl Truth {
                         opened_on: s.opened_on,
                         known: false,
                         postings,
+                        sampled: true,
                         closed_through: None,
                     },
                 );
@@ -842,7 +888,8 @@ fn ids(set: impl IntoIterator<Item = i64>) -> String {
 
 /// V4 (spec): the ledger, through contract 3, for every account. Its `version` and `last_hash`
 /// equal the last version observed and the hash of its original bytes; its positions,
-/// `open_day`, `failed_through` and postings from the first day equal the model's. An account
+/// `open_day` and `failed_through` equal the model's, and, for the accounts in the scope's
+/// [`Sample`], its postings from the first day too. An account
 /// the ledger holds and the model never opened is one finding.
 pub fn ledger(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
     let mut findings: Vec<Finding> = outputs
@@ -936,6 +983,7 @@ pub fn ledger(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
             let want: Vec<Line> = m
                 .postings(*key)
                 .iter()
+                .filter(|_| scope.sample.holds(*key))
                 .filter(|p| p.booking_date >= scope.first)
                 .map(|p| Line {
                     booking_date: p.booking_date,
@@ -958,8 +1006,11 @@ pub fn ledger(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
                     txn_id: p.txn_id,
                 })
                 .collect();
-            if let Some(d) = bag_differ(&want, &got) {
-                diffs.push(format!("postings: {d}"));
+            // postings for the sampled accounts only; positions and versions for every one
+            if scope.sample.holds(*key) {
+                if let Some(d) = bag_differ(&want, &got) {
+                    diffs.push(format!("postings: {d}"));
+                }
             }
         }
         if !diffs.is_empty() {
@@ -1107,8 +1158,11 @@ pub fn read_store(truth: &Truth, rs: &ReadStoreRead, ledger: &LedgerRead) -> Vec
             .iter()
             .map(|p| key(p.booking_date, &p.posting_type, p.adjustment, p.amount))
             .collect();
-        if let Some(d) = bag_differ(&want, &got) {
-            diffs.push(format!("postings: {d}"));
+        // one by one for the sampled accounts (spec, V6: "per-account postings as V4")
+        if a.sampled {
+            if let Some(d) = bag_differ(&want, &got) {
+                diffs.push(format!("postings: {d}"));
+            }
         }
         if let Some(p) = stored.iter().find(|p| p.transit_id != a.transit) {
             diffs.push(format!("a posting of transit {}", p.transit_id));

@@ -75,11 +75,16 @@ fn error(code: StatusCode, name: &str, message: impl Into<String>) -> Response {
 
 fn refuse(e: ControlError) -> Response {
     let (status, code) = e.code();
-    error(
+    let mut body = json!({ "error": code, "message": e.message() });
+    // `run_active` names the run not ended
+    if let ControlError::RunActive(id) = &e {
+        body["run_id"] = json!(id);
+    }
+    (
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        code,
-        e.message(),
+        axum::Json(body),
     )
+        .into_response()
 }
 
 fn ok(status: StatusCode, v: impl serde::Serialize) -> Response {

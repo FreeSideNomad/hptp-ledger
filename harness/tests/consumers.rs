@@ -217,6 +217,7 @@ fn scope<'a>(profile: &Profile, outcome: &'a RunOutcome, model: &'a Model) -> Sc
         transits: transits(profile),
         first: profile.first_day,
         last: profile.last_day,
+        sample: harness::verify::Sample::of(profile),
     }
 }
 

@@ -313,8 +313,8 @@ pub struct Driver {
     hook: Option<Arc<dyn AnswerHook>>,
     keep_events: bool,
     keep_log: bool,
-    /// Open loop: when the next command may start.
-    next_slot: tokio::sync::Mutex<Instant>,
+    /// Open loop: the current intake's arrival schedule (none outside an intake).
+    arrivals: Mutex<Option<Arrivals>>,
     /// Findings a test causes on purpose ([`Driver::allow`]), besides the schedule's.
     allowed: Allowed,
     /// Whether the service runs the poisoned product now.
@@ -364,7 +364,7 @@ impl Driver {
             hook: None,
             keep_events: false,
             keep_log: false,
-            next_slot: tokio::sync::Mutex::new(Instant::now()),
+            arrivals: Mutex::new(None),
             allowed: Allowed::none(),
             poisoned: AtomicBool::new(false),
             rewritten: Mutex::new(None),
@@ -487,16 +487,21 @@ impl Driver {
     /// answer counts; `None` if none came. The service's address is read on each attempt, so a
     /// restarted service is found.
     pub async fn send(&self, path: &str, body: &Value, txn_id: Uuid) -> (Option<u16>, Vec<Answer>) {
-        if let Load::Open { rate } = self.profile.load {
-            let wait = {
-                let mut slot = self.next_slot.lock().await;
-                let now = Instant::now();
-                let at = (*slot).max(now);
-                *slot = at + Duration::from_secs_f64(1.0 / rate);
-                at - now
-            };
-            tokio::time::sleep(wait).await;
-        }
+        // open loop: the command is due at its slot, and its latency counts from there, however
+        // late the account's previous answer let it be sent (no coordinated omission)
+        let slot = self
+            .arrivals
+            .lock()
+            .expect("the arrivals")
+            .as_mut()
+            .map(Arrivals::take);
+        let due = match slot {
+            Some(at) => {
+                tokio::time::sleep_until(at.into()).await;
+                at
+            }
+            None => Instant::now(),
+        };
         let start = Instant::now();
         let mut backoff = FIRST_BACKOFF;
         let mut answers = Vec::new();
@@ -531,7 +536,7 @@ impl Driver {
             if let Some(s) = status.filter(|s| !discarded && !again(*s)) {
                 if s == 202 {
                     if let Some(m) = self.measure() {
-                        m.accepted(now_ms(), start.elapsed());
+                        m.accepted(now_ms(), latency(due, Instant::now()));
                     }
                 }
                 return (Some(s), answers);
@@ -661,9 +666,6 @@ impl Driver {
             if day > first {
                 // V1 to V3 at the barrier: booking day D − 1 is complete once D's barrier passed
                 let booking = day.yesterday().expect("a day after the first");
-                if let Some(m) = self.measure() {
-                    m.day_closed(booking, now_ms());
-                }
                 let new = self.verify_day(booking, &mut recorded);
                 self.found(control, &mut findings, new);
             }
@@ -693,9 +695,6 @@ impl Driver {
             })
             .await?;
             last_closed = true;
-            if let Some(m) = self.measure() {
-                m.day_closed(last, now_ms());
-            }
             let new = self.verify_day(last, &mut recorded);
             self.found(control, &mut findings, new);
             let new = self.verify_day(after, &mut recorded);
@@ -728,10 +727,14 @@ impl Driver {
         }
         let skipped = std::mem::take(&mut *self.skipped.lock().expect("the skipped"));
         self.found(control, &mut findings, skipped);
-        let new = self.queue_empty(&admin).await;
-        self.found(control, &mut findings, new);
-        let new = self.tsq_empty().await;
-        self.found(control, &mut findings, new);
+        // a stopped run leaves commands queued and parked by design: V3's end checks are a
+        // finished run's
+        if !stopped {
+            let new = self.queue_empty(&admin).await;
+            self.found(control, &mut findings, new);
+            let new = self.tsq_empty().await;
+            self.found(control, &mut findings, new);
+        }
         let new = self.observer.take_findings();
         self.found(control, &mut findings, new);
         let rewritten = *self.rewritten.lock().expect("the rewrite");
@@ -756,6 +759,7 @@ impl Driver {
                     transits: self.transits(),
                     first,
                     last,
+                    sample: verify::Sample::of(&self.profile),
                 };
                 let new = verify::outputs(&scope, &read);
                 self.found(control, &mut findings, new);
@@ -1026,6 +1030,10 @@ impl Driver {
                 }
                 Step::Barrier => {
                     self.barrier(day).await?;
+                    // the day's outputs' lag counts from its own barrier (spec, "Output lag")
+                    if let Some(m) = self.measure() {
+                        m.barrier(day, now_ms());
+                    }
                     // a full-volume day's intake, to its barrier: the headline's window
                     if let (Some(from), Some(m)) = (intake_from, self.measure()) {
                         if self.profile.has_commands(day) {
@@ -1357,6 +1365,22 @@ impl Driver {
         kills: &[(Kill, When)],
     ) -> Result<(), DriveError> {
         // openings, then the ids of those accepted, from `account_opened`
+        // open loop: a fixed arrival schedule from the intake's start
+        *self.arrivals.lock().expect("the arrivals") = match self.profile.load {
+            Load::Open { rate } => Some(Arrivals::new(Instant::now(), rate)),
+            Load::Closed { .. } => None,
+        };
+        let r = self.intake_steps(control, day, kills).await;
+        *self.arrivals.lock().expect("the arrivals") = None;
+        r
+    }
+
+    async fn intake_steps(
+        &self,
+        control: &Run,
+        day: Date,
+        kills: &[(Kill, When)],
+    ) -> Result<(), DriveError> {
         let opening: Vec<&AccountPlan> = self.plans.iter().filter(|p| p.open_day == day).collect();
         if !opening.is_empty() {
             control.set_phase(Phase::Opening);
@@ -1764,6 +1788,37 @@ impl Driver {
     }
 }
 
+/// An open loop's arrival schedule (spec, "Load shape"): the n-th command of an intake is due
+/// at its start + n / rate, whatever the answers. A slot already past is taken as it is: the
+/// schedule never moves to now, so a slow answer shows in the latency of the commands after it.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrivals {
+    next: Instant,
+    gap: Duration,
+}
+
+impl Arrivals {
+    pub fn new(start: Instant, rate: f64) -> Arrivals {
+        Arrivals {
+            next: start,
+            gap: Duration::from_secs_f64(1.0 / rate),
+        }
+    }
+
+    /// The next slot.
+    pub fn take(&mut self) -> Instant {
+        let at = self.next;
+        self.next += self.gap;
+        at
+    }
+}
+
+/// A command's latency: from when it was due (its slot in an open loop, its send in a closed
+/// one) to its answer.
+pub fn latency(due: Instant, answered: Instant) -> Duration {
+    answered.saturating_duration_since(due)
+}
+
 /// What an answer to a TSQ retry or cancel means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TsqAnswer {
@@ -1801,6 +1856,26 @@ fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_loop_slots_follow_the_schedule_not_the_answers() {
+        let t = Instant::now();
+        let mut a = Arrivals::new(t, 100.0);
+        let ms = |n: u64| Duration::from_millis(n);
+        assert_eq!(a.take(), t);
+        // one account: its first command (slot t) answered slowly, at t + 1 s; its second is
+        // sent only then, but its slot stays t + 10 ms
+        let answered_first = t + ms(1_000);
+        let second = a.take();
+        assert_eq!(second, t + ms(10));
+        let answered_second = answered_first + ms(5);
+        // 995 ms: the slow answer before it counts, not only its own 5 ms
+        assert_eq!(latency(second, answered_second), ms(995));
+        assert_eq!(latency(t, answered_first), ms(1_000));
+        // the schedule does not move to now: the third slot is t + 20 ms
+        assert_eq!(a.take(), t + ms(20));
+        assert_eq!(latency(t + ms(30), t + ms(20)), Duration::ZERO);
+    }
 
     #[test]
     fn a_tsq_answer_other_than_success_is_settled_by_looking() {

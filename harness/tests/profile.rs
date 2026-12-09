@@ -37,6 +37,8 @@ fn the_three_profiles_load() {
     assert_eq!(ci.faults, FaultSet::all());
     assert!(ci.full_volume_days.is_none());
     assert!(matches!(ci.load, Load::Closed { .. }));
+    // V4's postings: every account but in `throughput`
+    assert_eq!(ci.postings_sample, 1.0);
 
     let smoke = Profile::load(profile_path("smoke")).unwrap();
     assert_eq!(smoke.stack, StackKind::Deployed);
@@ -57,6 +59,8 @@ fn the_three_profiles_load() {
     // No profile sets a threshold yet.
     assert_eq!(t.thresholds, Default::default());
     assert_eq!(t.drain_timeout.as_secs(), 3600);
+    assert_eq!(t.postings_sample, 0.01);
+    assert_eq!(smoke.postings_sample, 1.0);
 }
 
 #[test]

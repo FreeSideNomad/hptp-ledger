@@ -500,6 +500,8 @@ pub struct StackStatus {
     pub fresh: bool,
     pub reasons: Vec<String>,
     pub reset: Option<ResetState>,
+    /// The run not ended, if any.
+    pub current_run: Option<String>,
 }
 
 /// What runs a profile on a stack.
@@ -530,7 +532,13 @@ pub trait Backend: Send + Sync + 'static {
 /// Why the control refused (the control API's error codes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlError {
-    RunActive,
+    /// The id of the run not ended.
+    RunActive(String),
+    /// The profile is for another stack than the one served.
+    StackMismatch {
+        profile: StackKind,
+        stack: StackKind,
+    },
     StackNotFresh(Vec<String>),
     NoProfile(String),
     BadOverride(String),
@@ -547,7 +555,8 @@ impl ControlError {
     /// The HTTP status and the error code.
     pub fn code(&self) -> (u16, &'static str) {
         match self {
-            ControlError::RunActive => (409, "run_active"),
+            ControlError::RunActive(_) => (409, "run_active"),
+            ControlError::StackMismatch { .. } => (409, "stack_mismatch"),
             ControlError::StackNotFresh(_) => (409, "stack_not_fresh"),
             ControlError::NoProfile(_) => (404, "no_profile"),
             ControlError::BadOverride(_) => (400, "bad_override"),
@@ -563,7 +572,12 @@ impl ControlError {
 
     pub fn message(&self) -> String {
         match self {
-            ControlError::RunActive => "a run is not ended".into(),
+            ControlError::RunActive(id) => format!("run {id} is not ended"),
+            ControlError::StackMismatch { profile, stack } => format!(
+                "the profile is for the {} stack; this serves the {} stack",
+                kind_name(*profile),
+                kind_name(*stack)
+            ),
             ControlError::StackNotFresh(r) => format!("the stack is not fresh: {}", r.join("; ")),
             ControlError::NoProfile(p) => format!("no profile {p}"),
             ControlError::BadOverride(e) => e.clone(),
@@ -575,6 +589,13 @@ impl ControlError {
             ControlError::NotDeployed => "only the deployed stack can be reset".into(),
             ControlError::Internal(e) => e.clone(),
         }
+    }
+}
+
+fn kind_name(k: StackKind) -> &'static str {
+    match k {
+        StackKind::Local => "local",
+        StackKind::Deployed => "deployed",
     }
 }
 
@@ -715,8 +736,11 @@ impl RunControl {
         lock(&self.inner.current).clone()
     }
 
-    fn active(&self) -> bool {
-        self.current().is_some_and(|r| !r.state().ended())
+    /// The id of the run not ended, if any.
+    pub fn active(&self) -> Option<String> {
+        self.current()
+            .filter(|r| !r.state().ended())
+            .map(|r| r.id())
     }
 
     /// Starts the profile named `name` (`POST /runs`).
@@ -726,8 +750,8 @@ impl RunControl {
         seed: Option<u64>,
         overrides: Overrides,
     ) -> Result<Arc<Run>, ControlError> {
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
         }
         let profile = self
             .profiles()
@@ -748,14 +772,20 @@ impl RunControl {
         overrides: Overrides,
     ) -> Result<Arc<Run>, ControlError> {
         let _starting = self.inner.starting.lock().await;
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
+        }
+        let backend = self.inner.backend.clone();
+        if profile.stack != backend.kind() {
+            return Err(ControlError::StackMismatch {
+                profile: profile.stack,
+                stack: backend.kind(),
+            });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);
         }
-        let backend = self.inner.backend.clone();
         let reasons = backend
             .freshness()
             .await
@@ -764,6 +794,11 @@ impl RunControl {
             return Err(ControlError::StackNotFresh(reasons));
         }
         let (profile, params) = overrides.apply(profile, seed, backend.default_workers());
+        if let Some(a) = overrides.accounts {
+            // the fault schedule must still find its cohorts among the accounts
+            crate::faults::Schedule::from(&profile, &crate::generate::Generator::new(&profile))
+                .map_err(|e| ControlError::BadOverride(format!("accounts {a}: {e}")))?;
+        }
         let started = Timestamp::now();
         let run_id = self.new_id(started, &profile.name);
         let dir = self.inner.runs.join(&run_id);
@@ -860,6 +895,17 @@ impl RunControl {
              time: two clocks"
                 .to_string(),
         ];
+        notes.push(
+            "in a closed loop the publish latency of a command answered 202 includes the queue's \
+             backlog ahead of it"
+                .into(),
+        );
+        notes.push(
+            "the headline pools every full-volume day's 1-second buckets, each day windowed by \
+             its first and last publication (broker time) and trimmed by 5% at each end"
+                .into(),
+        );
+        notes.extend(figures.notes.iter().cloned());
         if cfg!(target_os = "macos") {
             notes.push(
                 "macOS: the brokers run in Docker Desktop's VM, whose clock can drift from the \
@@ -890,14 +936,27 @@ impl RunControl {
             "notes": notes,
         });
         let dir = self.inner.runs.join(&status.run_id);
-        let written = write_json(&dir.join("findings.json"), &json!(findings))
-            .and_then(|()| {
-                let log = run.measure().hdr_log(status.started_at)?;
-                std::fs::write(dir.join("latency.hlog"), log).map_err(|e| e.to_string())
-            })
-            .and_then(|()| write_json(&dir.join("results.json"), &results));
-        if let Err(e) = written {
-            tracing::error!("run {}: writing its results: {e}", status.run_id);
+        // each file on its own: results.json first, and a failure of one leaves the others
+        let written = [
+            (
+                "results.json",
+                write_json(&dir.join("results.json"), &results),
+            ),
+            (
+                "findings.json",
+                write_json(&dir.join("findings.json"), &json!(findings)),
+            ),
+            (
+                "latency.hlog",
+                run.measure().hdr_log(status.started_at).and_then(|log| {
+                    std::fs::write(dir.join("latency.hlog"), log).map_err(|e| e.to_string())
+                }),
+            ),
+        ];
+        for (file, r) in written {
+            if let Err(e) = r {
+                tracing::error!("run {}: writing {file}: {e}", status.run_id);
+            }
         }
         run.end(state, criteria, results);
     }
@@ -999,6 +1058,7 @@ impl RunControl {
             fresh,
             reasons,
             reset: self.inner.reset.get(),
+            current_run: self.active(),
         }
     }
 
@@ -1007,8 +1067,8 @@ impl RunControl {
         if self.kind() != StackKind::Deployed {
             return Err(ControlError::NotDeployed);
         }
-        if self.active() {
-            return Err(ControlError::RunActive);
+        if let Some(id) = self.active() {
+            return Err(ControlError::RunActive(id));
         }
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);

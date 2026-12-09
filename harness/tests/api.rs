@@ -247,9 +247,11 @@ async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
     let a = api(StackKind::Local);
     let id = a.start().await;
     assert!(id.ends_with("-ci"), "{id}");
-    // one run at a time
+    // one run at a time; the refusal names the run, and so does GET /stack
     let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
+    assert_eq!(a.get("/stack").await.1["current_run"], id.as_str());
 
     let st = a.until(&id, "running").await;
     assert_eq!(st["run_id"], id.as_str());
@@ -318,6 +320,7 @@ async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
     assert!(st.get("phase").is_none());
     let (s, v) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "ended"));
+    assert_eq!(a.get("/stack").await.1["current_run"], Value::Null);
 
     let (s, r) = a.get(&format!("/runs/{id}/results")).await;
     assert_eq!(s, StatusCode::OK);
@@ -455,6 +458,19 @@ async fn a_start_is_refused_with_the_contracts_codes() {
     }
     let (s, v) = a.post("/runs", json!({ "seed": 1 })).await;
     assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_request"));
+    // too few accounts for the fault schedule's cohorts: named at the start
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "accounts": 4 } }),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_override"));
+    assert!(v["message"].as_str().unwrap().contains("accounts 4"), "{v}");
+    // a deployed profile on the local stack
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "stack_mismatch"));
+    assert!(v["message"].is_string());
 
     *a.fake.not_fresh.lock().unwrap() = vec!["2 transits exist".into()];
     let (s, v) = a.post("/runs", json!({ "profile": "ci" })).await;
@@ -464,7 +480,10 @@ async fn a_start_is_refused_with_the_contracts_codes() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "stack": "local", "fresh": false, "reasons": ["2 transits exist"], "reset": null })
+        json!({
+            "stack": "local", "fresh": false, "reasons": ["2 transits exist"], "reset": null,
+            "current_run": null
+        })
     );
     assert!(a.get("/runs").await.1.as_array().unwrap().is_empty());
 }
@@ -494,7 +513,9 @@ async fn the_local_stack_is_fresh_and_cannot_be_reset() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({ "stack": "local", "fresh": true, "reasons": [], "reset": null })
+        json!({
+            "stack": "local", "fresh": true, "reasons": [], "reset": null, "current_run": null
+        })
     );
     let (s, v) = a.post("/stack/reset", json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "not_deployed"));
@@ -522,10 +543,13 @@ async fn a_deployed_reset_reports_its_progress() {
     assert_eq!(done["reset"]["state"], "done", "{done}");
     assert_eq!(done["reset"]["step"], "waiting for health");
 
-    // no reset while a run is not ended
-    let id = a.start().await;
+    // no reset while a run is not ended (a deployed profile, on the deployed stack)
+    let (s, v) = a.post("/runs", json!({ "profile": "smoke" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
     let (s, v) = a.post("/stack/reset", json!({})).await;
     assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "run_active"));
+    assert_eq!(v["run_id"], id.as_str());
     a.control.stop(&id).unwrap();
     a.until(&id, "stopped").await;
 }
@@ -689,4 +713,42 @@ async fn the_stream_sends_a_snapshot_each_second_then_ended_then_closes() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1["state"], "passed");
     std::mem::forget(b);
+}
+
+/// A request through a proxy carries no `Origin`: accepted on every method.
+#[tokio::test]
+async fn a_request_without_origin_passes() {
+    let a = api(StackKind::Local);
+    let (s, _) = a.get("/profiles").await;
+    assert_eq!(s, StatusCode::OK);
+    // `post` sends no Origin
+    let id = a.start().await;
+    let (s, _) = a.post(&format!("/runs/{id}/stop"), json!({})).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    a.until(&id, "stopped").await;
+}
+
+/// `GET /runs`: the current run with its live state, and the past ones, newest first.
+#[tokio::test]
+async fn the_current_run_is_listed_with_the_past_ones_newest_first() {
+    let a = api(StackKind::Local);
+    let first = a.start().await;
+    a.control.stop(&first).unwrap();
+    a.until(&first, "stopped").await;
+    // a later start second, so the ids differ by time
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let second = a.start().await;
+    a.until(&second, "running").await;
+    let (s, list) = a.get("/runs").await;
+    assert_eq!(s, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert_eq!(list[0]["run_id"], second.as_str());
+    assert_eq!(list[0]["state"], "running");
+    assert!(list[0].get("ended_at").is_none());
+    assert_eq!(list[1]["run_id"], first.as_str());
+    assert_eq!(list[1]["state"], "stopped");
+    assert!(list[1]["ended_at"].is_string());
+    a.control.stop(&second).unwrap();
+    a.until(&second, "stopped").await;
 }
