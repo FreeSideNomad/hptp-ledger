@@ -476,8 +476,62 @@ async fn lock_row(tx: &tokio_postgres::Transaction<'_>, x: i64) {
         .unwrap();
 }
 
-/// How long the test holds each of the two locks after worker A meets it.
-const HOLD: Duration = Duration::from_millis(3500);
+/// How long the test holds D1's `txn_id` lock after worker A waits on it.
+const ADVISORY_HOLD: Duration = Duration::from_millis(3000);
+
+/// What [`expire_lease_inside`] saw.
+struct Expired<T> {
+    /// What `second_read` returned: D1 was read again.
+    seen: T,
+    /// A was in its transaction, blocked on the row, just before the commit.
+    a_open: bool,
+    /// When the test committed the row (before sending the commit).
+    committed: Instant,
+}
+
+/// Tests 3 and 3b's two locks, met by worker A one after the other inside `post`. When A
+/// waits on D1's `txn_id` lock the test holds it [`ADVISORY_HOLD`] more, then releases it, so
+/// A holds it and waits on the row. Then it polls `second_read` until D1 is read again (A's
+/// lease expired), samples whether A is still in its transaction and blocked on the row, and
+/// commits the row at once. Fails unless A's row wait stayed under the statement timeout.
+async fn expire_lease_inside<T, F, Fut>(
+    c: &Client,
+    h: &Held,
+    tx: tokio_postgres::Transaction<'_>,
+    mut second_read: F,
+) -> Expired<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let a = waits_on_advisory(c, "hptp-ledger worker", h.advisory_pid).await;
+    tokio::time::sleep(ADVISORY_HOLD).await;
+    let releasing = Instant::now();
+    unlock_command(&h.advisory, h.d1.0).await;
+    // A now holds D1's txn_id lock and waits on the row
+    blocked_by(c, a, h.row_pid).await;
+    let timeout = Duration::from_secs(LEASE.statement_timeout_secs as u64);
+    let seen = within(
+        timeout.saturating_sub(releasing.elapsed()),
+        "D1 read again before A's row wait times out",
+        &mut second_read,
+    )
+    .await;
+    let a_open = in_transaction(c, a).await && is_blocked_by(c, a, h.row_pid).await;
+    let committed = Instant::now();
+    tx.commit().await.unwrap();
+    // an upper bound on A's row wait: from before the release to after the commit returned
+    let row_wait = releasing.elapsed();
+    assert!(
+        row_wait < timeout,
+        "A's row wait reached the statement timeout: {row_wait:?}"
+    );
+    Expired {
+        seen,
+        a_open,
+        committed,
+    }
+}
 
 /// Spec test 1: three worker processes, two workers each, keep each account's order, and run
 /// each command once.
@@ -511,10 +565,11 @@ async fn no_group_runs_two_messages_at_once() {
     settled(&db.client, &sent, &sent).await;
 }
 
-/// Spec test 3: worker A's lease on D1 expires while A is inside `post` (two lock waits of
-/// 3.5 s, each below the 4 s statement timeout, together beyond the 6 s visibility). Worker B
-/// reads D1 again while A's transaction is open, waits for A, finds the outcome, and deletes
-/// D1; D2 starts only after that.
+/// Spec test 3: worker A's lease on D1 expires while A is inside `post`: two lock waits, each
+/// below the 4 s statement timeout, together beyond the 6 s visibility (the `txn_id` lock held
+/// 3 s, then the row until D1 is read again; see [`expire_lease_inside`]). Worker B reads D1
+/// again while A's transaction is open, waits for A, finds the outcome, and deletes D1; D2
+/// starts only after that.
 #[tokio::test]
 async fn a_lease_expiring_inside_the_ledger() {
     let _serial = SERIAL.lock().await;
@@ -531,16 +586,11 @@ async fn a_lease_expiring_inside_the_ledger() {
         clock: SIM,
     }));
     let (stop, tasks) = spawn_workers(&db, 2, rec.clone(), LEASE.worker_config());
-    let a = waits_on_advisory(c, "hptp-ledger worker", h.advisory_pid).await;
-    tokio::time::sleep(HOLD).await;
-    unlock_command(&h.advisory, d1).await;
-    let released = tokio::time::Instant::now();
-    // A now holds D1's txn_id lock and waits on the row
-    blocked_by(c, a, h.row_pid).await;
-    tokio::time::sleep_until(released + HOLD).await;
-    let a_open = in_transaction(c, a).await && is_blocked_by(c, a, h.row_pid).await;
-    let committed = Instant::now();
-    tx.commit().await.unwrap();
+    let e = expire_lease_inside(c, &h, tx, || async {
+        (rec.runs_of(d1).len() >= 2).then_some(())
+    })
+    .await;
+    let (a_open, committed) = (e.a_open, e.committed);
 
     drained(c, Duration::from_secs(60)).await;
     stop_workers(stop, tasks).await;
@@ -555,7 +605,7 @@ async fn a_lease_expiring_inside_the_ledger() {
     );
     let (first, second) = (&runs[0], &runs[1]);
     // the lease expired: B started while A still waited inside its transaction, and before a
-    // 10 s backoff after A's 7 s could have let anyone read D1 again
+    // 10 s backoff after A's run could have let anyone read D1 again
     assert!(second.start < committed, "{runs:?}");
     assert!(
         second.start < first.start + Duration::from_secs(17),
@@ -586,12 +636,6 @@ async fn a_lease_expiring_across_processes() {
     let c = &db.client;
 
     let _workers = [worker_process(&db, 1), worker_process(&db, 1)];
-    let a = waits_on_advisory(c, "hptp-ledger worker", h.advisory_pid).await;
-    tokio::time::sleep(HOLD).await;
-    unlock_command(&h.advisory, d1).await;
-    let released = tokio::time::Instant::now();
-    blocked_by(c, a, h.row_pid).await;
-    tokio::time::sleep_until(released + HOLD).await;
     let read_ct = |msg_id: i64| async move {
         c.query_one(
             "SELECT read_ct FROM pgmq.q_ledger_commands WHERE msg_id = $1",
@@ -601,11 +645,15 @@ async fn a_lease_expiring_across_processes() {
         .unwrap()
         .get::<_, i32>(0)
     };
-    let (d1_reads, d2_reads) = (read_ct(d1_msg).await, read_ct(d2_msg).await);
-    let a_open = in_transaction(c, a).await && is_blocked_by(c, a, h.row_pid).await;
-    tx.commit().await.unwrap();
+    // both read counts, once D1's is 2, before the commit
+    let e = expire_lease_inside(c, &h, tx, || async {
+        let d1_reads = read_ct(d1_msg).await;
+        (d1_reads >= 2).then_some((d1_reads, read_ct(d2_msg).await))
+    })
+    .await;
 
-    assert!(a_open, "A was in its transaction, waiting on the row");
+    assert!(e.a_open, "A was in its transaction, waiting on the row");
+    let (d1_reads, d2_reads) = e.seen;
     assert_eq!(d1_reads, 2, "D1 read again while A's transaction was open");
     assert_eq!(d2_reads, 0, "D2 read while D1 was still queued");
     drained(c, Duration::from_secs(60)).await;
@@ -639,15 +687,20 @@ async fn a_worker_process_killed_mid_command() {
         .unwrap()
         .get(0);
     unlock_command(&h.advisory, d1).await;
-    let released = Instant::now();
     blocked_by(c, k, h.row_pid).await;
     first.kill();
     let _second = worker_process(&db, 1);
     tx.commit().await.unwrap();
-    let took = released.elapsed();
+    // the kill, the second process and the commit all came before D1's lease ended
+    let now: f64 = c
+        .query_one("SELECT extract(epoch FROM clock_timestamp())::float8", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert!(
-        took < Duration::from_secs(1),
-        "kill, start, commit: {took:?}"
+        now < lease_end,
+        "committed {:.2} s after the lease ended",
+        now - lease_end
     );
 
     within(
@@ -913,9 +966,8 @@ async fn two_api_replicas() {
     )
     .await;
     unlock_command(&advisory, q).await;
-    let mut statuses = [first.await.unwrap(), second.await.unwrap()];
-    statuses.sort();
-    assert_eq!(statuses, [204, 404], "A's then B's");
+    assert_eq!(first.await.unwrap(), 204, "A's cancel");
+    assert_eq!(second.await.unwrap(), 404, "B's cancel, behind A's");
     assert_eq!(events_of(c, q).await, ["transaction_rejected"]);
     assert_eq!(outcomes(c, q).await, 1);
 
