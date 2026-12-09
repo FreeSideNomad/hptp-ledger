@@ -6,7 +6,7 @@ import { isEnded, type Criterion, type Overrides, type Profile, type StackState 
 import { runStore, type RunState } from "../../store/run";
 import { fmt } from "../live/format";
 
-export type ControlApi = Pick<Harness, "profiles" | "runs" | "stack" | "resetStack" | "start" | "stop">;
+export type ControlApi = Pick<Harness, "profiles" | "stack" | "resetStack" | "start" | "stop">;
 
 export const WORKERS = [1, 2, 4, 8, 16];
 export const ACCOUNTS: Array<[number, string]> = [[1000, "1k"], [10_000, "10k"], [100_000, "100k"], [1_000_000, "1M"]];
@@ -124,9 +124,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       store.getState().follow(id);
     } catch (e) {
       if (e instanceof HarnessError && e.error === "run_active") {
-        let id: string | undefined;
-        try { id = (await api.runs()).find((r) => !isEnded(r.state))?.run_id; } catch { /* no link then */ }
-        if (alive.current) setNotice({ code: e.error, message: "a run is going", runId: id });
+        if (alive.current) setNotice(runActive(e));
       } else if (e instanceof HarnessError && e.error === "reset_active") {
         // the reset's progress shows in the stack box, and Start stays disabled until it ends
         if (alive.current) setNotice({ code: e.error, message: `${e.message}; Start again once it is done` });
@@ -149,7 +147,9 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       // the reset was accepted but GET /stack does not show it yet: look once more so polling starts
       if (s && s.reset == null) setTimeout(() => { if (alive.current) void refreshStack(); }, 1000);
     }
-    catch (e) { if (alive.current) setNotice({ code: "reset", message: errText(e) }); }
+    catch (e) {
+      if (alive.current) setNotice(e instanceof HarnessError && e.error === "run_active" ? runActive(e) : { code: "reset", message: errText(e) });
+    }
   };
 
   const lock = running;
@@ -163,6 +163,9 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
     <div className="stack-box">
       <div>{stack.stack} stack · <span style={{ color: stack.fresh ? "var(--text-lime)" : "var(--text-amber)" }}>{stack.fresh ? "fresh" : "not fresh"}</span></div>
       {!stack.fresh && <ul className="reasons">{stack.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
+      {stack.current_run && stack.current_run !== runId && (
+        <div className="hint">run {stack.current_run} is going · <a href={`?run=${stack.current_run}`} onClick={(e) => { e.preventDefault(); store.getState().follow(stack.current_run!); }}>follow {stack.current_run}</a></div>
+      )}
       {stack.reset && <div className="hint">reset {stack.reset.state}: {stack.reset.step}{stack.reset.detail ? ` (${stack.reset.detail})` : ""}</div>}
       {stack.stack === "deployed"
         ? <button type="button" className="reset-btn" disabled={running || resetting} onClick={reset}>Reset stack</button>
@@ -241,5 +244,8 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
     </aside>
   );
 }
+
+/** `run_active` names the run not ended (3c7bfe5): offer to follow it. */
+const runActive = (e: HarnessError): Notice => ({ code: e.error, message: "a run is going", runId: e.runId });
 
 function errText(e: unknown): string { return e instanceof Error ? e.message : String(e); }

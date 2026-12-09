@@ -7,7 +7,7 @@ compares finished runs. It decides nothing about a run: the harness's checks and
 stay in the harness.
 
 Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow what plan 10's
-control API serializes at hptp-ledger commit 373237f (see `src/api/types.ts`).
+control API serializes at hptp-ledger commit 3c7bfe5 (see `src/api/types.ts`).
 
 ## Setup
 

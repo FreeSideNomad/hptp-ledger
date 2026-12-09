@@ -72,6 +72,7 @@ describe("harness client", () => {
     expect(err.error).toBe("run_active");
     expect(err.status).toBe(409);
     expect(err.message).toContain("not ended");
+    expect(err.runId).toBe("20261209T101500Z-smoke");
   });
 
   test("resetStack resolves on 202 with an empty body", async () => {

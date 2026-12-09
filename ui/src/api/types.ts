@@ -1,5 +1,5 @@
 // Types of the harness's control API, written by hand from what plan 10 serializes at
-// hptp-ledger commit 373237f (harness/src/api.rs, control.rs, measure.rs, verify.rs).
+// hptp-ledger commit 3c7bfe5 (harness/src/api.rs, control.rs, measure.rs, verify.rs).
 // serde's rules as the Rust code uses them: an Option with skip_serializing_if is absent when
 // None (optional here); an Option without it is null (`| null` here); jiff Timestamp is an
 // RFC 3339 string with up to nine fractional digits; jiff Date is "YYYY-MM-DD"; a tuple is an
@@ -103,6 +103,7 @@ export interface StackState {
   fresh: boolean;
   reasons: string[];
   reset: ResetState | null;
+  current_run: string | null; // the run not ended, if any (3c7bfe5)
 }
 
 export interface Results {
@@ -118,12 +119,13 @@ export interface Results {
   };
   published_per_s: Series;
   // also written (control.rs `finish`), not read by the UI: run_id, status, profile, stack,
-  // commits, criteria, performance, figures, sent, accepted, faults, findings, error,
-  // snapshot, notes
+  // commits, criteria, performance, figures (with negative_publish_latencies and notes since
+  // 3c7bfe5), sent, accepted, faults, findings, error, snapshot, notes
   [key: string]: unknown;
 }
 
-export interface ApiError { error: string; message: string }
+/** `run_id` comes with `run_active` only (3c7bfe5): the run not ended. */
+export interface ApiError { error: string; message: string; run_id?: string }
 
 // ---- runtime guards -------------------------------------------------------
 
@@ -194,6 +196,7 @@ export const isStackState = (v: unknown): v is StackState => shapeOf({
   reset: nullable(shapeOf({
     state: oneOf(["running", "done", "failed"] as const), step: str, detail: opt(str),
   })),
+  current_run: nullable(str),
 })(v);
 
 export const isResults = (v: unknown): v is Results => shapeOf({
@@ -209,4 +212,4 @@ export const isResults = (v: unknown): v is Results => shapeOf({
   published_per_s: isSeries,
 })(v);
 
-export const isApiError = (v: unknown): v is ApiError => shapeOf({ error: str, message: str })(v);
+export const isApiError = (v: unknown): v is ApiError => shapeOf({ error: str, message: str, run_id: opt(str) })(v);

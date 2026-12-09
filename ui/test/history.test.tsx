@@ -276,6 +276,20 @@ describe("results.json as plan 10 writes it (373237f)", () => {
   });
 });
 
+describe("GET /runs lists the current run with its live state (3c7bfe5)", () => {
+  test("the live run's row shows dashes, is not charted and is not counted as left out; its results are not fetched", () => {
+    const spy = spyOn(harness, "results");
+    historyStore.setState({ runs: [item("live", "running"), item("a")], results: { a: mk({}) }, selected: [] });
+    render(<History />);
+    const row = screen.getByText("live", { selector: "td" }).closest("tr")!;
+    expect(within(row).getAllByText("—").length).toBeGreaterThanOrEqual(10);
+    expect(within(row).getByText("running")).toBeTruthy();
+    expect(screen.queryByText(/no comparison fields/)).toBeNull();
+    expect(screen.queryAllByRole("button", { name: /^live\b/ })).toHaveLength(0);
+    expect(spy).not.toHaveBeenCalledWith("live");
+  });
+});
+
 describe("the results cache", () => {
   test("results(id) is fetched once per id across re-renders and re-selections", async () => {
     const r = await fixture<Results>("runs-id-results.json");

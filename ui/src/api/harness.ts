@@ -10,7 +10,8 @@ export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** An error answer of the harness: `{error, message}` with its HTTP status. */
 export class HarnessError extends Error {
-  constructor(public readonly error: string, message: string, public readonly status: number) {
+  /** `runId`: the run not ended, with `run_active`. */
+  constructor(public readonly error: string, message: string, public readonly status: number, public readonly runId?: string) {
     super(message);
     this.name = "HarnessError";
   }
@@ -35,7 +36,7 @@ export type StreamFn = (
 function errorOf(status: number, text: string): HarnessError {
   let j: unknown;
   try { j = JSON.parse(text); } catch { /* not JSON */ }
-  if (isApiError(j)) return new HarnessError(j.error, j.message, status);
+  if (isApiError(j)) return new HarnessError(j.error, j.message, status, j.run_id);
   return new HarnessError("http_" + status, text.trim() || `HTTP ${status}`, status);
 }
 

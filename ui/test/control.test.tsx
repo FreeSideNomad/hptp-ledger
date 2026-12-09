@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { createStore } from "zustand";
 import { HarnessError } from "../src/api/harness";
-import type { Profile, RunListItem, StackState, Status } from "../src/api/types";
+import type { Profile, StackState, Status } from "../src/api/types";
 import { ControlPanel, type ControlApi } from "../src/ui/control/ControlPanel";
 import { createRunStore } from "../src/store/run";
 import { fixture } from "./fixtures";
@@ -15,13 +15,12 @@ let followed: string[];
 beforeEach(async () => {
   profiles = await fixture<Profile[]>("profiles.json");
   status = await fixture<Status>("runs-id.json");
-  stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null };
+  stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null, current_run: null };
   followed = [];
   api = {
     profiles: mock(async () => profiles),
-    runs: mock(async (): Promise<RunListItem[]> => []),
     stack: mock(async () => stackAns),
-    resetStack: mock(async () => { stackAns = { ...stackAns, fresh: false, reset: { state: "running", step: "down -v" } }; }),
+    resetStack: mock(async () => { stackAns = { ...stackAns, fresh: false, reset: { state: "running", step: "down -v" }, current_run: null }; }),
     start: mock(async () => "run-new"),
     stop: mock(async () => ({ ...status, state: "draining" } as Status)),
   };
@@ -87,24 +86,28 @@ describe("ControlPanel start", () => {
 });
 
 describe("ControlPanel errors", () => {
-  test("409 run_active says a run is going and links to it", async () => {
-    api.start = mock(async () => { throw new HarnessError("run_active", "a run is active", 409); });
-    api.runs = mock(async (): Promise<RunListItem[]> => [
-      { run_id: "old", profile: "smoke", state: "passed", started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T00:05:00Z" },
-      { run_id: "live-1", profile: "smoke", state: "running", started_at: "2026-01-01T01:00:00Z" },
-    ]);
+  test("409 run_active says a run is going and links to the run_id it names", async () => {
+    api.start = mock(async () => { throw new HarnessError("run_active", "run live-1 is not ended", 409, "live-1"); });
     const r = await mount();
     fireEvent.click(r.getByRole("button", { name: /start run/i }));
     expect(await r.findByText(/a run is going/i)).toBeTruthy();
-    const link = await r.findByRole("link", { name: /live-1/ });
+    const link = await r.findByRole("link", { name: /follow live-1/ });
     expect(link.getAttribute("href")).toBe("?run=live-1");
     fireEvent.click(link);
     expect(followed).toEqual(["live-1"]);
   });
+  test("409 run_active on Reset links to the run it names too", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: null };
+    api.resetStack = mock(async () => { throw new HarnessError("run_active", "run live-2 is not ended", 409, "live-2"); });
+    const r = await mount();
+    await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
+    expect(await r.findByRole("link", { name: /follow live-2/ })).toBeTruthy();
+  });
   test("409 stack_not_fresh shows the reasons and the Reset", async () => {
-    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null };
+    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null, current_run: null };
     api.start = mock(async () => {
-      stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 1204 rows", "topic events has 1204 records"], reset: null };
+      stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 1204 rows", "topic events has 1204 records"], reset: null, current_run: null };
       throw new HarnessError("stack_not_fresh", "the stack is not fresh", 409);
     });
     const r = await mount();
@@ -140,7 +143,7 @@ describe("ControlPanel errors of plan 10 (373237f)", () => {
   });
   test("409 reset_active says a reset is running, shows its progress and disables Start", async () => {
     api.start = mock(async () => {
-      stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+      stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" }, current_run: null };
       throw new HarnessError("reset_active", "a stack reset is running", 409);
     });
     const r = await mount();
@@ -155,22 +158,26 @@ describe("ControlPanel errors of plan 10 (373237f)", () => {
     fireEvent.click(r.getByRole("button", { name: /start run/i }));
     expect(await r.findByText(/profile ci is for the local stack; this server runs the deployed stack/)).toBeTruthy();
   });
-  test("409 run_active when GET /runs lists only past runs (the live run is not in it): says so, with no link", async () => {
-    api.start = mock(async () => { throw new HarnessError("run_active", "a run is not ended", 409); });
-    api.runs = mock(async (): Promise<RunListItem[]> => [
-      { run_id: "old", profile: "smoke", state: "passed", started_at: "2026-01-01T00:00:00.5Z", ended_at: "2026-01-01T00:05:00.25Z" },
-    ]);
+  test("GET /stack's current_run, when not the followed run, is offered to follow", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "live-3" };
     const r = await mount();
-    fireEvent.click(r.getByRole("button", { name: /start run/i }));
-    expect(await r.findByText(/a run is going/i)).toBeTruthy();
-    expect(r.queryByRole("link")).toBeNull();
+    const link = await r.findByRole("link", { name: /follow live-3/ });
+    fireEvent.click(link);
+    expect(followed).toEqual(["live-3"]);
+  });
+  test("no offer when current_run is null or already followed", async () => {
+    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null, current_run: "r1" };
+    act(() => runningNow());
+    const r = await mount();
+    await waitFor(() => expect(api.stack).toHaveBeenCalled());
+    expect(r.queryByRole("link", { name: /follow/ })).toBeNull();
   });
   test("Start is disabled while GET /stack shows a reset running, enabled once it is done", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "up -d" } };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "up -d" }, current_run: null };
     const r = await mount();
     const btn = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
     await waitFor(() => expect(btn().disabled).toBe(true));
-    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "up -d" } };
+    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "up -d" }, current_run: null };
     await waitFor(() => expect(btn().disabled).toBe(false));
   });
 });
@@ -202,7 +209,7 @@ describe("ControlPanel during a run", () => {
     expect((within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "4" }) as HTMLButtonElement).disabled).toBe(false);
   });
   test("Reset is disabled while a run is not ended, enabled after", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null, current_run: null };
     const r = await mount();
     const btn = () => r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement;
     await waitFor(() => expect(btn().disabled).toBe(false));
@@ -212,7 +219,7 @@ describe("ControlPanel during a run", () => {
     expect(btn().disabled).toBe(false);
   });
   test("Reset posts, and its progress shows from GET /stack", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null, current_run: null };
     const r = await mount();
     await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
@@ -224,24 +231,24 @@ describe("ControlPanel during a run", () => {
 
 describe("ControlPanel reset polling and seed", () => {
   test("a reset that GET /stack does not show yet is looked at once more after 1 s", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: null };
     api.resetStack = mock(async () => {});
     const r = await mount();
     await waitFor(() => expect((r.getByRole("button", { name: /reset stack/i }) as HTMLButtonElement).disabled).toBe(false));
     const before = api.stack.mock.calls.length;
     fireEvent.click(r.getByRole("button", { name: /reset stack/i }));
     await waitFor(() => expect(api.stack.mock.calls.length).toBe(before + 1));
-    stackAns = { ...stackAns, reset: { state: "running", step: "down -v" } };
+    stackAns = { ...stackAns, reset: { state: "running", step: "down -v" }, current_run: null };
     expect(await r.findByText(/down -v/, undefined, { timeout: 2000 })).toBeTruthy();
     expect(api.stack.mock.calls.length).toBeGreaterThanOrEqual(before + 2);
   });
   test("polling goes on through a failed poll and stops when the reset is done", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" }, current_run: null };
     let n = 0;
     api.stack = mock(async () => {
       n++;
       if (n === 2) throw new HarnessError("http_500", "HTTP 500", 500);
-      if (n >= 4) return { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "healthy" } } as StackState;
+      if (n >= 4) return { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "healthy" }, current_run: null } as StackState;
       return stackAns;
     });
     const r = await mount();
@@ -252,7 +259,7 @@ describe("ControlPanel reset polling and seed", () => {
     expect(api.stack.mock.calls.length).toBe(calls);
   });
   test("polling stops on unmount", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" }, current_run: null };
     const r = await mount();
     await waitFor(() => expect(api.stack.mock.calls.length).toBeGreaterThan(2));
     r.unmount();

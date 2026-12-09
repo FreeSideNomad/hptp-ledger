@@ -1,1 +1,1 @@
-{"stack":"deployed","fresh":false,"reasons":["ledger_entry has 1204 rows"],"reset":{"state":"running","step":"down -v"}}
+{"stack":"deployed","fresh":false,"reasons":["ledger_entry has 1204 rows"],"reset":{"state":"running","step":"down -v"},"current_run":null}

@@ -32,7 +32,8 @@ export function History() {
   const charted = shown.flatMap((r) => { const res = results[r.run_id]; return hasCompareFields(res) ? [{ id: r.run_id, res }] : []; });
   // a run with null for the chosen metric is left out of these charts only
   const plotted = charted.filter(({ res }) => res.headline[def.key] !== null);
-  const settled = shown.filter((r) => !isEnded(r.state) || results[r.run_id] || failed[r.run_id]);
+  // the current run (GET /runs lists it with its live state) has no results yet: not left out
+  const settled = shown.filter((r) => isEnded(r.state) && (results[r.run_id] || failed[r.run_id]));
   const leftOut = settled.length - charted.length;
   // a run whose ledger_rows_end is null (not read at the end) is left off the volume chart only
   const points = (axis: "workers" | "volume"): ScatterPoint[] => plotted.flatMap(({ id, res }) => {

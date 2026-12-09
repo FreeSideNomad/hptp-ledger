@@ -33,7 +33,7 @@ const optional: Record<string, string[]> = {
   "profiles.json": [], "runs-id.json": ["day", "phase", "ended_at"],
   "runs-id-ended.json": ["ended_at", "day", "phase"], "runs-id-stop.json": ["day", "phase", "ended_at"],
   "runs.json": ["ended_at"], "runs-id-findings.json": ["transit", "day", "account"],
-  "stack.json": [], "stack-resetting.json": [],
+  "stack.json": [], "stack-resetting.json": [], "error.json": ["run_id"],
   // results.json carries more than the UI reads; only the fields it reads are required
   "runs-id-results.json": RESULTS_IGNORED,
 };
@@ -147,5 +147,28 @@ describe("plan 10's serialization (373237f)", () => {
     expect(t.epochSeconds("2026-12-09T10:21:52.123456789Z")).toBe(1796811712);
     expect(t.epochSeconds("2026-12-09T10:21:52Z")).toBe(1796811712);
     expect(Number.isNaN(t.epochSeconds("nope"))).toBe(true);
+  });
+});
+
+describe("plan 10's review fixes (3c7bfe5)", () => {
+  test("GET /stack carries current_run: an id or null", async () => {
+    const st = await fixture<any>("stack.json");
+    expect(st.current_run).toBeNull();
+    st.current_run = "20261209T101500Z-smoke";
+    expect(t.isStackState(st)).toBe(true);
+    st.current_run = 7;
+    expect(t.isStackState(st)).toBe(false);
+  });
+  test("a run_active error carries run_id; other errors have none", async () => {
+    const e = await fixture<any>("error.json");
+    expect([e.error, e.run_id]).toEqual(["run_active", "20261209T101500Z-smoke"]);
+    expect(t.isApiError(e)).toBe(true);
+    expect(t.isApiError({ error: "reset_active", message: "a stack reset is running" })).toBe(true);
+    expect(t.isApiError({ ...e, run_id: 7 })).toBe(false);
+  });
+  test("results.json figures carry negative_publish_latencies and notes, accepted", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    expect([typeof r.figures.negative_publish_latencies, Array.isArray(r.figures.notes)]).toEqual(["number", true]);
+    expect(t.isResults(r)).toBe(true);
   });
 });
