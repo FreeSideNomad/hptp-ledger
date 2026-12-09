@@ -24,12 +24,12 @@ describe("run store", () => {
     const store = createRunStore({ stream });
     const base = await fixture<Snapshot>("runs-id-metrics.json");
     store.getState().follow("r1");
-    for (let i = 0; i < MAX_SNAPSHOTS + 1; i++) h.onSnapshot!({ ...base, at: i });
+    for (let i = 0; i < MAX_SNAPSHOTS + 1; i++) h.onSnapshot!({ ...base, at: new Date(i * 1000).toISOString() });
     const snaps = store.getState().snapshots;
     expect(MAX_SNAPSHOTS).toBe(300);
     expect(snaps.length).toBe(300);
-    expect(snaps[0]!.at).toBe(1);
-    expect(snaps.at(-1)!.at).toBe(300);
+    expect(snaps[0]!.at).toBe("1970-01-01T00:00:01.000Z");
+    expect(snaps.at(-1)!.at).toBe("1970-01-01T00:05:00.000Z");
   });
 
   test("ended sets the final status and stops the stream", async () => {

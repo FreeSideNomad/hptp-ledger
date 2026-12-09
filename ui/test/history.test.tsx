@@ -255,6 +255,27 @@ describe("a results headline with nulls", () => {
   });
 });
 
+describe("results.json as plan 10 writes it (373237f)", () => {
+  test("a null ledger_rows_end shows a dash in the table, keeps the headline, and leaves the run off the volume chart only", () => {
+    const r = mk({ workers: 2, med: 1234 }); (r as any).ledger_rows_end = null;
+    historyStore.setState({ runs: [item("a"), item("b")], results: { a: r, b: mk({}) }, selected: [] });
+    render(<History />);
+    const row = screen.getByText("a", { selector: "td" }).closest("tr")!;
+    expect(within(row).getByText("1,234/s")).toBeTruthy();
+    expect(within(row).getByText("—")).toBeTruthy();
+    expect(screen.queryByText(/no comparison fields/)).toBeNull();
+    expect(screen.getAllByRole("button", { name: /^a\b/ })).toHaveLength(1); // workers chart only
+    expect(screen.getAllByRole("button", { name: /^b\b/ })).toHaveLength(2);
+  });
+  test("the full results.json fixture is comparable", async () => {
+    const r = await fixture<Results>("runs-id-results.json");
+    historyStore.setState({ runs: [item("20261209T101500Z-smoke")], results: { "20261209T101500Z-smoke": r }, selected: [] });
+    render(<RunTable />);
+    const row = screen.getByText("20261209T101500Z-smoke").closest("tr")!;
+    expect(within(row).getByText("48,210")).toBeTruthy();
+  });
+});
+
 describe("the results cache", () => {
   test("results(id) is fetched once per id across re-renders and re-selections", async () => {
     const r = await fixture<Results>("runs-id-results.json");

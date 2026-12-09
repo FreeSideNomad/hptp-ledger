@@ -2,10 +2,8 @@ import { useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { useRun } from "../../store/run";
-import type { Snapshot } from "../../api/types";
+import { epochSeconds, type Snapshot } from "../../api/types";
 import { fmt } from "./format";
-
-const epoch = (at: number | string): number => (typeof at === "number" ? at : Date.parse(at) / 1000);
 
 /** A gap of more than this many seconds between two snapshots is drawn as a gap. */
 const GAP_S = 2;
@@ -18,7 +16,7 @@ export function chartData(snaps: Snapshot[]): [number[], Array<number | null>, A
   const xs: number[] = [], pub: Array<number | null> = [], depth: Array<number | null> = [];
   for (const s of snaps) {
     const p = s.throughput.published_per_s.at(-1);
-    const x = p ? p[0] : epoch(s.at);
+    const x = p ? p[0] : epochSeconds(s.at);
     const prev = xs[xs.length - 1];
     if (prev !== undefined && x <= prev) continue; // one point per second, in order
     if (prev !== undefined && x - prev > GAP_S) { xs.push(prev + 1); pub.push(null); depth.push(null); }

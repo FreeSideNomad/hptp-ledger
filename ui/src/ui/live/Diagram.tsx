@@ -79,7 +79,7 @@ export function Diagram() {
           <span style={{ color: T.cyan }}>━</span> commands <span style={{ color: T.lime }}>━</span> SQL writes{" "}
           <span style={{ color: T.magenta }}>━</span> events <span style={{ color: T.amber }}>━</span> consumer writes
         </span>
-        <span>{snap ? `${snap.day} · ${snap.phase}` : "no snapshot yet"}</span>
+        <span>{snap ? `${snap.day ?? DASH} · ${snap.phase ?? DASH}` : "no snapshot yet"}</span>
       </div>
       <div className="diagram" style={{ height: H }}>
         {edges.map((e, i) => <Edge key={i} d={e.d} color={e.color} rate={e.rate} width={W} height={H} />)}
@@ -98,7 +98,7 @@ export function Diagram() {
           <Row k="5xx/s" v={serverErr === null ? DASH : fmtRate(serverErr)} />
         </Node>
 
-        <Node name="pgmq queue" title="pgmq queue" sub="ledger_commands" color={snap && snap.queue.depth > 2000 ? T.magenta : snap && snap.queue.depth > 300 ? T.amber : T.cyan} glow box={{ x: 460, y: 20, w: 190, h: 140 }}>
+        <Node name="pgmq queue" title="pgmq queue" sub="ledger_commands" color={(snap?.queue.depth ?? 0) > 2000 ? T.magenta : (snap?.queue.depth ?? 0) > 300 ? T.amber : T.cyan} glow box={{ x: 460, y: 20, w: 190, h: 140 }}>
           <Row k="depth" v={snap ? fmt(snap.queue.depth) : DASH} bold />
           <Row k="parked (TSQ)" v={snap ? fmt(snap.queue.parked) : DASH} />
         </Node>
@@ -172,11 +172,11 @@ export function Diagram() {
 
 }
 
-function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | undefined; children?: ReactNode }) {
+function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | null | undefined; children?: ReactNode }) {
   const l = lag ?? null;
   return (
     <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: 100 }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
-      <Row k="lag" v={lag === undefined ? DASH : fmt(lag)} color={lagColor(l)} bold />
+      <Row k="lag" v={fmt(lag)} color={lagColor(l)} bold />
       {children}
     </Node>
   );

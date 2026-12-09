@@ -2,17 +2,22 @@ import { describe, expect, test } from "bun:test";
 import * as t from "../src/api/types";
 import { fixture } from "./fixtures";
 
+// results.json fields the UI does not read (control.rs `finish`): accepted and ignored
+const RESULTS_IGNORED = ["accepted", "commits", "criteria", "error", "faults", "figures", "findings",
+  "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status"];
+
 // One entry per route of plan 10's table (and of asks 1-4): fixture file, guard.
 const cases: Array<[string, string, (v: unknown) => boolean]> = [
   ["GET /profiles", "profiles.json", t.isProfiles],
   ["POST /runs (201)", "runs.post.json", t.isStartResponse],
   ["GET /stack", "stack.json", t.isStackState],
-  ["POST /stack/reset (202)", "stack-reset.json", t.isStackState],
+  ["GET /stack during a reset's first step", "stack-resetting.json", t.isStackState],
   ["GET /runs", "runs.json", t.isRunList],
   ["GET /runs/{id}", "runs-id.json", t.isStatus],
   ["GET /runs/{id} ended", "runs-id-ended.json", t.isStatus],
   ["POST /runs/{id}/stop (202)", "runs-id-stop.json", t.isStatus],
   ["GET /runs/{id}/metrics", "runs-id-metrics.json", t.isSnapshot],
+  ["GET /runs/{id}/metrics before any sample", "runs-id-metrics-early.json", t.isSnapshot],
   ["GET /runs/{id}/findings", "runs-id-findings.json", t.isFindings],
   ["GET /runs/{id}/results", "runs-id-results.json", t.isResults],
   ["error body", "error.json", t.isApiError],
@@ -28,12 +33,12 @@ const optional: Record<string, string[]> = {
   "profiles.json": [], "runs-id.json": ["day", "phase", "ended_at"],
   "runs-id-ended.json": ["ended_at", "day", "phase"], "runs-id-stop.json": ["day", "phase", "ended_at"],
   "runs.json": ["ended_at"], "runs-id-findings.json": ["transit", "day", "account"],
-  "stack.json": [], "stack-reset.json": [],
-  // plan 10 adds its own fields to results.json; only those 10b reads are required
-  "runs-id-results.json": ["run_id", "state", "criteria"],
+  "stack.json": [], "stack-resetting.json": [],
+  // results.json carries more than the UI reads; only the fields it reads are required
+  "runs-id-results.json": RESULTS_IGNORED,
 };
 
-const passthrough: Record<string, string[]> = { "runs-id-results.json": ["run_id", "state", "criteria"] };
+const passthrough: Record<string, string[]> = { "runs-id-results.json": RESULTS_IGNORED };
 
 describe("guards accept the fixtures", () => {
   for (const [route, file, guard] of cases) {
@@ -102,5 +107,45 @@ describe("the harness's real wire shapes", () => {
     expect(t.isResults(r)).toBe(true);
     r.headline.accept_p99_ms = "x";
     expect(t.isResults(r)).toBe(false);
+  });
+});
+
+// Shapes as plan 10 (hptp-ledger 373237f) serializes them: jiff Timestamp as an RFC 3339 string,
+// Option fields without skip_serializing_if as null, with it as absent.
+describe("plan 10's serialization (373237f)", () => {
+  test("Snapshot.at is an RFC 3339 string; a number is rejected", async () => {
+    const s = await fixture<any>("runs-id-metrics.json");
+    expect(typeof s.at).toBe("string");
+    expect(t.isSnapshot(s)).toBe(true);
+    s.at = 1796811712;
+    expect(t.isSnapshot(s)).toBe(false);
+  });
+  test("Snapshot day, phase, queue and lag are null before they are known", async () => {
+    const s = await fixture<any>("runs-id-metrics-early.json");
+    expect([s.day, s.queue.depth, s.lag.gl]).toEqual([null, null, null]);
+    expect(t.isSnapshot(s)).toBe(true);
+    s.phase = null;
+    expect(t.isSnapshot(s)).toBe(true);
+    for (const k of ["day", "phase"]) { const x = JSON.parse(JSON.stringify(s)); delete x[k]; expect([k, t.isSnapshot(x)]).toEqual([k, false]); }
+  });
+  test("an ended Status has no phase (Run::end clears it)", async () => {
+    const st = await fixture<any>("runs-id-ended.json");
+    expect("phase" in st).toBe(false);
+    expect(t.isStatus(st)).toBe(true);
+  });
+  test("results.json as finish() writes it: ledger_rows_end may be null; status is the run's Status", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    expect(t.isResults(r)).toBe(true);
+    expect(t.isStatus(r.status)).toBe(true);
+    expect(t.isSnapshot(r.snapshot)).toBe(true);
+    expect("state" in r).toBe(false);
+    r.ledger_rows_end = null;
+    expect(t.isResults(r)).toBe(true);
+  });
+  test("epochSeconds: the whole Unix second of a jiff RFC 3339 timestamp (micro- or nanoseconds)", () => {
+    expect(t.epochSeconds("2026-12-09T10:21:52.418093Z")).toBe(1796811712);
+    expect(t.epochSeconds("2026-12-09T10:21:52.123456789Z")).toBe(1796811712);
+    expect(t.epochSeconds("2026-12-09T10:21:52Z")).toBe(1796811712);
+    expect(Number.isNaN(t.epochSeconds("nope"))).toBe(true);
   });
 });

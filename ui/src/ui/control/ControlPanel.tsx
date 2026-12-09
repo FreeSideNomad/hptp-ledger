@@ -127,6 +127,10 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
         let id: string | undefined;
         try { id = (await api.runs()).find((r) => !isEnded(r.state))?.run_id; } catch { /* no link then */ }
         if (alive.current) setNotice({ code: e.error, message: "a run is going", runId: id });
+      } else if (e instanceof HarnessError && e.error === "reset_active") {
+        // the reset's progress shows in the stack box, and Start stays disabled until it ends
+        if (alive.current) setNotice({ code: e.error, message: `${e.message}; Start again once it is done` });
+        void refreshStack();
       } else if (alive.current) {
         setNotice({ code: e instanceof HarnessError ? e.error : "error", message: errText(e) });
         if (e instanceof HarnessError && e.error === "stack_not_fresh") void refreshStack();
@@ -207,7 +211,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       <div className="actions">
         {lock
           ? <button type="button" className="stop-btn" onClick={stop}>■ STOP</button>
-          : <button type="button" className="start-btn" disabled={!profile || seedBad || busy} onClick={start}>▶ START RUN</button>}
+          : <button type="button" className="start-btn" disabled={!profile || seedBad || busy || resetting} onClick={start}>▶ START RUN</button>}
       </div>
 
       {notice && (

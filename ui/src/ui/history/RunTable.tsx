@@ -37,7 +37,7 @@ export function RunTable() {
                 <td>{ok ? ok.params.workers : DASH}</td>
                 <td>{ok ? fmt(ok.params.accounts) : DASH}</td>
                 <td>{ok ? ok.params.commands_per_day : DASH}</td>
-                <td>{ok ? ok.ledger_rows_end.toLocaleString("en-US") : DASH}</td>
+                <td>{ok && ok.ledger_rows_end !== null ? ok.ledger_rows_end.toLocaleString("en-US") : DASH}</td>
                 <td className="hi">{ok ? fmtRate(ok.headline.published_per_s_median) : DASH}</td>
                 <td>{ok ? fmtRate(ok.headline.published_per_s_p5) : DASH}</td>
                 <td>{ok ? fmtMs(ok.headline.accept_p99_ms) : DASH}</td>

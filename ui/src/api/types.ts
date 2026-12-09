@@ -1,7 +1,9 @@
-// Types of the harness's control API, written by hand from plan 10's section
-// "The control API" at research commit 94a4845 (hptp-load, `serve`), with the
-// fields of plan 10b's asks 1-4. When plan 10 changes the API, change this file,
-// test/fixtures/ and the plan-10b task that is affected, together.
+// Types of the harness's control API, written by hand from what plan 10 serializes at
+// hptp-ledger commit 373237f (harness/src/api.rs, control.rs, measure.rs, verify.rs).
+// serde's rules as the Rust code uses them: an Option with skip_serializing_if is absent when
+// None (optional here); an Option without it is null (`| null` here); jiff Timestamp is an
+// RFC 3339 string with up to nine fractional digits; jiff Date is "YYYY-MM-DD"; a tuple is an
+// array. When plan 10 changes the API, change this file and test/fixtures/ together.
 
 export type RunState =
   | "preparing" | "running" | "draining" | "verifying" | "passed" | "failed" | "stopped";
@@ -38,18 +40,21 @@ export interface Status {
 export interface Percentiles { p50: number; p95: number; p99: number; max: number; count: number }
 export type Series = Array<[number, number]>; // [unix second, value]
 
+/** The whole Unix second of a jiff RFC 3339 timestamp (`Snapshot.at`, `started_at`); NaN if unparsable. */
+export const epochSeconds = (ts: string): number => Math.floor(Date.parse(ts) / 1000);
+
 export interface Snapshot {
-  at: number | string; // the contract does not give its type; both are accepted
-  day: string;
-  phase: string;
+  at: string; // RFC 3339 (jiff Timestamp)
+  day: string | null; // null until the run reaches its first day
+  phase: string | null;
   throughput: {
     accepted_per_s: Series;
     published_per_s: Series;
     by_outcome: { deposited: number; withdrawn: number; rejected: number };
   };
   latency_ms: { accept: Percentiles; publish: Percentiles };
-  queue: { depth: number; parked: number };
-  lag: { readstore: number; gl: number; archiver: number };
+  queue: { depth: number | null; parked: number | null }; // null until sampled
+  lag: { readstore: number | null; gl: number | null; archiver: number | null }; // null until sampled
   output_lag_s: { gl: number | null; recon_report: number | null; recon_checks: number | null };
   roll_s: Array<{ transit: number; day: string; seconds: number }>;
   findings: { expected: number; unexpected: number };
@@ -105,14 +110,16 @@ export interface Results {
     profile: string; seed: number; workers: number; accounts: number;
     commands_per_day: number; shape: Shape;
   };
-  ledger_rows_end: number;
+  ledger_rows_end: number | null; // null when the ledger could not be read at the end
   metrics: { on: boolean; scrape_interval_s: number | null };
   headline: {
     published_per_s_median: number | null; published_per_s_p5: number | null;
     accept_p99_ms: number | null; publish_p99_ms: number | null; ordinary_roll_s: number | null;
   };
   published_per_s: Series;
-  // plan 10 adds its own figures and criteria; they pass through untyped
+  // also written (control.rs `finish`), not read by the UI: run_id, status, profile, stack,
+  // commits, criteria, performance, figures, sent, accepted, faults, findings, error,
+  // snapshot, notes
   [key: string]: unknown;
 }
 
@@ -150,14 +157,14 @@ export const isStatus = (v: unknown): v is Status => shapeOf({
 })(v);
 
 export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
-  at: (x) => num(x) || str(x), day: str, phase: str,
+  at: str, day: nullable(str), phase: nullable(str),
   throughput: shapeOf({
     accepted_per_s: isSeries, published_per_s: isSeries,
     by_outcome: shapeOf({ deposited: num, withdrawn: num, rejected: num }),
   }),
   latency_ms: shapeOf({ accept: isP, publish: isP }),
-  queue: shapeOf({ depth: num, parked: num }),
-  lag: shapeOf({ readstore: num, gl: num, archiver: num }),
+  queue: shapeOf({ depth: nullable(num), parked: nullable(num) }),
+  lag: shapeOf({ readstore: nullable(num), gl: nullable(num), archiver: nullable(num) }),
   output_lag_s: shapeOf({ gl: nullable(num), recon_report: nullable(num), recon_checks: nullable(num) }),
   roll_s: arrOf(shapeOf({ transit: num, day: str, seconds: num })),
   findings: shapeOf({ expected: num, unexpected: num }),
@@ -193,7 +200,7 @@ export const isResults = (v: unknown): v is Results => shapeOf({
   params: shapeOf({
     profile: str, seed: num, workers: num, accounts: num, commands_per_day: num, shape: isShape,
   }),
-  ledger_rows_end: num,
+  ledger_rows_end: nullable(num),
   metrics: shapeOf({ on: bool, scrape_interval_s: nullable(num) }),
   headline: shapeOf({
     published_per_s_median: nullable(num), published_per_s_p5: nullable(num), accept_p99_ms: nullable(num),

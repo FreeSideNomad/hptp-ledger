@@ -6,8 +6,8 @@ It starts and stops runs, shows a live run, reads platform counters from Prometh
 compares finished runs. It decides nothing about a run: the harness's checks and criteria
 stay in the harness.
 
-Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow plan 10's
-"The control API" at research commit 94a4845 (see `src/api/types.ts`).
+Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow what plan 10's
+control API serializes at hptp-ledger commit 373237f (see `src/api/types.ts`).
 
 ## Setup
 

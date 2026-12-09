@@ -17,7 +17,7 @@ describe("harness client", () => {
     const h = createHarness(base());
     const req = await fixture<any>("runs.post.request.json");
     const id = await h.start(req.profile, req.seed, req.overrides);
-    expect(id).toBe("20261209T101500-smoke");
+    expect(id).toBe("20261209T101500Z-smoke");
     expect(seen!.method).toBe("POST");
     expect(seen!.path).toBe("/runs");
     expect(seen!.ct).toBe("application/json");
@@ -40,7 +40,7 @@ describe("harness client", () => {
     const ats: unknown[] = []; const ended: unknown[] = [];
     const s = createHarness(base()).stream("r1", (snap) => ats.push(snap.at), (st) => ended.push(st));
     await s.done;
-    expect(ats).toEqual([1765275311, 1765275312]);
+    expect(ats).toEqual(["2026-12-09T10:21:51.417702Z", "2026-12-09T10:21:52.418093Z"]);
     expect(ended.length).toBe(1);
     expect(isStatus(ended[0])).toBe(true);
     expect((ended[0] as any).state).toBe("passed");
@@ -74,6 +74,46 @@ describe("harness client", () => {
     expect(err.message).toContain("not ended");
   });
 
+  test("resetStack resolves on 202 with an empty body", async () => {
+    stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 202 }) });
+    await expect(createHarness(base()).resetStack()).resolves.toBeUndefined();
+  });
+
+  test("bad_request and reset_active come through as typed errors", async () => {
+    for (const [status, error, message] of [[400, "bad_request", "profile: a profile's name is required"], [409, "reset_active", "a stack reset is running"]] as const) {
+      stub?.stop(true);
+      stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ error, message }, { status }) });
+      const err = await createHarness(base()).start("smoke").catch((e) => e);
+      expect([err.error, err.status, err.message]).toEqual([error, status, message]);
+    }
+  });
+
+  test("stop and resetStack send Content-Type: application/json (plan 10 refuses a POST without it, even empty)", async () => {
+    const seen: Array<[string, string | null]> = [];
+    stub = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+      seen.push([`${req.method} ${new URL(req.url).pathname}`, req.headers.get("content-type")]);
+      return req.url.endsWith("/stop") ? Response.json(await fixture("runs-id-stop.json"), { status: 202 }) : new Response(null, { status: 202 });
+    } });
+    const h = createHarness(base());
+    await h.stop("r1"); await h.resetStack();
+    expect(seen).toEqual([["POST /runs/r1/stop", "application/json"], ["POST /stack/reset", "application/json"]]);
+  });
+
+  test("a plain-text error body (axum's 404 and 405) keeps the status and uses the text as the message", async () => {
+    for (const [status, text] of [[404, ""], [405, "Method Not Allowed"]] as const) {
+      stub?.stop(true);
+      stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8" } }) });
+      const err = await createHarness(base()).status("r1").catch((e) => e);
+      expect(err).toBeInstanceOf(HarnessError);
+      expect([err.error, err.status, err.message]).toEqual([`http_${status}`, status, text || `HTTP ${status}`]);
+    }
+    stub?.stop(true);
+    stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("Method Not Allowed", { status: 405 }) });
+    const errs: any[] = [];
+    await createHarness(base()).stream("r1", () => {}, () => {}, (e) => errs.push(e)).done;
+    expect([errs[0].error, errs[0].status, errs[0].message]).toEqual(["http_405", 405, "Method Not Allowed"]);
+  });
+
   test("a body that does not match the types is an error, not data", async () => {
     stub = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ nope: 1 }) });
     const err = await createHarness(base()).status("r1").catch((e) => e);
@@ -87,10 +127,12 @@ describe("harness client", () => {
       "GET /profiles": "profiles.json", "GET /runs": "runs.json", "GET /runs/r1": "runs-id.json",
       "POST /runs/r1/stop": "runs-id-stop.json", "GET /runs/r1/findings": "runs-id-findings.json",
       "GET /runs/r1/results": "runs-id-results.json", "GET /stack": "stack.json",
-      "POST /stack/reset": "stack-reset.json", "GET /runs/r1/metrics": "runs-id-metrics.json",
+      "POST /stack/reset": "", "GET /runs/r1/metrics": "runs-id-metrics.json",
     };
     stub = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
       const key = `${req.method} ${new URL(req.url).pathname}`; seen.push(key);
+      // POST /stack/reset is 202 with an empty body (api.rs `reset`)
+      if (files[key] === "") return new Response(null, { status: 202 });
       return Response.json(await fixture(files[key]!));
     } });
     const h = createHarness(base());

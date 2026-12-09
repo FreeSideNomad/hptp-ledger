@@ -30,6 +30,15 @@ export type StreamFn = (
   onError?: (e: unknown) => void,
 ) => StreamHandle;
 
+/** The error of a non-2xx answer: its `{error, message}` body, or else (axum's plain-text 404
+ *  and 405, a proxy's page) `http_<status>` with the body's text as the message. */
+function errorOf(status: number, text: string): HarnessError {
+  let j: unknown;
+  try { j = JSON.parse(text); } catch { /* not JSON */ }
+  if (isApiError(j)) return new HarnessError(j.error, j.message, status);
+  return new HarnessError("http_" + status, text.trim() || `HTTP ${status}`, status);
+}
+
 /** The client for plan 10's control API; `base` is "/harness" in the browser. */
 export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init) => fetch(url, init)) {
   async function call<T>(method: string, path: string, guard: (v: unknown) => v is T, body?: unknown): Promise<T> {
@@ -38,12 +47,10 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    const text = await res.text();
+    if (!res.ok) throw errorOf(res.status, text);
     let json: unknown;
-    try { json = await res.json(); } catch { json = undefined; }
-    if (!res.ok) {
-      if (isApiError(json)) throw new HarnessError(json.error, json.message, res.status);
-      throw new HarnessError("http_" + res.status, `HTTP ${res.status}`, res.status);
-    }
+    try { json = JSON.parse(text); } catch { json = undefined; } // POST /stack/reset: 202, empty body
     if (!guard(json)) throw new HarnessError("bad_response", `${method} ${path}: unexpected response shape`, res.status);
     return json;
   }
@@ -55,9 +62,11 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
     metrics: (id: string): Promise<Snapshot> => call("GET", `/runs/${id}/metrics`, isSnapshot),
     findings: (id: string): Promise<Finding[]> => call("GET", `/runs/${id}/findings`, isFindings),
     results: (id: string): Promise<Results> => call("GET", `/runs/${id}/results`, isResults),
+    /** Sends `{}` so the POST carries Content-Type: application/json, which plan 10 requires. */
     stop: (id: string): Promise<Status> => call("POST", `/runs/${id}/stop`, isStatus, {}),
     stack: (): Promise<StackState> => call("GET", "/stack", isStackState),
-    /** `202` at once; the body is not used (progress is in `stack()`). */
+    /** `202` at once with an empty body (progress is in `stack()`). Sends `{}` so the POST carries
+     *  Content-Type: application/json, which plan 10 requires. */
     resetStack: async (): Promise<void> => { await call("POST", "/stack/reset", (_v: unknown): _v is unknown => true, {}); },
 
     /** Starts a run; resolves to its id. `seed` and `overrides` are left out when undefined. */
@@ -83,10 +92,7 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
           const res = await fetchImpl(`${base}/runs/${id}/metrics/stream`, {
             headers: { Accept: "text/event-stream" }, signal: ac.signal,
           });
-          if (!res.ok || !res.body) {
-            let j: unknown; try { j = await res.json(); } catch { /* not json */ }
-            throw isApiError(j) ? new HarnessError(j.error, j.message, res.status) : new HarnessError("http_" + res.status, `HTTP ${res.status}`, res.status);
-          }
+          if (!res.ok || !res.body) throw errorOf(res.status, await res.text().catch(() => ""));
           let sawEnd = false;
           const bad = (what: string) => new HarnessError("bad_event", `${what} on the stream of ${id}`, 0);
           for await (const m of sseMessages(res.body)) {

@@ -14,7 +14,8 @@ function Tile({ label, value, color, source }: { label: string; value: string; c
 /** The KPI strip: every figure is the harness's, from the newest `Snapshot`. */
 export function Kpis() {
   const snap = useRun((s) => s.snapshots.at(-1));
-  const maxLag = snap ? Math.max(snap.lag.readstore, snap.lag.gl, snap.lag.archiver) : null;
+  const lags = snap ? [snap.lag.readstore, snap.lag.gl, snap.lag.archiver].filter((n): n is number => n !== null) : [];
+  const maxLag = lags.length > 0 ? Math.max(...lags) : null; // null until a lag is sampled
   const depth = snap?.queue.depth ?? null;
   return (
     <div className="kpis">

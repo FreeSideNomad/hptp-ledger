@@ -8,6 +8,7 @@ import { startPoller } from "../../store/prom";
 export function startLiveWiring(): () => void {
   const active = () => { const s = runStore.getState(); return s.runId !== null && !(s.status && isEnded(s.status.state)); };
   const stopPoll = startPoller(
+    // started_at is RFC 3339 with microseconds (jiff Timestamp); Date.parse reads it to the ms
     () => { const t = Date.parse(runStore.getState().status?.started_at ?? ""); return Number.isFinite(t) ? t : undefined; },
     active,
   );

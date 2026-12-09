@@ -24,7 +24,7 @@ const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFin
 /** True when results carry every field the comparison uses (plan 10b ask 3). */
 export function hasCompareFields(r: Results | undefined): r is Results {
   return !!r && isNum(r.params?.workers) && isNum(r.params?.accounts) && isNum(r.params?.commands_per_day)
-    && !!r.params?.shape && isNum(r.ledger_rows_end) && typeof r.metrics?.on === "boolean"
+    && !!r.params?.shape && (r.ledger_rows_end === null || isNum(r.ledger_rows_end)) && typeof r.metrics?.on === "boolean"
     && !!r.headline && Array.isArray(r.published_per_s); // headline fields may be null (a short or stopped run)
 }
 

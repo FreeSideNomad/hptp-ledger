@@ -4,6 +4,7 @@ import { runStore } from "../src/store/run";
 import { promStore } from "../src/store/prom";
 import type { Snapshot } from "../src/api/types";
 import { baseSnapshot, baseStatus, promOff, promOn } from "./liveFixtures";
+import { fixture } from "./fixtures";
 import { edgeState } from "../src/ui/live/Edge";
 import { busyShare } from "../src/ui/live/WorkerTiles";
 import { lastValue } from "../src/ui/live/format";
@@ -166,6 +167,13 @@ describe("Diagram", () => {
     expect(obs.getByText("expected")).toBeTruthy();
     expect(obs.getByText("unexpected")).toBeTruthy();
   });
+  test("a snapshot before the first sample: no 'null' text, the queue and lags show dashes", async () => {
+    runStore.setState({ snapshots: [await fixture<Snapshot>("runs-id-metrics-early.json")] });
+    const { container, getByRole } = render(<Diagram />);
+    expect(container.textContent).not.toContain("null");
+    expect(within(getByRole("region", { name: "pgmq queue" })).getAllByText("—").length).toBe(2);
+    expect(within(getByRole("region", { name: "GL" })).getAllByText("—").length).toBeGreaterThan(0);
+  });
   test("day rolls show rolls/s by catch_up and command", () => {
     const rolls = within(render(<Diagram />).getByRole("region", { name: "day rolls" }));
     expect(rolls.getByText("catch_up")).toBeTruthy();
@@ -191,6 +199,19 @@ describe("Kpis", () => {
     expect(within(getByRole("region", { name: "KPI published/s" })).getByText("830")).toBeTruthy();
     expect(within(getByRole("region", { name: "KPI day" })).getByText("2026-01-02")).toBeTruthy();
   });
+  test("a snapshot before the first sample (day, queue and lag null) shows dashes, not 0 or null", async () => {
+    runStore.setState({ snapshots: [await fixture<Snapshot>("runs-id-metrics-early.json")] });
+    const { getByRole } = render(<Kpis />);
+    for (const k of ["queue depth", "max consumer lag", "day"]) {
+      expect([k, within(getByRole("region", { name: `KPI ${k}` })).queryByText("—") !== null]).toEqual([k, true]);
+    }
+  });
+  test("max consumer lag is the most of the lags that are known", async () => {
+    const b = await baseSnapshot();
+    runStore.setState({ snapshots: [{ ...b, lag: { readstore: null, gl: 17, archiver: null } }] });
+    const { getByRole } = render(<Kpis />);
+    expect(within(getByRole("region", { name: "KPI max consumer lag" })).getByText("17")).toBeTruthy();
+  });
   test("no snapshot yet shows dashes", () => {
     runStore.setState({ snapshots: [] });
     const { getByRole } = render(<Kpis />);
@@ -207,7 +228,8 @@ describe("lastValue", () => {
 });
 
 describe("chartData gaps", () => {
-  const snapAt = (b: Snapshot, t: number, v: number): Snapshot => ({ ...b, at: t, throughput: { ...b.throughput, published_per_s: [[t, v]] }, queue: { depth: v, parked: 0 } });
+  const iso = (t: number) => new Date(t * 1000 + 418).toISOString().replace("Z", "093Z");
+  const snapAt = (b: Snapshot, t: number, v: number): Snapshot => ({ ...b, at: iso(t), throughput: { ...b.throughput, published_per_s: [[t, v]] }, queue: { depth: v, parked: 0 } });
   test("seconds with no snapshot become a null point, so uPlot draws a gap", async () => {
     const b = await baseSnapshot();
     const [xs, pub, depth] = chartData([snapAt(b, 100, 1), snapAt(b, 101, 2), snapAt(b, 110, 3)]);
@@ -221,13 +243,22 @@ describe("chartData gaps", () => {
     expect(xs).toEqual([100, 102]);
     expect(pub).toEqual([1, 2]);
   });
+  test("with no published series the point's second is the whole second of Snapshot.at, an RFC 3339 string", async () => {
+    const b = await baseSnapshot();
+    const s = { ...b, at: "2026-12-09T10:21:52.418093Z", throughput: { ...b.throughput, published_per_s: [] } } as Snapshot;
+    expect(chartData([s])[0]).toEqual([1796811712]);
+  });
+  test("a queue depth not yet sampled (null) is a null point", async () => {
+    const b = await baseSnapshot();
+    expect(chartData([{ ...b, queue: { depth: null, parked: null } }])[2]).toEqual([null]);
+  });
 });
 
 describe("RecentChart", () => {
   test("it draws the last 300 s of published/s and queue depth", async () => {
     const base = await baseSnapshot();
     const snaps: Snapshot[] = Array.from({ length: 305 }, (_, i) => ({
-      ...base, at: 1000 + i,
+      ...base, at: new Date((1000 + i) * 1000).toISOString(),
       throughput: { ...base.throughput, published_per_s: [[1000 + i, 10 + i]] },
       queue: { depth: i * 2, parked: 0 },
     }));
@@ -246,7 +277,7 @@ describe("RecentChart", () => {
     render(<RecentChart />);
     const n = uplotCalls.length;
     const { act } = await import("@testing-library/react");
-    act(() => { runStore.getState().push({ ...runStore.getState().snapshots[0]!, at: 1765275400 }); });
+    act(() => { runStore.getState().push({ ...runStore.getState().snapshots[0]!, at: "2026-12-09T10:23:00.1Z" }); });
     expect(uplotCalls.slice(n).every((c) => c.opts === null)).toBe(true);
     expect(uplotCalls.length).toBeGreaterThan(n);
   });

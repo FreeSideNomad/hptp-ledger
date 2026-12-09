@@ -131,6 +131,50 @@ describe("ControlPanel errors", () => {
   });
 });
 
+describe("ControlPanel errors of plan 10 (373237f)", () => {
+  test("400 bad_request shows the harness's message", async () => {
+    api.start = mock(async () => { throw new HarnessError("bad_request", "profile: a profile's name is required", 400); });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/profile: a profile's name is required/)).toBeTruthy();
+  });
+  test("409 reset_active says a reset is running, shows its progress and disables Start", async () => {
+    api.start = mock(async () => {
+      stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "down -v" } };
+      throw new HarnessError("reset_active", "a stack reset is running", 409);
+    });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/a stack reset is running.*Start again once it is done/i)).toBeTruthy();
+    expect(await r.findByText(/reset running: down -v/)).toBeTruthy();
+    expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
+  test("409 stack_mismatch shows the harness's message", async () => {
+    api.start = mock(async () => { throw new HarnessError("stack_mismatch", "profile ci is for the local stack; this server runs the deployed stack", 409); });
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/profile ci is for the local stack; this server runs the deployed stack/)).toBeTruthy();
+  });
+  test("409 run_active when GET /runs lists only past runs (the live run is not in it): says so, with no link", async () => {
+    api.start = mock(async () => { throw new HarnessError("run_active", "a run is not ended", 409); });
+    api.runs = mock(async (): Promise<RunListItem[]> => [
+      { run_id: "old", profile: "smoke", state: "passed", started_at: "2026-01-01T00:00:00.5Z", ended_at: "2026-01-01T00:05:00.25Z" },
+    ]);
+    const r = await mount();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    expect(await r.findByText(/a run is going/i)).toBeTruthy();
+    expect(r.queryByRole("link")).toBeNull();
+  });
+  test("Start is disabled while GET /stack shows a reset running, enabled once it is done", async () => {
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "up -d" } };
+    const r = await mount();
+    const btn = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
+    await waitFor(() => expect(btn().disabled).toBe(true));
+    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: { state: "done", step: "up -d" } };
+    await waitFor(() => expect(btn().disabled).toBe(false));
+  });
+});
+
 describe("ControlPanel during a run", () => {
   test("pills and seed are disabled, Stop shows instead of Start, and Stop posts the run id", async () => {
     const r = await mount();
