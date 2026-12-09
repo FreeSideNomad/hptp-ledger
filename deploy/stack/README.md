@@ -13,7 +13,8 @@ The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throug
 | `api` | `hptp api`: submissions and the operator API, on the simulated clock; stop grace 10 s | 18080 (commands), 18081 (operator) |
 | `worker` | `hptp worker`: the intake workers, `WORKER_CONTAINERS` containers (`deploy.replicas`) of `WORKERS` workers each; stop grace 45 s | |
 | `sweep` | `hptp sweep`: the day-end sweep, one container; stop grace 30 s | |
-| `init` | one-shot, once `migrate` has exited 0: the repair role `ledger_repair`, `pg_stat_statements` in the ledger's database, and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
+| `topics` | one-shot, once the brokers are healthy: [`init/topics.sh`](init/topics.sh) creates `events` with the connector's topic settings and waits until every partition has a leader and its full ISR | |
+| `init` | one-shot, once `migrate` and `topics` have exited 0: the repair role `ledger_repair`, `pg_stat_statements` in the ledger's database, and the connector [`../debezium/ledger-outbox.json`](../debezium/ledger-outbox.json) registered and running | |
 | `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
 | `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's web UI and control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
 
@@ -91,7 +92,7 @@ A shell variable of the same name overrides `.env`, for compose and for `hptp-lo
 - each broker: `offsets.retention.minutes` at least 43200, `unclean.leader.election.enable` false, `auto.create.topics.enable` false;
 - the topic `events`: replication factor 3 on every partition, `min.insync.replicas` 2, `cleanup.policy` delete, `retention.ms` 604800000, `segment.ms` 86400000, `message.timestamp.type` LogAppendTime, and no topic-level `unclean.leader.election.enable` true.
 
-The connector creates `events` with its first event, so before a run the topic is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
+On this stack `topics` creates `events` before `init` registers the connector, so preflight checks the topic too. Left to the connector, the topic would be created by its first write, and an idempotent producer whose first batch fails while the new partitions' leaders settle can retry `OUT_OF_ORDER_SEQUENCE_NUMBER` for ever (KAFKA-14359): that partition's events never arrive. Where the topic does not exist yet it is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
 
 ## Faults
 
