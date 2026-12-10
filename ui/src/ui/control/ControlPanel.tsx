@@ -66,7 +66,8 @@ export function workersTotalError(workers: number | null, containers: number | n
 }
 
 /** The run control panel: profile, override pills, Start/Stop, the three criteria and the stack. */
-export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }: { api?: ControlApi; store?: StoreApi<RunState>; pollMs?: number }) {
+/** `idlePollMs`: how often GET /stack is asked, while no live run is followed, for a run started elsewhere. */
+export function ControlPanel({ api = harness, store = runStore, pollMs = 1000, idlePollMs = 2000 }: { api?: ControlApi; store?: StoreApi<RunState>; pollMs?: number; idlePollMs?: number }) {
   const runId = useStore(store, (s) => s.runId);
   const status = useStore(store, (s) => s.status);
   const error = useStore(store, (s) => s.error);
@@ -107,6 +108,18 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
     }
   };
   useEffect(() => { void refreshStack(); }, [api, running]);
+
+  // A run started elsewhere (the CLI, another tab) shows here too: while no live run is followed,
+  // GET /stack is polled, and its current_run is followed once it names a run not already followed.
+  useEffect(() => {
+    if (running) return;
+    const t = setInterval(() => void refreshStack(), idlePollMs);
+    return () => clearInterval(t);
+  }, [api, running, idlePollMs]);
+  useEffect(() => {
+    const current = stack?.current_run;
+    if (!running && current && current !== store.getState().runId) store.getState().follow(current);
+  }, [stack, running, store]);
 
   const resetting = stack?.reset?.state === "running";
   useEffect(() => {

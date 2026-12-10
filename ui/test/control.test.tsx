@@ -30,8 +30,9 @@ beforeEach(async () => {
 });
 afterEach(cleanup);
 
-const mount = async () => {
-  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} pollMs={20} />);
+// idle polling (a run started elsewhere) is off unless a test asks for it, so call counts stay the reset poll's
+const mount = async (idlePollMs = 60_000) => {
+  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} pollMs={20} idlePollMs={idlePollMs} />);
   await waitFor(() => expect(api.profiles).toHaveBeenCalled());
   await r.findByRole("button", { name: "smoke" });
   return r;
@@ -198,12 +199,23 @@ describe("ControlPanel errors of plan 10 (373237f)", () => {
     fireEvent.click(r.getByRole("button", { name: /start run/i }));
     expect(await r.findByText(/profile ci is for the local stack; this server runs the deployed stack/)).toBeTruthy();
   });
-  test("GET /stack's current_run, when not the followed run, is offered to follow", async () => {
+  test("GET /stack's current_run is followed on its own when no run is followed (a run started elsewhere, e.g. the CLI)", async () => {
     stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "live-3" };
-    const r = await mount();
-    const link = await r.findByRole("link", { name: /follow live-3/ });
-    fireEvent.click(link);
-    expect(followed).toEqual(["live-3"]);
+    await mount();
+    await waitFor(() => expect(followed).toEqual(["live-3"]));
+  });
+  test("a run started elsewhere after the page opened is picked up by polling GET /stack", async () => {
+    await mount(20);
+    await waitFor(() => expect(api.stack).toHaveBeenCalled());
+    expect(followed).toEqual([]);
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "cli-7" };
+    await waitFor(() => expect(followed).toEqual(["cli-7"]));
+  });
+  test("a new current_run replaces a followed run that has ended", async () => {
+    act(() => store.setState({ runId: "old-1", status: { ...status, state: "passed" } }));
+    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "new-2" };
+    await mount();
+    await waitFor(() => expect(followed).toEqual(["new-2"]));
   });
   test("no offer when current_run is null or already followed", async () => {
     stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null, current_run: "r1" };
