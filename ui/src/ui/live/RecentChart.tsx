@@ -51,7 +51,8 @@ export function RecentChart() {
       series: [
         {},
         { label: "published/s", scale: "y", stroke: "#00e5ff", width: 2 },
-        { label: "queue depth", scale: "q", stroke: "#ffc400", width: 1.5, dash: [4, 4] },
+        // snapshots can be seconds apart (the harness is busy at a barrier): join the depth samples
+        { label: "queue depth", scale: "q", stroke: "#ffc400", width: 1.5, dash: [4, 4], spanGaps: true, points: { show: true, size: 3 } },
       ],
     }, latest.current, host.current);
     const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
@@ -68,7 +69,7 @@ export function RecentChart() {
     <section className="card chart-card" aria-label="Recent throughput">
       <div className="cap"><span>published/s and queue depth (last 300 s)</span><span style={{ color: "var(--text-cyan)" }}>{last === undefined ? "—" : fmt(last)}</span></div>
       <div ref={host} role="img" aria-label="published per second and queue depth over the last 300 seconds" />
-      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Published/s is complete seconds only; queue depth has gaps where no snapshot fell in a second.</div>
+      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Published/s is complete seconds only; queue depth joins the snapshots' samples.</div>
     </section>
   );
 }
