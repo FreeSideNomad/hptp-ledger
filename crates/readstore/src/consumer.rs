@@ -137,13 +137,34 @@ fn group_state(kafka: &StreamConsumer, group: &str) -> String {
 pub const GATHER: Duration = Duration::from_millis(100);
 
 /// What one gather did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gathered {
-    /// At least one message was received.
+    /// A full-length gather received at least one message.
     Some,
-    /// The gather timed out with nothing.
+    /// A full-length gather timed out with nothing: the loop is idle.
     Nothing,
+    /// The carried-over remainder already filled the batch, so `recv` was only polled, with
+    /// no wait; whatever it found, this is never idle.
+    Polled,
     /// `recv` failed: logged, and waited out.
     Failed,
+}
+
+/// How long an idle loop waits between `retry_due` calls, as the 1 s `recv` timeout did
+/// before batches.
+const IDLE_RETRY: Duration = Duration::from_secs(1);
+
+/// Whether `retry_due` (and the rejoin check) runs after this turn: every `retry_every`, or,
+/// when the gather was idle, once `IDLE_RETRY` has passed. A turn whose batch was cut short by
+/// its second repair is not idle, however its gather went: the rest is waiting.
+fn retry_is_due(
+    since_retry: Duration,
+    retry_every: Duration,
+    gathered: Gathered,
+    cut_short: bool,
+) -> bool {
+    since_retry >= retry_every
+        || (gathered == Gathered::Nothing && !cut_short && since_retry >= IDLE_RETRY)
 }
 
 /// The parts of a Kafka message a batch needs, copied out of it.
@@ -164,15 +185,14 @@ fn copy(m: &BorrowedMessage<'_>) -> Msg {
 
 /// Add to `pending` until it holds `batch` messages or `GATHER` has passed since the start.
 /// `recv` is awaited at least once, with no wait when `pending` is already full, so that
-/// librdkafka is polled between batches however long they take.
+/// librdkafka is polled between batches however long they take; that gather is `Polled`.
 async fn gather(kafka: &StreamConsumer, pending: &mut Vec<Msg>, batch: usize) -> Gathered {
     let start = tokio::time::Instant::now();
-    let deadline = if pending.len() >= batch {
-        start
+    let (deadline, mut got) = if pending.len() >= batch {
+        (start, Gathered::Polled)
     } else {
-        start + GATHER
+        (start + GATHER, Gathered::Nothing)
     };
-    let mut got = Gathered::Nothing;
     loop {
         match tokio::time::timeout_at(deadline, kafka.recv()).await {
             Err(_) => return got,
@@ -184,7 +204,9 @@ async fn gather(kafka: &StreamConsumer, pending: &mut Vec<Msg>, batch: usize) ->
             }
             Ok(Ok(m)) => {
                 pending.push(copy(&m));
-                got = Gathered::Some;
+                if got == Gathered::Nothing {
+                    got = Gathered::Some;
+                }
             }
         }
         if pending.len() >= batch {
@@ -246,10 +268,8 @@ pub async fn run_with(
         if *stop.borrow() || stop.has_changed().is_err() {
             break Ok(());
         }
-        let mut due = retried.elapsed() >= retry_every;
-        if let Gathered::Nothing = gather(&kafka, &mut pending, config.batch).await {
-            due = true;
-        }
+        let gathered = gather(&kafka, &mut pending, config.batch).await;
+        let mut cut_short = false;
         if !pending.is_empty() {
             let msgs = &pending[..pending.len().min(config.batch)];
             let batch = match handler.handle_batch(msgs, Timestamp::now()).await {
@@ -260,12 +280,13 @@ pub async fn run_with(
                 break Err(e.into());
             }
             let stop_now = after_batch(msgs, &batch);
+            cut_short = batch.handled < msgs.len();
             pending.drain(..batch.handled);
             if stop_now {
                 break Ok(());
             }
         }
-        if due {
+        if retry_is_due(retried.elapsed(), retry_every, gathered, cut_short) {
             match kafka.assignment() {
                 Ok(a) if a.count() > 0 => unassigned = None,
                 _ => {
@@ -301,4 +322,55 @@ pub async fn run_with(
         Err(e) => tracing::warn!(error = %e, "the last offsets were not committed"),
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERY: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn retry_is_due_every_repair_retry_whatever_the_turn() {
+        for g in [
+            Gathered::Some,
+            Gathered::Nothing,
+            Gathered::Polled,
+            Gathered::Failed,
+        ] {
+            for cut in [false, true] {
+                assert!(retry_is_due(EVERY, EVERY, g, cut), "{g:?} {cut}");
+                assert!(
+                    !retry_is_due(Duration::from_millis(500), EVERY, g, cut),
+                    "{g:?} {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_idle_gather_makes_it_due_after_a_second() {
+        let s = Duration::from_secs(1);
+        assert!(retry_is_due(s, EVERY, Gathered::Nothing, false));
+        assert!(!retry_is_due(
+            s - Duration::from_millis(1),
+            EVERY,
+            Gathered::Nothing,
+            false
+        ));
+    }
+
+    #[test]
+    fn only_a_full_length_empty_gather_is_idle() {
+        let s = Duration::from_secs(5);
+        assert!(!retry_is_due(s, EVERY, Gathered::Some, false));
+        assert!(!retry_is_due(s, EVERY, Gathered::Polled, false));
+        assert!(!retry_is_due(s, EVERY, Gathered::Failed, false));
+    }
+
+    #[test]
+    fn a_batch_cut_short_is_not_idle() {
+        let s = Duration::from_secs(5);
+        assert!(!retry_is_due(s, EVERY, Gathered::Nothing, true));
+    }
 }
