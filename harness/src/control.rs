@@ -1692,9 +1692,9 @@ async fn drive_profiled(
     let plan = profiling::Plan::of(StackKind::Deployed, &settings);
     let profiler = run.profiler();
     let url = stack.admin_db_url();
-    if plan.db {
-        profiling::begin(&url, &settings, &profiler).await;
-    }
+    let db = profiling::Pg(url.clone());
+    // a failed setup fails the run: its extras would be in an unknown state
+    profiling::begin(plan, &settings, &db, &profiler).await?;
     let open = {
         let (run, profile) = (run.clone(), Arc::new(profile.clone()));
         move || profiling::in_window(settings.window, &profile, run.phase(), run.day())
@@ -1702,7 +1702,7 @@ async fn drive_profiled(
     let samplers = profiling::Samplers::start(
         plan,
         &profile.profiling,
-        url.clone(),
+        Arc::new(profiling::sampler::Activity::new(url)),
         stack.clone(),
         &profiler,
         open,
@@ -1711,9 +1711,7 @@ async fn drive_profiled(
     let driver = Driver::new(profile, dyn_stack.clone(), observer.clone(), Model::new());
     let r = drive_sampled(&driver, run, dyn_stack, observer).await;
     samplers.stop(&profiler).await;
-    if plan.db {
-        profiling::end(&url, &profiler).await;
-    }
+    profiling::end(plan, &db, &profiler).await;
     r
 }
 

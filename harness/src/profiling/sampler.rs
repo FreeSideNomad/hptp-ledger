@@ -200,11 +200,58 @@ pub async fn sample_activity(c: &tokio_postgres::Client) -> Result<Vec<WaitKey>,
         .collect())
 }
 
-/// Samples `pg_stat_activity` at `hz` while `open()` says the window is open, and closes the
-/// sampler's live view while it is not, until `stop`. The connection (named `harness`) is
-/// opened again after a failure.
-pub async fn run_waits(
+/// Where the `pg_stat_activity` rows come from: the ledger's database ([`Activity`]), or a
+/// fake.
+pub trait ActivitySource: Send + Sync {
+    fn sample(&self) -> BoxFuture<'_, Result<Vec<WaitKey>, String>>;
+}
+
+/// `pg_stat_activity` over one `harness` connection to `url`, opened on first use and again
+/// after a failure, at most once a second.
+pub struct Activity {
     url: String,
+    client: tokio::sync::Mutex<Option<tokio_postgres::Client>>,
+    last_try: Mutex<Option<std::time::Instant>>,
+}
+
+impl Activity {
+    pub fn new(url: impl Into<String>) -> Activity {
+        Activity {
+            url: url.into(),
+            client: tokio::sync::Mutex::new(None),
+            last_try: Mutex::new(None),
+        }
+    }
+}
+
+impl ActivitySource for Activity {
+    fn sample(&self) -> BoxFuture<'_, Result<Vec<WaitKey>, String>> {
+        Box::pin(async move {
+            let mut client = self.client.lock().await;
+            if client.as_ref().is_none_or(|c| c.is_closed()) {
+                *client = None;
+                {
+                    let mut last = self.last_try.lock().unwrap_or_else(|p| p.into_inner());
+                    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                        return Err("not connected (retrying each second)".into());
+                    }
+                    *last = Some(std::time::Instant::now());
+                }
+                let c = crate::db::connect(&self.url)
+                    .await
+                    .map_err(|e| format!("connecting: {e}"))?;
+                *client = Some(c);
+            }
+            let c = client.as_ref().expect("connected");
+            sample_activity(c).await
+        })
+    }
+}
+
+/// Samples `source` at `hz` while `open()` says the window is open, and closes the sampler's
+/// live view while it is not, until `stop`.
+pub async fn run_waits(
+    source: Arc<dyn ActivitySource>,
     hz: u32,
     sampler: Arc<WaitSampler>,
     open: impl Fn() -> bool + Send,
@@ -213,7 +260,6 @@ pub async fn run_waits(
     let every = Duration::from_secs_f64(1.0 / f64::from(hz.max(1)));
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut client: Option<tokio_postgres::Client> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -227,14 +273,9 @@ pub async fn run_waits(
             sampler.close();
             continue;
         }
-        if client.as_ref().is_none_or(|c| c.is_closed()) {
-            client = crate::db::connect(&url).await.ok();
-        }
-        if let Some(c) = &client {
-            match sample_activity(c).await {
-                Ok(rows) => sampler.record(now_ms(), rows),
-                Err(e) => tracing::warn!("the wait sampler: {e}"),
-            }
+        match source.sample().await {
+            Ok(rows) => sampler.record(now_ms(), rows),
+            Err(e) => tracing::warn!("the wait sampler: {e}"),
         }
     }
 }

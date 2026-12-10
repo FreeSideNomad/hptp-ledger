@@ -10,6 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures::future::BoxFuture;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -97,8 +98,9 @@ impl Plan {
 }
 
 /// Whether the profiled window is open, from the run's phase and day: the whole run with
-/// [`Window::Run`]; with [`Window::FullVolume`], the phases `intake`, `barrier` and `fault`
-/// of a day that carries commands.
+/// [`Window::Run`]; with [`Window::FullVolume`], plan 11's window (`Measure::intake`: a
+/// full-volume day's intake to its barrier), so the phases `intake` and `barrier` of a day
+/// that carries commands. A fault step (`fault`) is outside it.
 pub fn in_window(
     window: Window,
     profile: &Profile,
@@ -108,7 +110,7 @@ pub fn in_window(
     match window {
         Window::Run => true,
         Window::FullVolume => {
-            matches!(phase, Some(Phase::Intake | Phase::Barrier | Phase::Fault))
+            matches!(phase, Some(Phase::Intake | Phase::Barrier))
                 && day.is_some_and(|d| profile.has_commands(d))
         }
     }
@@ -132,12 +134,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Profiler {
     pub fn parts(&self) -> Parts {
         let mut p = lock(&self.parts).clone();
-        // a sampler that never sampled took nothing
-        if self.waits.totals().samples == 0 {
+        // a sampler's part is taken once it sampled, and only then
+        if self.waits.totals().samples > 0 {
+            p.take(DB_WAITS);
+        } else {
             p.drop_part(DB_WAITS);
         }
         if self.stats.samples().is_empty() {
             p.drop_part(DOCKER_STATS);
+        } else {
+            p.take(DOCKER_STATS);
         }
         p
     }
@@ -171,38 +177,74 @@ impl Profiler {
     }
 }
 
-/// The run's start on a stack where [`Plan::db`] holds: [`db::setup`] over a `harness`
-/// connection to `url`. Its parts are marked taken; a failure is noted and leaves them off
-/// (the run goes on without them).
-pub async fn begin(url: &str, p: &Profiling, profiler: &Profiler) {
+/// [`RunDb::finish`]'s outcome: the top statements, and the settings' reset.
+pub type Finished = (Result<Vec<db::Statement>, String>, Result<(), String>);
+
+/// The run's database setup and end ([`db::setup`], [`db::finish`]): the ledger's database
+/// ([`Pg`]), or a fake.
+pub trait RunDb: Send + Sync {
+    fn setup<'a>(&'a self, p: &'a Profiling) -> BoxFuture<'a, Result<(), String>>;
+    /// The top statements, and the settings' reset.
+    fn finish(&self) -> BoxFuture<'_, Finished>;
+}
+
+/// [`RunDb`] over a `harness` connection to the ledger's database at `url`.
+pub struct Pg(pub String);
+
+impl RunDb for Pg {
+    fn setup<'a>(&'a self, p: &'a Profiling) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let c = crate::db::connect(&self.0)
+                .await
+                .map_err(|e| format!("the database: {e}"))?;
+            db::setup(&c, p).await
+        })
+    }
+
+    fn finish(&self) -> BoxFuture<'_, Finished> {
+        Box::pin(async move {
+            match crate::db::connect(&self.0).await {
+                Ok(c) => db::finish(&c).await,
+                Err(e) => {
+                    let e = format!("the database: {e}");
+                    (Err(e.clone()), Err(e))
+                }
+            }
+        })
+    }
+}
+
+/// The run's start where `plan.db` holds: the settings set as `p` says, or an error that
+/// fails the run (its extras would be in an unknown state, perhaps a previous run's). On
+/// success its parts are taken.
+pub async fn begin(
+    plan: Plan,
+    p: &Profiling,
+    db: &dyn RunDb,
+    profiler: &Profiler,
+) -> Result<(), String> {
+    if !plan.db {
+        return Ok(());
+    }
+    db.setup(p)
+        .await
+        .map_err(|e| format!("the run's database setup (auto_explain, pg_stat_statements): {e}"))?;
     let parts: &[&str] = if p.enabled {
         &[AUTO_EXPLAIN, TRACK_PLANNING, PG_STAT_STATEMENTS]
     } else {
         &[PG_STAT_STATEMENTS]
     };
-    let r = match crate::db::connect(url).await {
-        Ok(c) => db::setup(&c, p).await,
-        Err(e) => Err(format!("the database: {e}")),
-    };
-    match r {
-        Ok(()) => parts.iter().for_each(|part| profiler.take(part)),
-        Err(e) => parts.iter().for_each(|part| profiler.fail(part, &e)),
-    }
+    parts.iter().for_each(|part| profiler.take(part));
+    Ok(())
 }
 
-/// The run's end where [`Plan::db`] holds: the top statements kept, then the settings reset.
-pub async fn end(url: &str, profiler: &Profiler) {
-    let c = match crate::db::connect(url).await {
-        Ok(c) => c,
-        Err(e) => {
-            profiler.fail(PG_STAT_STATEMENTS, format!("the database: {e}"));
-            profiler.note(format!(
-                "profile: the database settings were not reset: {e}; the next run sets them"
-            ));
-            return;
-        }
-    };
-    let (top, reset) = db::finish(&c).await;
+/// The run's end where `plan.db` holds: the top statements kept, then the settings reset (a
+/// failure is noted: the next run's start sets them again).
+pub async fn end(plan: Plan, db: &dyn RunDb, profiler: &Profiler) {
+    if !plan.db {
+        return;
+    }
+    let (top, reset) = db.finish().await;
     match top {
         Ok(s) => profiler.set_statements(s),
         Err(e) => profiler.fail(PG_STAT_STATEMENTS, e),
@@ -221,12 +263,12 @@ pub struct Samplers {
 }
 
 impl Samplers {
-    /// Starts the samplers `plan` asks for: the waits over `url` at `p.wait_sample_hz` and
-    /// `docker stats` from `stats`, each while `open()`.
+    /// Starts the samplers `plan` asks for: the waits from `activity` at `p.wait_sample_hz`
+    /// and `docker stats` from `stats` every [`sampler::STATS_EVERY`], each while `open()`.
     pub fn start(
         plan: Plan,
         p: &Profiling,
-        url: String,
+        activity: Arc<dyn sampler::ActivitySource>,
         stats: Arc<dyn sampler::StatsSource>,
         profiler: &Profiler,
         open: impl Fn() -> bool + Send + Clone + 'static,
@@ -235,7 +277,7 @@ impl Samplers {
         let mut tasks = vec![];
         if plan.extras {
             tasks.push(tokio::spawn(sampler::run_waits(
-                url,
+                activity,
                 p.wait_sample_hz,
                 profiler.waits.clone(),
                 open.clone(),
@@ -309,16 +351,128 @@ mod tests {
     fn a_part_is_taken_once_it_worked() {
         let p = Profiler::default();
         p.take(PG_STAT_STATEMENTS);
-        p.take(DB_WAITS);
-        // the wait sampler took no sample: off after all
-        let parts = p.parts();
-        assert_eq!(parts.taken, vec![PG_STAT_STATEMENTS.to_string()]);
-        assert!(parts.off.contains(&DB_WAITS.to_string()));
-        p.waits.record(1, vec![]);
-        assert!(p.parts().taken.contains(&DB_WAITS.to_string()));
+        assert_eq!(p.parts().taken, vec![PG_STAT_STATEMENTS.to_string()]);
         p.fail(PG_STAT_STATEMENTS, "no extension");
         assert!(p.parts().off.contains(&PG_STAT_STATEMENTS.to_string()));
         assert_eq!(p.notes().len(), 1);
+    }
+
+    struct Rows;
+
+    impl sampler::ActivitySource for Rows {
+        fn sample(&self) -> BoxFuture<'_, Result<Vec<sampler::WaitKey>, String>> {
+            Box::pin(async {
+                Ok(vec![sampler::WaitKey {
+                    name: "worker-h-1".into(),
+                    state: Some("active".into()),
+                    wait_event_type: None,
+                    wait_event: None,
+                }])
+            })
+        }
+    }
+
+    struct Stats;
+
+    impl sampler::StatsSource for Stats {
+        fn stats(&self) -> BoxFuture<'_, Result<Vec<sampler::ContainerStat>, String>> {
+            Box::pin(async {
+                Ok(vec![sampler::ContainerStat {
+                    name: "hptp-prof-api-1".into(),
+                    cpu_percent: 12.0,
+                    mem_bytes: 1,
+                }])
+            })
+        }
+    }
+
+    /// The samplers' parts are taken by sampling, through `Samplers` as a deployed run starts
+    /// them (fake rows, fake `docker stats`); no part is taken by hand.
+    #[tokio::test]
+    async fn the_samplers_parts_are_taken_once_they_sampled() {
+        let on = Profiling {
+            enabled: true,
+            wait_sample_hz: 100,
+            ..Profiling::default()
+        };
+        let plan = Plan::of(StackKind::Deployed, &on);
+        let profiler = Profiler::default();
+        let s = Samplers::start(
+            plan,
+            &on,
+            Arc::new(Rows),
+            Arc::new(Stats),
+            &profiler,
+            || true,
+        );
+        // the first tick of each is at once; the waits sample again at 100 Hz
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        s.stop(&profiler).await;
+        let parts = profiler.parts();
+        assert!(parts.taken.contains(&DB_WAITS.to_string()), "{parts:?}");
+        assert!(parts.taken.contains(&DOCKER_STATS.to_string()), "{parts:?}");
+        assert!(!parts.off.contains(&DB_WAITS.to_string()), "{parts:?}");
+        assert_eq!(profiler.stats.summary()[0].name, "hptp-prof-api-1");
+        assert!(profiler.waits.totals().samples >= 1);
+
+        // a window never open: nothing sampled, both off
+        let profiler = Profiler::default();
+        let s = Samplers::start(
+            plan,
+            &on,
+            Arc::new(Rows),
+            Arc::new(Stats),
+            &profiler,
+            || false,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        s.stop(&profiler).await;
+        let parts = profiler.parts();
+        assert!(parts.taken.is_empty(), "{parts:?}");
+        assert!(parts.off.contains(&DB_WAITS.to_string()));
+        assert!(parts.off.contains(&DOCKER_STATS.to_string()));
+        assert_eq!(profiler.waits.last_30s(crate::measure::now_ms()), vec![]);
+    }
+
+    struct FailingDb;
+
+    impl RunDb for FailingDb {
+        fn setup<'a>(&'a self, _: &'a Profiling) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("ALTER SYSTEM: permission denied".into()) })
+        }
+
+        fn finish(&self) -> BoxFuture<'_, Finished> {
+            Box::pin(async { (Ok(vec![]), Ok(())) })
+        }
+    }
+
+    /// A failed setup fails the run's start, with why: the extras' state is unknown.
+    #[tokio::test]
+    async fn a_failed_database_setup_fails_the_run() {
+        for enabled in [false, true] {
+            let p = Profiling {
+                enabled,
+                ..Profiling::default()
+            };
+            let profiler = Profiler::default();
+            let plan = Plan::of(StackKind::Deployed, &p);
+            let err = begin(plan, &p, &FailingDb, &profiler).await.unwrap_err();
+            assert!(
+                err.contains("database setup") && err.contains("permission denied"),
+                "{err}"
+            );
+            assert!(profiler.parts().taken.is_empty());
+        }
+        // the local stack sets nothing up: never called
+        let p = Profiling::default();
+        begin(
+            Plan::of(StackKind::Local, &p),
+            &p,
+            &FailingDb,
+            &Profiler::default(),
+        )
+        .await
+        .unwrap();
     }
 
     fn profile() -> Profile {
@@ -333,6 +487,8 @@ mod tests {
         let w = Window::FullVolume;
         assert!(in_window(w, &p, Some(Phase::Intake), Some(full)));
         assert!(in_window(w, &p, Some(Phase::Barrier), Some(full)));
+        // a fault step is outside plan 11's window
+        assert!(!in_window(w, &p, Some(Phase::Fault), Some(full)));
         // a day that only rolls, the openings, the setup, the drain: closed
         assert!(!in_window(w, &p, Some(Phase::Intake), Some(roll)));
         assert!(!in_window(w, &p, Some(Phase::Opening), Some(full)));

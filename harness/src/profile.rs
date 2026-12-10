@@ -13,15 +13,15 @@
 //! drain_timeout_secs = 300
 //! postings_sample = 0.01              # optional, default 1: V4's and V6's per-account postings
 //! full_volume_days = [{ from = "2027-01-01", to = "2027-01-02" }]   # optional, inclusive
+//! api_replicas = 1                    # optional (profiling plan): 1–8, the api's replicas
+//! api_db_connections = 1              # optional: 1–64, each api's database connections
+//! prepared_statements = false         # optional: the service's statement cache
 //! [[transits]]
 //! id = 1
 //! zone = "America/Toronto"
 //! [load]                              # optional
 //! kind = "closed"                     # c = 32   |   kind = "open", rate = 500.0
 //! [thresholds]                        # optional; none set in any profile yet
-//! api_replicas = 1                    # optional (profiling plan): 1–8, the api's replicas
-//! api_db_connections = 1              # optional: 1–64, each api's database connections
-//! prepared_statements = false         # optional: the service's statement cache
 //! [profiling]                         # optional; every field has a default (Profiling)
 //! enabled = false                     # the extras: auto_explain, track_planning, the waits
 //! window = "full_volume"              # or "run"
@@ -197,6 +197,12 @@ impl Profiling {
             return Err(format!(
                 "profiling.wait_sample_hz {} is out of range 1–100",
                 self.wait_sample_hz
+            ));
+        }
+        if self.auto_explain_ms > 3_600_000 {
+            return Err(format!(
+                "profiling.auto_explain_ms {} is above 3,600,000 (an hour)",
+                self.auto_explain_ms
             ));
         }
         if !(0.0..=1.0).contains(&self.auto_explain_sample) {

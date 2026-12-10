@@ -192,6 +192,7 @@ fn profiling_settings_out_of_range_are_refused() {
         table("auto_explain_sample = 1.5"),
         table("auto_explain_sample = -0.1"),
         table("cpu_seconds = 0"),
+        table("auto_explain_ms = 3600001"),
         table("cpu_roles = [\"nope\"]"),
         table("window = \"sometimes\""),
         table("colour = \"blue\""),
