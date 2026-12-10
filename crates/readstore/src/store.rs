@@ -173,6 +173,19 @@ impl PostingRow {
     }
 }
 
+/// The write one applied event causes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Child {
+    Posting(PostingRow),
+    /// Its `_id` is the event's `event_id`.
+    Rejection(Document),
+    /// Its `_id` is the `day_closed`'s `event_id`.
+    History(Document),
+}
+
+/// The most statements in one `update` command.
+const STATEMENTS: usize = 1_000;
+
 const CHILDREN: [&str; 3] = ["postings", "rejections", "position_history"];
 
 #[derive(Clone)]
@@ -186,6 +199,47 @@ fn index(name: &str, keys: Document) -> IndexModel {
         .keys(keys)
         .options(IndexOptions::builder().name(name.to_string()).build())
         .build()
+}
+
+/// Check the reply of an `update` command of `sent` statements on `collection`.
+fn check_update(collection: &str, sent: usize, reply: &Document) -> Result<(), Error> {
+    if let Ok(errors) = reply.get_array("writeErrors")
+        && let Some(first) = errors.first()
+    {
+        let (index, code, msg) = match first {
+            Bson::Document(e) => (
+                e.get("index").cloned().unwrap_or(Bson::Null),
+                e.get("code").cloned().unwrap_or(Bson::Null),
+                e.get_str("errmsg").unwrap_or(""),
+            ),
+            _ => (Bson::Null, Bson::Null, ""),
+        };
+        return Err(Error::Data(format!(
+            "{collection}: {} write errors in {sent} statements; the first, statement {index}: code {code}: {msg}",
+            errors.len()
+        )));
+    }
+    if let Some(e) = reply.get("writeConcernError") {
+        return Err(Error::Data(format!(
+            "{collection}: write concern error: {e}"
+        )));
+    }
+    let n = match reply.get("n") {
+        Some(Bson::Int32(n)) => i64::from(*n),
+        Some(Bson::Int64(n)) => *n,
+        Some(Bson::Double(n)) => *n as i64,
+        other => {
+            return Err(Error::Data(format!(
+                "{collection}: no count in the reply: {other:?}"
+            )));
+        }
+    };
+    if n < sent as i64 {
+        return Err(Error::Data(format!(
+            "{collection}: {n} of {sent} statements matched or upserted"
+        )));
+    }
+    Ok(())
 }
 
 fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
@@ -281,6 +335,49 @@ impl ReadStore {
             .upsert(true)
             .await?;
         metrics::counter!("hptp_readstore_writes_total", "collection" => collection).increment(1);
+        Ok(())
+    }
+
+    /// Write one child at once.
+    pub async fn put_child(&self, c: &Child) -> Result<(), Error> {
+        match c {
+            Child::Posting(p) => self.upsert("postings", p.document()?).await,
+            Child::Rejection(d) => self.upsert("rejections", d.clone()).await,
+            Child::History(d) => self.upsert("position_history", d.clone()).await,
+        }
+    }
+
+    /// Write `children` in one `update` command per collection (`postings`, `rejections`,
+    /// `position_history`), each split at `STATEMENTS` statements. Every response is checked:
+    /// the server answers `ok: 1` when statements fail. The first failing command stops the
+    /// call, so the later collections are not sent.
+    pub async fn put_children(&self, children: &[Child]) -> Result<(), Error> {
+        let mut docs: [Vec<Document>; 3] = Default::default();
+        for c in children {
+            match c {
+                Child::Posting(p) => docs[0].push(p.document()?),
+                Child::Rejection(d) => docs[1].push(d.clone()),
+                Child::History(d) => docs[2].push(d.clone()),
+            }
+        }
+        for (name, docs) in CHILDREN.into_iter().zip(docs) {
+            for chunk in docs.chunks(STATEMENTS) {
+                let updates = chunk
+                    .iter()
+                    .map(|d| {
+                        let id = d.get("_id").cloned().unwrap_or(Bson::Null);
+                        Bson::Document(doc! { "q": { "_id": id }, "u": d.clone(), "upsert": true })
+                    })
+                    .collect::<Vec<_>>();
+                let reply = self
+                    .db
+                    .run_command(doc! { "update": name, "updates": updates, "ordered": true })
+                    .await?;
+                check_update(name, chunk.len(), &reply)?;
+                metrics::counter!("hptp_readstore_writes_total", "collection" => name)
+                    .increment(chunk.len() as u64);
+            }
+        }
         Ok(())
     }
 
