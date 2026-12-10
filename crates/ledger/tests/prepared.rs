@@ -231,7 +231,12 @@ async fn run_sequence(on: bool) -> (Vec<String>, Vec<Value>, i64) {
         .collect();
     let held: i64 = db
         .client
-        .query_one("SELECT count(*) FROM pg_prepared_statements", &[])
+        .query_one(
+            // this query is itself prepared (a `&str`): not counted
+            "SELECT count(*) FROM pg_prepared_statements
+             WHERE statement NOT LIKE '%pg_prepared_statements%'",
+            &[],
+        )
         .await
         .unwrap()
         .get(0);
