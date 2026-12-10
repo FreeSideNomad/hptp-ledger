@@ -143,6 +143,20 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/service/src/workers.rs", "instant::now()"),
     // monotonic deadlines for the schema wait, not a date
     ("crates/service/src/schema.rs", "instant::now()"),
+    // a wall-clock profiling stamp (handled_at), never turned into a date
+    ("crates/intake/src/handler.rs", "timestamp::now()"),
+    // a monotonic timer for a metric, not a date
+    ("crates/intake/src/http.rs", "instant::now()"),
+    // a monotonic timer for a metric, not a date
+    ("crates/intake/src/submit.rs", "instant::now()"),
+    // a wall-clock profiling stamp (accepted_at), never turned into a date
+    ("crates/intake/src/submit.rs", "timestamp::now()"),
+    // monotonic lap timers for stage metrics, not a date
+    ("crates/ledger/src/laps.rs", "instant::now()"),
+    // monotonic timers for metrics, not a date
+    ("crates/service/src/sweep.rs", "instant::now()"),
+    // a wall-clock profiling stamp (handled_at) for queue wait, never turned into a date
+    ("crates/service/src/workers.rs", "timestamp::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -210,9 +224,14 @@ fn the_clock_scan_sees_the_clock() {
     assert_eq!(
         files,
         BTreeSet::from([
+            "crates/intake/src/handler.rs",
+            "crates/intake/src/http.rs",
+            "crates/intake/src/submit.rs",
             "crates/ledger/src/clock.rs",
             "crates/ledger/src/db.rs",
+            "crates/ledger/src/laps.rs",
             "crates/service/src/schema.rs",
+            "crates/service/src/sweep.rs",
             "crates/service/src/workers.rs"
         ]),
         "{found:?}"

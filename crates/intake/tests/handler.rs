@@ -380,7 +380,11 @@ async fn a_technical_failure_is_retried_then_parked_and_the_order_still_holds() 
     // the first deposit, queued with the day it was accepted
     let mut parked = serde_json::to_value(&first).unwrap();
     parked["accepted_on"] = "2027-01-01".into();
-    assert_eq!(items[0].message, parked);
+    // the intake adds the instant it accepted the command, outside `Command`
+    let mut body = items[0].message.clone();
+    let accepted = body.as_object_mut().unwrap().remove("accepted_at");
+    assert!(accepted.and_then(|a| a.as_i64()).is_some_and(|a| a > 0));
+    assert_eq!(body, parked);
 
     hold.rollback().await.unwrap();
     // parked: the second deposit does not overtake the first
