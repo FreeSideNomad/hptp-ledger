@@ -25,6 +25,7 @@ tokio-postgres.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 telemetry.workspace = true
+stages.workspace = true
 tracing-subscriber.workspace = true
 rdkafka.workspace = true
 
