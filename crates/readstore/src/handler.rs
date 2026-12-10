@@ -92,7 +92,7 @@ impl Held {
 }
 
 /// Whether handling a message read the ledger: what the batch's repair limit counts.
-fn is_repair(o: Outcome) -> bool {
+pub(crate) fn is_repair(o: Outcome) -> bool {
     matches!(
         o,
         Outcome::Repaired { .. } | Outcome::Dropped | Outcome::Failed { reads: 1.. }

@@ -3,7 +3,7 @@
 //! committed by librdkafka every 5 s, on a rebalance, and synchronously on the way out; the
 //! rest is kept for the next batch.
 use crate::config::Config;
-use crate::handler::{Batch, Handler, Msg};
+use crate::handler::{Batch, Handler, Msg, is_repair};
 use crate::store;
 use completeness::REPAIR_RETRY;
 use jiff::Timestamp;
@@ -155,16 +155,18 @@ enum Gathered {
 const IDLE_RETRY: Duration = Duration::from_secs(1);
 
 /// Whether `retry_due` (and the rejoin check) runs after this turn: every `retry_every`, or,
-/// when the gather was idle, once `IDLE_RETRY` has passed. A turn whose batch was cut short by
-/// its second repair is not idle, however its gather went: the rest is waiting.
+/// when the gather was idle, once `IDLE_RETRY` has passed. A turn whose batch made any repair
+/// never runs it: two worst-case repairs take about 202 s of the 300 s `max.poll.interval.ms`,
+/// so the next turn polls first. (A batch cut short by its second repair is a repaired turn.)
 fn retry_is_due(
     since_retry: Duration,
     retry_every: Duration,
     gathered: Gathered,
-    cut_short: bool,
+    repaired: bool,
 ) -> bool {
-    since_retry >= retry_every
-        || (gathered == Gathered::Nothing && !cut_short && since_retry >= IDLE_RETRY)
+    !repaired
+        && (since_retry >= retry_every
+            || (gathered == Gathered::Nothing && since_retry >= IDLE_RETRY))
 }
 
 /// The parts of a Kafka message a batch needs, copied out of it.
@@ -269,7 +271,7 @@ pub async fn run_with(
             break Ok(());
         }
         let gathered = gather(&kafka, &mut pending, config.batch).await;
-        let mut cut_short = false;
+        let mut repaired = false;
         if !pending.is_empty() {
             let msgs = &pending[..pending.len().min(config.batch)];
             let batch = match handler.handle_batch(msgs, Timestamp::now()).await {
@@ -280,13 +282,13 @@ pub async fn run_with(
                 break Err(e.into());
             }
             let stop_now = after_batch(msgs, &batch);
-            cut_short = batch.handled < msgs.len();
+            repaired = batch.handled < msgs.len() || batch.outcomes.iter().any(|o| is_repair(*o));
             pending.drain(..batch.handled);
             if stop_now {
                 break Ok(());
             }
         }
-        if retry_is_due(retried.elapsed(), retry_every, gathered, cut_short) {
+        if retry_is_due(retried.elapsed(), retry_every, gathered, repaired) {
             match kafka.assignment() {
                 Ok(a) if a.count() > 0 => unassigned = None,
                 _ => {
@@ -331,20 +333,37 @@ mod tests {
     const EVERY: Duration = Duration::from_secs(30);
 
     #[test]
-    fn retry_is_due_every_repair_retry_whatever_the_turn() {
+    fn retry_is_due_every_repair_retry_whatever_the_gather() {
         for g in [
             Gathered::Some,
             Gathered::Nothing,
             Gathered::Polled,
             Gathered::Failed,
         ] {
-            for cut in [false, true] {
-                assert!(retry_is_due(EVERY, EVERY, g, cut), "{g:?} {cut}");
-                assert!(
-                    !retry_is_due(Duration::from_millis(500), EVERY, g, cut),
-                    "{g:?} {cut}"
-                );
-            }
+            assert!(retry_is_due(EVERY, EVERY, g, false), "{g:?}");
+            assert!(
+                !retry_is_due(Duration::from_millis(500), EVERY, g, false),
+                "{g:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repaired_turn_never_retries() {
+        for g in [
+            Gathered::Some,
+            Gathered::Nothing,
+            Gathered::Polled,
+            Gathered::Failed,
+        ] {
+            // the REPAIR_RETRY path
+            assert!(!retry_is_due(EVERY, EVERY, g, true), "{g:?}");
+            assert!(!retry_is_due(EVERY * 10, EVERY, g, true), "{g:?}");
+            // the idle path
+            assert!(
+                !retry_is_due(Duration::from_secs(5), EVERY, g, true),
+                "{g:?}"
+            );
         }
     }
 
@@ -366,11 +385,5 @@ mod tests {
         assert!(!retry_is_due(s, EVERY, Gathered::Some, false));
         assert!(!retry_is_due(s, EVERY, Gathered::Polled, false));
         assert!(!retry_is_due(s, EVERY, Gathered::Failed, false));
-    }
-
-    #[test]
-    fn a_batch_cut_short_is_not_idle() {
-        let s = Duration::from_secs(5);
-        assert!(!retry_is_due(s, EVERY, Gathered::Nothing, true));
     }
 }
