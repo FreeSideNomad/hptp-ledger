@@ -15,6 +15,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0004_failed_through",
         include_str!("../migrations/0004_failed_through.sql"),
     ),
+    (
+        "0005_outbox_stamps",
+        include_str!("../migrations/0005_outbox_stamps.sql"),
+    ),
 ];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.

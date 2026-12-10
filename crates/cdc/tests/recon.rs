@@ -9,6 +9,7 @@ use jiff::civil::{Date, date};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -151,7 +152,7 @@ async fn open_account(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: TRANSIT,
     };
-    open::open_account(c, rt, Clock::Simulated, &cmd)
+    open::open_account(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -166,7 +167,9 @@ async fn deposit(c: &mut Client, rt: &AccountTypeRuntime, id: i64, amount: Decim
         value_date: value,
         accepted_on: None,
     };
-    commands::post(c, rt, Clock::Simulated, &cmd).await.unwrap();
+    commands::post(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
+        .await
+        .unwrap();
 }
 
 /// The midnight sweep: every account rolled to the clock's date.

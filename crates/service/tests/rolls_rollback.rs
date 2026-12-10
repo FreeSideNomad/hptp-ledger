@@ -7,6 +7,7 @@ use ledger::catch_up::catch_up;
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal_macros::dec;
 use service::metrics;
 use support::{at, d, start, v2};
@@ -35,6 +36,7 @@ async fn a_rolled_back_roll_counts_nothing_and_the_committed_retry_counts_once()
             txn_id: Uuid::now_v7(),
             transit_id: 1,
         },
+        Stamps::NONE,
     )
     .await
     .unwrap()
@@ -47,9 +49,15 @@ async fn a_rolled_back_roll_counts_nothing_and_the_committed_retry_counts_once()
         value_date,
         accepted_on: None,
     };
-    commands::post(&mut db.client, &rt, SIM, &deposit(d(2027, 1, 1)))
-        .await
-        .unwrap();
+    commands::post(
+        &mut db.client,
+        &rt,
+        SIM,
+        &deposit(d(2027, 1, 1)),
+        Stamps::NONE,
+    )
+    .await
+    .unwrap();
 
     // every update of the account fails, after the days were booked in the same transaction
     db.client
@@ -67,9 +75,15 @@ async fn a_rolled_back_roll_counts_nothing_and_the_committed_retry_counts_once()
         "the sweep's transaction rolls back"
     );
     assert!(
-        commands::post(&mut db.client, &rt, SIM, &deposit(d(2027, 1, 4)))
-            .await
-            .is_err(),
+        commands::post(
+            &mut db.client,
+            &rt,
+            SIM,
+            &deposit(d(2027, 1, 4)),
+            Stamps::NONE
+        )
+        .await
+        .is_err(),
         "the command's transaction rolls back"
     );
     let t = handle.render();

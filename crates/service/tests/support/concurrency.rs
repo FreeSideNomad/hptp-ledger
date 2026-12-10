@@ -5,6 +5,7 @@ use intake::command::Command;
 use intake::handler::{LedgerHandler, classify};
 use ledger::LedgerError;
 use ledger::commands::Outcome;
+use ledger::store::Stamps;
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -187,7 +188,8 @@ impl Handler for Pause {
             self.release.notified().await;
             self.paused.store(false, Ordering::SeqCst);
         }
-        let result: Result<Option<Outcome>, LedgerError> = self.inner.execute(c, &cmd).await;
+        let result: Result<Option<Outcome>, LedgerError> =
+            self.inner.execute(c, &cmd, Stamps::NONE).await;
         if held {
             *self.answer.lock().unwrap() = Some(match &result {
                 Ok(o) => Ok(o.clone()),

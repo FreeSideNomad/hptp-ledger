@@ -2,6 +2,7 @@ mod support;
 
 use ledger::LedgerError;
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use support::{SIM, at, d, events, v2};
 use uuid::Uuid;
 
@@ -14,7 +15,7 @@ async fn an_account_opens_on_the_transits_date_with_its_pending_day_end() {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    let opened = open::open_account(&mut db.client, &rt, SIM, &cmd)
+    let opened = open::open_account(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     assert_eq!(opened.opened_on, d(2027, 1, 1));
@@ -52,11 +53,11 @@ async fn opening_is_idempotent_by_command_id() {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    let first = open::open_account(&mut db.client, &rt, SIM, &cmd)
+    let first = open::open_account(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     at(&db.client, "2027-01-02T10:00").await;
-    let again = open::open_account(&mut db.client, &rt, SIM, &cmd)
+    let again = open::open_account(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     assert_eq!(first, again);
@@ -72,7 +73,7 @@ async fn opening_is_idempotent_by_command_id() {
         ..cmd
     };
     assert!(matches!(
-        open::open_account(&mut db.client, &rt, SIM, &other).await,
+        open::open_account(&mut db.client, &rt, SIM, &other, Stamps::NONE).await,
         Err(LedgerError::Conflict(_))
     ));
 }
@@ -86,7 +87,7 @@ async fn an_unknown_transit_is_not_found() {
         transit_id: 9,
     };
     assert!(matches!(
-        open::open_account(&mut db.client, &v2(), SIM, &cmd).await,
+        open::open_account(&mut db.client, &v2(), SIM, &cmd, Stamps::NONE).await,
         Err(LedgerError::NotFound(_))
     ));
     assert!(matches!(
@@ -106,8 +107,8 @@ async fn opening_twice_at_the_same_time_opens_one_account() {
     };
     let mut other = ledger::db::connect(&db.url).await.unwrap();
     let (a, b) = tokio::join!(
-        open::open_account(&mut db.client, &rt, SIM, &cmd),
-        open::open_account(&mut other, &rt, SIM, &cmd)
+        open::open_account(&mut db.client, &rt, SIM, &cmd, Stamps::NONE),
+        open::open_account(&mut other, &rt, SIM, &cmd, Stamps::NONE)
     );
     assert_eq!(a.unwrap(), b.unwrap());
     let n: i64 = db

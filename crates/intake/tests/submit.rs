@@ -4,6 +4,7 @@ use intake::command::Command;
 use intake::submit::{self, SubmitError};
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal_macros::dec;
 use support::{SIM, at, d, queued, v2};
 use uuid::Uuid;
@@ -32,7 +33,7 @@ async fn account(db: &mut support::Db) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(&mut db.client, &v2(), SIM, &cmd)
+    open::open_account(&mut db.client, &v2(), SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -57,9 +58,15 @@ async fn a_valid_command_is_queued_in_its_accounts_group() {
         accepted_on: Some(d(2027, 1, 1)),
         ..deposit_of(&cmd)
     });
-    assert_eq!(
-        r.get::<_, serde_json::Value>(0),
-        serde_json::to_value(&stamped).unwrap()
+    // the body is the command plus the instant it was accepted, in microseconds since the epoch
+    let mut body = r.get::<_, serde_json::Value>(0);
+    let accepted = body.as_object_mut().unwrap().remove("accepted_at");
+    assert_eq!(body, serde_json::to_value(&stamped).unwrap());
+    let accepted = accepted.and_then(|a| a.as_i64()).expect("accepted_at");
+    let now = jiff::Timestamp::now().as_microsecond();
+    assert!(
+        (now - 60_000_000..=now).contains(&accepted),
+        "accepted_at is the wall clock: {accepted} vs {now}"
     );
     assert_eq!(r.get::<_, String>(1), format!("account:{id}"));
 }
@@ -96,7 +103,7 @@ async fn a_txn_id_that_ran_as_another_command_is_a_conflict() {
     let mut db = support::start().await;
     let id = account(&mut db).await;
     let ran = deposit(id);
-    commands::post(&mut db.client, &v2(), SIM, &ran)
+    commands::post(&mut db.client, &v2(), SIM, &ran, Stamps::NONE)
         .await
         .unwrap();
     let other = Posting {
@@ -169,7 +176,9 @@ async fn commands_sent_again_on_a_later_day_after_they_ran_are_queued() {
             .unwrap()
             .get(0);
         let queued_cmd: Command = serde_json::from_value(body).unwrap();
-        h.execute(&mut db.client, &queued_cmd).await.unwrap();
+        h.execute(&mut db.client, &queued_cmd, Stamps::NONE)
+            .await
+            .unwrap();
     }
     at(&db.client, "2027-01-03T09:00").await;
     for cmd in [&posting, &opening] {

@@ -1,6 +1,7 @@
 //! Check a command and queue it: the checks the HTTP API makes before answering 202.
 use crate::command::Command;
 use crate::db;
+use jiff::Timestamp;
 use ledger::LedgerError;
 use ledger::clock::{self, Clock};
 use ledger::commands::{self, Posting};
@@ -92,6 +93,16 @@ pub async fn submit(
     if stored.is_some_and(|r| r.get::<_, serde_json::Value>(0) != canonical) {
         return Err(SubmitError::Conflict(cmd.txn_id()));
     }
-    let body = serde_json::to_value(&cmd).expect("a command serialises");
+    let body = queued_body(&cmd, Timestamp::now());
     Ok(db::queue().send(c, &body, &cmd.fifo_group()).await?)
+}
+
+/// The body that is queued: the command as the ledger's types serialise it, plus `accepted_at`
+/// (wall clock, microseconds since the epoch), which the worker's handler reads and turns into
+/// the stamp on the command's events. It lives outside `Command`, so `canonical()` and the
+/// idempotency comparison do not see it.
+pub fn queued_body(cmd: &Command, accepted_at: Timestamp) -> serde_json::Value {
+    let mut body = serde_json::to_value(cmd).expect("a command serialises");
+    body["accepted_at"] = accepted_at.as_microsecond().into();
+    body
 }

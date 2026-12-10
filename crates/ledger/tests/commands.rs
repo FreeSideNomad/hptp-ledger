@@ -5,6 +5,7 @@ use ledger::LedgerError;
 use ledger::commands::{self, Kind, Outcome, Posting};
 use ledger::dayend::StoredPending;
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use support::{SIM, at, broken_v2, d, event_types, events, partly_fixed_v2, v2};
@@ -20,7 +21,7 @@ async fn open_at(c: &mut Client, rt: &AccountTypeRuntime, local: &str) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(c, rt, SIM, &cmd)
+    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -38,7 +39,7 @@ fn posting(account_id: i64, kind: Kind, amount: Decimal, value_date: Date) -> Po
 }
 
 async fn post(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) -> Outcome {
-    commands::post(c, rt, SIM, cmd).await.unwrap()
+    commands::post(c, rt, SIM, cmd, Stamps::NONE).await.unwrap()
 }
 
 async fn state(c: &Client, id: i64) -> (AccountState, Option<Pending>, Option<String>, String) {
@@ -389,12 +390,12 @@ async fn a_command_sent_again_returns_its_first_outcome() {
         ..cmd
     };
     assert!(matches!(
-        commands::post(&mut db.client, &rt, SIM, &other).await,
+        commands::post(&mut db.client, &rt, SIM, &other, Stamps::NONE).await,
         Err(LedgerError::Conflict(_))
     ));
     let missing = posting(id + 1, Kind::Deposit, dec!(1), d(2027, 1, 1));
     assert!(matches!(
-        commands::post(&mut db.client, &rt, SIM, &missing).await,
+        commands::post(&mut db.client, &rt, SIM, &missing, Stamps::NONE).await,
         Err(LedgerError::NotFound(_))
     ));
 }
@@ -583,8 +584,8 @@ async fn a_retry_with_another_scale_or_at_the_same_time_gets_the_first_outcome()
     let cmd = posting(id, Kind::Deposit, dec!(20.00), d(2027, 1, 1));
     let mut other = ledger::db::connect(&db.url).await.unwrap();
     let (a, b) = tokio::join!(
-        commands::post(&mut db.client, &rt, SIM, &cmd),
-        commands::post(&mut other, &rt, SIM, &cmd)
+        commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE),
+        commands::post(&mut other, &rt, SIM, &cmd, Stamps::NONE)
     );
     assert_eq!(a.unwrap(), b.unwrap());
     assert_eq!(
@@ -769,7 +770,7 @@ async fn commands_on_one_account_from_eight_connections_all_apply_in_turn() {
         let rt = rt.clone();
         let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 3));
         runs.push(tokio::spawn(async move {
-            commands::post(&mut c, &rt, SIM, &cmd).await
+            commands::post(&mut c, &rt, SIM, &cmd, Stamps::NONE).await
         }));
     }
     for run in runs {
@@ -811,7 +812,7 @@ fn the_amount_rule_is_shared_with_the_intake() {
 #[allow(dead_code)]
 fn post_is_send(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) {
     fn send<T: Send>(_: T) {}
-    send(commands::post(c, rt, SIM, cmd));
+    send(commands::post(c, rt, SIM, cmd, Stamps::NONE));
     send(open::open_account(
         c,
         rt,
@@ -820,5 +821,6 @@ fn post_is_send(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) {
             txn_id: Uuid::nil(),
             transit_id: 1,
         },
+        Stamps::NONE,
     ));
 }

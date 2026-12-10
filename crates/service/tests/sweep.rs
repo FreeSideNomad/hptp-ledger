@@ -3,6 +3,7 @@ mod support;
 use intake::handler::LedgerHandler;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal_macros::dec;
 use service::sweep::{self, PAGE, Pass};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ async fn open_in(c: &mut Client, rt: &AccountTypeRuntime, transit_id: i32) -> i6
         txn_id: Uuid::now_v7(),
         transit_id,
     };
-    open::open_account(c, rt, SIM, &cmd)
+    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -120,7 +121,7 @@ async fn a_failure_is_announced_once_and_repaired_by_a_later_pass() {
         value_date: d(2027, 1, 1),
         accepted_on: None,
     };
-    commands::post(&mut db.client, &broken, SIM, &deposit)
+    commands::post(&mut db.client, &broken, SIM, &deposit, Stamps::NONE)
         .await
         .unwrap();
     at(&db.client, "2027-01-02T01:00").await;
@@ -369,7 +370,7 @@ async fn two_sweeps_do_not_double_roll() {
         value_date: d(2027, 1, 1),
         accepted_on: None,
     };
-    commands::post(&mut db.client, &broken, SIM, &deposit)
+    commands::post(&mut db.client, &broken, SIM, &deposit, Stamps::NONE)
         .await
         .unwrap();
     let mut accounts = vec![flagged];

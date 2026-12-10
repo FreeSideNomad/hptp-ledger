@@ -26,6 +26,7 @@
     "transforms.outbox.table.field.event.payload": "payload",
     "transforms.outbox.route.by.field": "event_id",
     "transforms.outbox.route.topic.replacement": "events",
+    "transforms.outbox.table.fields.additional.placement": "accepted_at:header:hptp-accepted-at,handled_at:header:hptp-handled-at",
     "transforms.outbox.table.expand.json.payload": "false",
     "transforms.outbox.table.op.invalid.behavior": "fatal",
     "key.converter": "org.apache.kafka.connect.storage.StringConverter",

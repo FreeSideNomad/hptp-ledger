@@ -3,6 +3,7 @@ mod support;
 use ledger::catch_up::{CatchUp, catch_up};
 use ledger::commands::{self, Kind, Outcome, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use support::{SIM, at, broken_v2, d, event_types, events, v2};
@@ -17,7 +18,7 @@ async fn funded(c: &mut Client, rt: &AccountTypeRuntime, local: &str, amount: De
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    let id = open::open_account(c, rt, SIM, &cmd)
+    let id = open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id;
@@ -29,7 +30,9 @@ async fn funded(c: &mut Client, rt: &AccountTypeRuntime, local: &str, amount: De
         value_date: local[..10].parse().unwrap(),
         accepted_on: None,
     };
-    commands::post(c, rt, SIM, &deposit).await.unwrap();
+    commands::post(c, rt, SIM, &deposit, Stamps::NONE)
+        .await
+        .unwrap();
     id
 }
 
@@ -344,7 +347,7 @@ async fn a_day_flagged_by_the_roll_itself_is_announced_only_after_its_midnight()
     };
     // still 1 February: the account takes commands
     assert!(matches!(
-        commands::post(&mut db.client, &rt, SIM, &cmd)
+        commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
             .await
             .unwrap(),
         Outcome::Accepted { .. }
@@ -398,7 +401,7 @@ async fn a_command_on_an_announced_account_still_broken_keeps_it_announced() {
         accepted_on: None,
     };
     assert_eq!(
-        commands::post(&mut db.client, &broken, SIM, &cmd)
+        commands::post(&mut db.client, &broken, SIM, &cmd, Stamps::NONE)
             .await
             .unwrap(),
         Outcome::UnderRepair { day: d(2027, 1, 1) }
@@ -508,7 +511,7 @@ async fn a_back_valued_deposit_that_raises_a_dropped_tax_publishes_its_adjustmen
         value_date: d(2027, 12, 31),
         accepted_on: None,
     };
-    commands::post(&mut db.client, &rt, SIM, &deposit)
+    commands::post(&mut db.client, &rt, SIM, &deposit, Stamps::NONE)
         .await
         .unwrap();
 

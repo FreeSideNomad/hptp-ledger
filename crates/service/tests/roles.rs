@@ -5,6 +5,7 @@ mod support;
 use intake::command::Command;
 use intake::handler::LedgerHandler;
 use ledger::commands::{self, CANCELLED_BY_OPERATOR, Kind, Outcome, Posting};
+use ledger::store::Stamps;
 use reliable_command::worker::{self, Handler};
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -359,7 +360,7 @@ async fn open(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: support::TRANSIT,
     };
-    ledger::open::open_account(c, rt, SIM, &cmd)
+    ledger::open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -744,7 +745,9 @@ async fn flag(c: &mut Client, broken: &AccountTypeRuntime, x: i64) {
         value_date: d(2027, 1, 1),
         accepted_on: None,
     };
-    commands::post(c, broken, SIM, &big).await.unwrap();
+    commands::post(c, broken, SIM, &big, Stamps::NONE)
+        .await
+        .unwrap();
     at(c, "2027-01-02T01:00").await;
     let p = sweep::pass(c, broken, SIM, PAGE, &running()).await.unwrap();
     assert_eq!(p.announced, 1, "{p:?}");

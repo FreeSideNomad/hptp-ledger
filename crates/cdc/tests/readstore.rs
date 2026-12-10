@@ -5,6 +5,7 @@ mod support;
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use mongodb::bson::Bson;
 use readstore::config::Config;
 use readstore::handler::Handler;
@@ -48,7 +49,9 @@ async fn deposit(c: &mut Client, rt: &AccountTypeRuntime, account_id: i64) {
         value_date: "2027-01-04".parse().unwrap(),
         accepted_on: None,
     };
-    commands::post(c, rt, Clock::Simulated, &cmd).await.unwrap();
+    commands::post(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
+        .await
+        .unwrap();
 }
 
 async fn ledger_version(c: &Client, id: i64) -> i64 {
@@ -147,7 +150,7 @@ async fn the_read_store_follows_the_ledger_through_kafka() {
             transit_id: support::TRANSIT,
         };
         accounts.push(
-            open::open_account(&mut cl.client, &rt, Clock::Simulated, &cmd)
+            open::open_account(&mut cl.client, &rt, Clock::Simulated, &cmd, Stamps::NONE)
                 .await
                 .unwrap()
                 .account_id,

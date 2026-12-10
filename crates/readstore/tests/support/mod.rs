@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use ledger::clock::{self, Clock};
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use readstore::handler::{Handler, Msg, Outcome};
 use readstore::store::ReadStore;
 use rust_decimal::Decimal;
@@ -157,7 +158,7 @@ pub async fn open_account(env: &mut Env) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: TRANSIT,
     };
-    open::open_account(&mut env.client, &env.rt, SIM, &cmd)
+    open::open_account(&mut env.client, &env.rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -172,7 +173,7 @@ pub async fn post(env: &mut Env, account_id: i64, kind: Kind, amount: Decimal, v
         value_date: value_date.parse().unwrap(),
         accepted_on: None,
     };
-    commands::post(&mut env.client, &env.rt, SIM, &cmd)
+    commands::post(&mut env.client, &env.rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
 }

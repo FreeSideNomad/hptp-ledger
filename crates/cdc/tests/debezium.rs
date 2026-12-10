@@ -3,6 +3,7 @@ mod support;
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::DefaultClientContext;
@@ -39,7 +40,7 @@ async fn open_accounts(cl: &mut Cluster, rt: &AccountTypeRuntime, n: usize) -> V
             txn_id: Uuid::now_v7(),
             transit_id: support::TRANSIT,
         };
-        let opened = open::open_account(&mut cl.client, rt, Clock::Simulated, &cmd)
+        let opened = open::open_account(&mut cl.client, rt, Clock::Simulated, &cmd, Stamps::NONE)
             .await
             .unwrap();
         accounts.push(opened.account_id);
@@ -68,7 +69,7 @@ async fn deposit_concurrently(
                     value_date: "2027-01-04".parse().unwrap(),
                     accepted_on: None,
                 };
-                commands::post(&mut c, &rt, Clock::Simulated, &deposit)
+                commands::post(&mut c, &rt, Clock::Simulated, &deposit, Stamps::NONE)
                     .await
                     .unwrap();
             }
@@ -144,6 +145,81 @@ async fn debezium_publishes_the_ledgers_events_byte_for_byte_each_account_in_ver
         .unwrap()
         .get(0);
     assert_eq!(left, 0);
+}
+
+/// A posting handled with stamps reaches Kafka with the headers `hptp-accepted-at` and
+/// `hptp-handled-at`; an event no command caused (a sweep's roll) carries them absent or null.
+/// This fixes the format Debezium renders for a `timestamptz` column, which `EventStamps` reads.
+#[tokio::test]
+async fn stamps_reach_kafka_as_headers_and_a_sweeps_roll_carries_none() {
+    const A: i64 = 1_800_000_000_123_456;
+    const H: i64 = 1_800_000_000_654_321;
+    let mut cl = support::start().await;
+    let rt = product();
+    at(&cl.client, "2027-01-04T10:00").await;
+    let id = open_accounts(&mut cl, &rt, 1).await[0];
+    let stamps = Stamps {
+        accepted_at: Some(jiff::Timestamp::from_microsecond(A).unwrap()),
+        handled_at: Some(jiff::Timestamp::from_microsecond(H).unwrap()),
+    };
+    let deposit = Posting {
+        txn_id: Uuid::now_v7(),
+        account_id: id,
+        kind: Kind::Deposit,
+        amount: dec!(100),
+        value_date: "2027-01-04".parse().unwrap(),
+        accepted_on: None,
+    };
+    commands::post(&mut cl.client, &rt, Clock::Simulated, &deposit, stamps)
+        .await
+        .unwrap();
+    at(&cl.client, "2027-01-06T09:00").await;
+    ledger::catch_up::catch_up(&mut cl.client, &rt, Clock::Simulated, id)
+        .await
+        .unwrap();
+    let stored = written(&cl.client).await.len();
+    let got = consume_until(&cl.brokers, "events", |m| m.len() >= stored).await;
+    let event_type = |m: &Received| parsed(&m.value)["event_type"].as_str().unwrap().to_string();
+
+    let stamped: Vec<&Received> = got
+        .iter()
+        .filter(|m| m.header(stages::ACCEPTED_AT_HEADER).is_some())
+        .collect();
+    assert_eq!(stamped.len(), 1, "only the posting's event is stamped");
+    let m = stamped[0];
+    assert_eq!(event_type(m), "deposited");
+    // Debezium renders a timestamptz as a ZonedTimestamp: an RFC 3339 string in UTC
+    // (e.g. 2027-01-04T15:00:00.123456Z), not a number
+    for (name, us) in [
+        (stages::ACCEPTED_AT_HEADER, A),
+        (stages::HANDLED_AT_HEADER, H),
+    ] {
+        let raw = std::str::from_utf8(m.header(name).unwrap()).unwrap();
+        let parsed: jiff::Timestamp = raw
+            .trim_matches('"')
+            .parse()
+            .unwrap_or_else(|e| panic!("{name} = {raw:?} is not RFC 3339: {e}"));
+        assert_eq!(parsed.as_microsecond(), us, "{name} = {raw:?}");
+    }
+    let read = stages::EventStamps::from_headers(&m.header_refs(), 0);
+    assert_eq!((read.accepted_us, read.handled_us), (Some(A), Some(H)));
+
+    // the opening and the sweep's rolls carry neither header, or a null one
+    let unstamped: Vec<&Received> = got
+        .iter()
+        .filter(|m| !std::ptr::eq(*m, stamped[0]))
+        .collect();
+    assert!(
+        unstamped.iter().any(|m| event_type(m) == "day_closed"),
+        "the sweep rolled days"
+    );
+    for m in unstamped {
+        for name in [stages::ACCEPTED_AT_HEADER, stages::HANDLED_AT_HEADER] {
+            assert_eq!(m.header(name), None, "{} {name}", event_type(m));
+        }
+        let read = stages::EventStamps::from_headers(&m.header_refs(), 0);
+        assert_eq!((read.accepted_us, read.handled_us), (None, None));
+    }
 }
 
 /// The replication slot is a failover slot, and Kafka Connect created the topic with the

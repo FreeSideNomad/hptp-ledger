@@ -247,6 +247,26 @@ pub struct Received {
     pub partition: i32,
     /// The `id` header Debezium's outbox router adds: the row's `event_id`.
     pub id: Option<String>,
+    /// Every header of the record, with its raw bytes (`None` for a null value).
+    pub headers: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl Received {
+    /// The raw bytes of the header `name`: `None` if it is absent or null.
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_deref())
+    }
+
+    /// The headers as `stages::EventStamps::from_headers` takes them.
+    pub fn header_refs(&self) -> Vec<(&str, Option<&[u8]>)> {
+        self.headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_deref()))
+            .collect()
+    }
 }
 
 /// Read `topic` from its start until `done` holds for what was read; panics after 120 s.
@@ -286,7 +306,16 @@ pub async fn consume_until(
                 .and_then(|h| h.value)
                 .map(|v| String::from_utf8_lossy(v).into_owned())
         });
+        let headers = m
+            .headers()
+            .map(|h| {
+                h.iter()
+                    .map(|h| (h.key.to_string(), h.value.map(<[u8]>::to_vec)))
+                    .collect()
+            })
+            .unwrap_or_default();
         got.push(Received {
+            headers,
             key: String::from_utf8(m.key().unwrap().to_vec()).unwrap(),
             value: String::from_utf8(m.payload().unwrap().to_vec()).unwrap(),
             partition: m.partition(),

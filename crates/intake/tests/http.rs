@@ -7,6 +7,7 @@ use intake::db;
 use intake::handler::LedgerHandler;
 use intake::http::{Api, command_router, operator_router};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use reliable_command::worker;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -42,7 +43,7 @@ async fn opened(db: &mut support::Db) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(&mut db.client, &v2(), SIM, &cmd)
+    open::open_account(&mut db.client, &v2(), SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id

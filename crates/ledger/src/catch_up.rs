@@ -3,7 +3,7 @@
 use crate::clock::{self, Clock};
 use crate::dayend::Announcer;
 use crate::events::AccountEvents;
-use crate::store::{self, AccountUpdate};
+use crate::store::{self, AccountUpdate, Stamps};
 use crate::{LedgerError, dayend};
 use jiff::civil::Date;
 use tokio_postgres::Client;
@@ -83,7 +83,7 @@ pub async fn catch_up(
         last_hash: ev.last_hash(),
     };
     store::update_account(&tx, row.id, &update).await?;
-    store::insert_outbox(&tx, &ev.rows).await?;
+    store::insert_outbox(&tx, &ev.rows, Stamps::NONE).await?;
     tx.commit().await?;
     dayend::count_rolled_days(rolled.days.len(), dayend::RolledBy::CatchUp);
     Ok(CatchUp {

@@ -3,7 +3,7 @@ use crate::LedgerError;
 use crate::clock::{self, Clock};
 use crate::dayend::{self, Announcer, Rolled};
 use crate::events::AccountEvents;
-use crate::store::{self, AccountRow, AccountUpdate};
+use crate::store::{self, AccountRow, AccountUpdate, Stamps};
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,7 @@ pub async fn cancel(
         last_hash: ev.last_hash(),
     };
     store::update_account(tx, row.id, &update).await?;
-    store::insert_outbox(tx, &ev.rows).await?;
+    store::insert_outbox(tx, &ev.rows, Stamps::NONE).await?;
     if stored.is_some() {
         return Ok(Cancelled::Conflicting { version });
     }
@@ -186,12 +186,14 @@ pub async fn cancel(
     Ok(Cancelled::Rejected { version })
 }
 
-/// Post a deposit or withdrawal, idempotently by `txn_id`.
+/// Post a deposit or withdrawal, idempotently by `txn_id`. `stamps` go on every event it
+/// writes.
 pub async fn post(
     c: &mut Client,
     rt: &AccountTypeRuntime,
     clock: Clock,
     cmd: &Posting,
+    stamps: Stamps,
 ) -> Result<Outcome, LedgerError> {
     let tx = c.transaction().await?;
     store::lock_command(&tx, cmd.txn_id).await?;
@@ -266,7 +268,7 @@ pub async fn post(
         ..d.update
     };
     store::update_account(&tx, row.id, &update).await?;
-    store::insert_outbox(&tx, &ev.rows).await?;
+    store::insert_outbox(&tx, &ev.rows, stamps).await?;
     if !matches!(outcome, Outcome::UnderRepair { .. }) {
         store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
     }

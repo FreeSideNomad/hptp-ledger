@@ -1,7 +1,7 @@
 //! Transits and account opening.
 use crate::clock::{self, Clock};
 use crate::events::AccountEvents;
-use crate::store::{self, AccountUpdate};
+use crate::store::{self, AccountUpdate, Stamps};
 use crate::{LedgerError, dayend};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
@@ -38,12 +38,13 @@ pub struct Opened {
 }
 
 /// Open an account in a transit, idempotently by `txn_id`. Its first day is the clock's date in
-/// the transit's time zone.
+/// the transit's time zone. `stamps` go on every event it writes.
 pub async fn open_account(
     c: &mut Client,
     rt: &AccountTypeRuntime,
     clock: Clock,
     cmd: &OpenAccount,
+    stamps: Stamps,
 ) -> Result<Opened, LedgerError> {
     let tx = c.transaction().await?;
     store::lock_command(&tx, cmd.txn_id).await?;
@@ -102,7 +103,7 @@ pub async fn open_account(
     )
     .await?;
     store::insert_ledger(&tx, account_id, opened_on, None, &postings).await?;
-    store::insert_outbox(&tx, &ev.rows).await?;
+    store::insert_outbox(&tx, &ev.rows, stamps).await?;
     let opened = Opened {
         account_id,
         opened_on,

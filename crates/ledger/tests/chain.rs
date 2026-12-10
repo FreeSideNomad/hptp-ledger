@@ -4,6 +4,7 @@ use ledger::commands::{self, Kind, Posting};
 use ledger::events::{AccountEvents, hash};
 use ledger::open::{self, OpenAccount};
 use ledger::store;
+use ledger::store::Stamps;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use support::{SIM, TRANSIT, at, d};
@@ -16,7 +17,7 @@ async fn open(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: TRANSIT,
     };
-    open::open_account(c, rt, SIM, &cmd)
+    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -34,7 +35,7 @@ fn deposit_of(account_id: i64, amount: Decimal) -> Posting {
 }
 
 async fn deposit(c: &mut Client, rt: &AccountTypeRuntime, account_id: i64, amount: Decimal) {
-    commands::post(c, rt, SIM, &deposit_of(account_id, amount))
+    commands::post(c, rt, SIM, &deposit_of(account_id, amount), Stamps::NONE)
         .await
         .unwrap();
 }
@@ -156,7 +157,9 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
     )
     .await
     .unwrap();
-    store::insert_outbox(&tx, &ev.rows).await.unwrap();
+    store::insert_outbox(&tx, &ev.rows, Stamps::NONE)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
 
     assert_eq!(last_hash(&db.client, a).await, before);

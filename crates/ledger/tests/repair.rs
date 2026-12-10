@@ -5,6 +5,7 @@ use ledger::commands::{self, Kind, Posting};
 use ledger::events::hash;
 use ledger::open::{self, OpenAccount};
 use ledger::repair::{self, AccountSnapshot};
+use ledger::store::Stamps;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use support::{SIM, TRANSIT, at, broken_v2, d, v2};
@@ -19,7 +20,7 @@ async fn funded(c: &mut Client, rt: &AccountTypeRuntime, local: &str, amount: De
         txn_id: Uuid::now_v7(),
         transit_id: TRANSIT,
     };
-    let id = open::open_account(c, rt, SIM, &cmd)
+    let id = open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id;
@@ -43,7 +44,9 @@ async fn deposit(
         value_date: value_date.parse().unwrap(),
         accepted_on: None,
     };
-    commands::post(c, rt, SIM, &cmd).await.unwrap();
+    commands::post(c, rt, SIM, &cmd, Stamps::NONE)
+        .await
+        .unwrap();
     txn_id
 }
 

@@ -1,10 +1,12 @@
 //! The ledger as a [`reliable_command`] handler: run each command, and say which failures are
 //! worth retrying.
 use crate::command::Command;
+use jiff::Timestamp;
 use ledger::LedgerError;
 use ledger::clock::Clock;
 use ledger::commands::{self, Outcome};
 use ledger::open;
+use ledger::store::Stamps;
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
 use tokio_postgres::{Client, Transaction};
@@ -43,13 +45,34 @@ impl LedgerHandler {
         &self,
         c: &mut Client,
         cmd: &Command,
+        stamps: Stamps,
     ) -> Result<Option<Outcome>, LedgerError> {
         match cmd {
-            Command::Open(o) => open::open_account(c, &self.rt, self.clock, o)
+            Command::Open(o) => open::open_account(c, &self.rt, self.clock, o, stamps)
                 .await
                 .map(|_| None),
-            Command::Post(p) => commands::post(c, &self.rt, self.clock, p).await.map(Some),
+            Command::Post(p) => commands::post(c, &self.rt, self.clock, p, stamps)
+                .await
+                .map(Some),
         }
+    }
+}
+
+/// The stamps of a queued body: its `accepted_at` (microseconds since the epoch, put there by
+/// the intake) and `handled_at`, when the handler began. A body without a valid `accepted_at`
+/// (queued by an older api, or by hand) gets [`Stamps::NONE`], and so no headers.
+pub fn stamps_of(body: &Value, handled_at: Timestamp) -> Stamps {
+    let accepted_at = body
+        .get("accepted_at")
+        .and_then(Value::as_i64)
+        .filter(|us| *us != 0)
+        .and_then(|us| Timestamp::from_microsecond(us).ok());
+    match accepted_at {
+        Some(a) => Stamps {
+            accepted_at: Some(a),
+            handled_at: Some(handled_at),
+        },
+        None => Stamps::NONE,
     }
 }
 
@@ -61,6 +84,7 @@ impl LedgerHandler {
         c: &mut Client,
         body: &Value,
     ) -> (Result<(), Failure>, Option<Outcome>) {
+        let handled_at = Timestamp::now();
         let cmd: Command = match serde_json::from_value(body.clone()) {
             Ok(cmd) => cmd,
             Err(e) => {
@@ -70,7 +94,7 @@ impl LedgerHandler {
                 );
             }
         };
-        let result = self.execute(c, &cmd).await;
+        let result = self.execute(c, &cmd, stamps_of(body, handled_at)).await;
         (classify(&result), result.ok().flatten())
     }
 }

@@ -13,6 +13,7 @@ use archiver::{connect, testing};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rust_decimal_macros::dec;
@@ -44,7 +45,7 @@ async fn open_account(cl: &mut Cluster, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: support::TRANSIT,
     };
-    open::open_account(&mut cl.client, rt, Clock::Simulated, &cmd)
+    open::open_account(&mut cl.client, rt, Clock::Simulated, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -59,7 +60,9 @@ async fn deposit(c: &mut Client, rt: &AccountTypeRuntime, account_id: i64) {
         value_date: "2027-01-04".parse().unwrap(),
         accepted_on: None,
     };
-    commands::post(c, rt, Clock::Simulated, &cmd).await.unwrap();
+    commands::post(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
+        .await
+        .unwrap();
 }
 
 /// Three accounts, deposits from four connections at once, and a day-end.

@@ -19,6 +19,7 @@ use jiff::{SignedDuration, Timestamp};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -103,10 +104,16 @@ async fn open_in(cl: &mut Cluster, transit: i32) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: transit,
     };
-    open::open_account(&mut cl.client, &runtime(), Clock::Simulated, &cmd)
-        .await
-        .unwrap()
-        .account_id
+    open::open_account(
+        &mut cl.client,
+        &runtime(),
+        Clock::Simulated,
+        &cmd,
+        Stamps::NONE,
+    )
+    .await
+    .unwrap()
+    .account_id
 }
 
 async fn post(cl: &mut Cluster, account_id: i64, kind: Kind, amount: Decimal, value: &str) {
@@ -118,9 +125,15 @@ async fn post(cl: &mut Cluster, account_id: i64, kind: Kind, amount: Decimal, va
         value_date: d(value),
         accepted_on: None,
     };
-    commands::post(&mut cl.client, &runtime(), Clock::Simulated, &cmd)
-        .await
-        .unwrap();
+    commands::post(
+        &mut cl.client,
+        &runtime(),
+        Clock::Simulated,
+        &cmd,
+        Stamps::NONE,
+    )
+    .await
+    .unwrap();
 }
 
 /// The ids ascending, as the manifest lists them.

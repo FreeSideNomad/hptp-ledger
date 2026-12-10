@@ -1,6 +1,7 @@
 //! SQL on the ledger's tables. Dates cross the wire as ISO text.
 use crate::LedgerError;
 use crate::events::OutboxRow;
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -181,11 +182,31 @@ pub async fn history(
         .collect())
 }
 
-/// Write `rows` to the outbox in the order given and delete them again, in the caller's
-/// transaction. Debezium reads each insert from the WAL (the `ledger_outbox` publication
-/// publishes inserts only), so the table stays empty. Within one call an event id may appear
-/// once.
-pub async fn insert_outbox(c: &impl GenericClient, rows: &[OutboxRow]) -> Result<(), LedgerError> {
+/// When the api accepted a command and when the worker began handling it: written on every
+/// outbox row of the command's transaction and sent as Kafka headers. Events no command caused
+/// (the sweep's rolls, an operator's cancellation) carry none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stamps {
+    pub accepted_at: Option<Timestamp>,
+    pub handled_at: Option<Timestamp>,
+}
+
+impl Stamps {
+    pub const NONE: Stamps = Stamps {
+        accepted_at: None,
+        handled_at: None,
+    };
+}
+
+/// Write `rows` to the outbox in the order given, each with `stamps`, and delete them again, in
+/// the caller's transaction. Debezium reads each insert from the WAL (the `ledger_outbox`
+/// publication publishes inserts only), so the table stays empty. Within one call an event id
+/// may appear once.
+pub async fn insert_outbox(
+    c: &impl GenericClient,
+    rows: &[OutboxRow],
+    stamps: Stamps,
+) -> Result<(), LedgerError> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -193,12 +214,15 @@ pub async fn insert_outbox(c: &impl GenericClient, rows: &[OutboxRow]) -> Result
     let acc: Vec<i64> = rows.iter().map(|r| r.account_id).collect();
     let tr: Vec<i32> = rows.iter().map(|r| r.transit_id).collect();
     let pay: Vec<&str> = rows.iter().map(|r| r.payload.as_str()).collect();
+    let accepted = stamps.accepted_at.map(|t| t.to_string());
+    let handled = stamps.handled_at.map(|t| t.to_string());
     let written: Vec<i64> = c
         .query(
-            "INSERT INTO outbox (event_id, account_id, transit_id, payload)
-             SELECT e, a, t, p FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::text[]) AS u(e, a, t, p)
+            "INSERT INTO outbox (event_id, account_id, transit_id, payload, accepted_at, handled_at)
+             SELECT e, a, t, p, $5::text::timestamptz, $6::text::timestamptz
+             FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::text[]) AS u(e, a, t, p)
              RETURNING id",
-            &[&ids, &acc, &tr, &pay],
+            &[&ids, &acc, &tr, &pay, &accepted, &handled],
         )
         .await?
         .iter()

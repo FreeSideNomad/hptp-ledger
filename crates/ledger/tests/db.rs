@@ -34,7 +34,7 @@ async fn migrate_creates_the_tables_and_runs_again_without_change() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(applied, 4);
+    assert_eq!(applied, 5);
 }
 
 #[tokio::test]
@@ -83,15 +83,16 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(applied, 4);
+        assert_eq!(applied, 5);
     }
 }
 
-const MIGRATION_NAMES: [&str; 4] = [
+const MIGRATION_NAMES: [&str; 5] = [
     "0001_ledger",
     "0002_outbox_cdc",
     "0003_event_chain",
     "0004_failed_through",
+    "0005_outbox_stamps",
 ];
 
 #[tokio::test]

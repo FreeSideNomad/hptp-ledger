@@ -1,6 +1,7 @@
 mod support;
 
 use ledger::events::AccountEvents;
+use ledger::store::Stamps;
 use ledger::store::{self, AccountUpdate};
 use rust_decimal_macros::dec;
 use serde_json::json;
@@ -122,7 +123,9 @@ async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     let db = support::start().await;
     let mut ev = AccountEvents::new(9, 1, 0, None, "2027-01-01T17:00:00Z".parse().unwrap());
     ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), d(2027, 1, 1), "x");
-    store::insert_outbox(&db.client, &ev.rows).await.unwrap();
+    store::insert_outbox(&db.client, &ev.rows, Stamps::NONE)
+        .await
+        .unwrap();
     let left: i64 = db
         .client
         .query_one("SELECT count(*) FROM outbox", &[])
@@ -141,7 +144,11 @@ async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     assert_eq!((id.as_str(), &payload), ("9:1", &ev.rows[0].payload));
     // one write holds an event id once
     let twice = [ev.rows.clone(), ev.rows.clone()].concat();
-    assert!(store::insert_outbox(&db.client, &twice).await.is_err());
+    assert!(
+        store::insert_outbox(&db.client, &twice, Stamps::NONE)
+            .await
+            .is_err()
+    );
 }
 
 /// Debezium reads the outbox through this publication: inserts only, so the deletes that empty

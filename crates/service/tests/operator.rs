@@ -7,6 +7,7 @@ use intake::handler::LedgerHandler;
 use intake::http::Api;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use service::sweep::{self, PAGE};
@@ -97,7 +98,7 @@ async fn a_flagged_account_is_listed_and_rolled_after_the_fix() {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    let id = open::open_account(&mut db.client, &broken, SIM, &cmd)
+    let id = open::open_account(&mut db.client, &broken, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id;
@@ -109,7 +110,7 @@ async fn a_flagged_account_is_listed_and_rolled_after_the_fix() {
         value_date: d(2027, 1, 1),
         accepted_on: None,
     };
-    commands::post(&mut db.client, &broken, SIM, &deposit)
+    commands::post(&mut db.client, &broken, SIM, &deposit, Stamps::NONE)
         .await
         .unwrap();
     let still_broken = ops(&db.url, broken_v2()).await;
@@ -217,7 +218,7 @@ async fn a_roll_on_a_held_account_answers_busy() {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    let id = open::open_account(&mut db.client, &v2(), SIM, &cmd)
+    let id = open::open_account(&mut db.client, &v2(), SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id;

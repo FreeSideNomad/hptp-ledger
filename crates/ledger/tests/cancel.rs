@@ -2,6 +2,7 @@ mod support;
 
 use ledger::commands::{self, CANCELLED_BY_OPERATOR, Cancelled, Kind, Outcome, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use rust_decimal_macros::dec;
 use support::{SIM, at, d, event_types, events, v2};
 use tokio_postgres::Client;
@@ -14,7 +15,7 @@ async fn account(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(c, rt, SIM, &cmd)
+    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -56,7 +57,7 @@ async fn a_cancelled_command_is_rejected_by_event_and_never_runs() {
     let version = last["version"].as_i64().unwrap();
     assert_eq!(done, Cancelled::Rejected { version });
     // sent again, the command returns its recorded rejection and books nothing
-    let again = commands::post(&mut db.client, &rt, SIM, &cmd)
+    let again = commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     assert_eq!(
@@ -76,7 +77,7 @@ async fn cancelling_a_command_that_ran_changes_nothing() {
     let rt = v2();
     let id = account(&mut db.client, &rt).await;
     let cmd = deposit(id);
-    let outcome = commands::post(&mut db.client, &rt, SIM, &cmd)
+    let outcome = commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     let before = event_types(&db.client, id).await;
@@ -94,7 +95,7 @@ async fn cancelling_a_command_whose_id_was_used_elsewhere_rejects_it_on_its_own_
     let first = account(&mut db.client, &rt).await;
     let second = account(&mut db.client, &rt).await;
     let cmd = deposit(first);
-    let outcome = commands::post(&mut db.client, &rt, SIM, &cmd)
+    let outcome = commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     let reuse = Posting {
@@ -111,7 +112,7 @@ async fn cancelling_a_command_whose_id_was_used_elsewhere_rejects_it_on_its_own_
         }
     );
     // the first account's outcome stays the txn_id's
-    let again = commands::post(&mut db.client, &rt, SIM, &cmd)
+    let again = commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap();
     assert_eq!(again, outcome);

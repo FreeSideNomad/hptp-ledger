@@ -7,6 +7,7 @@ use intake::submit;
 use ledger::LedgerError;
 use ledger::commands::{CANCELLED_BY_OPERATOR, Kind, Outcome, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::store::Stamps;
 use reliable_command::tsq;
 use reliable_command::worker::{self, Config, Failure, Handler};
 use rust_decimal::Decimal;
@@ -22,7 +23,7 @@ async fn account(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(c, rt, SIM, &cmd)
+    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -146,6 +147,48 @@ async fn a_queued_deposit_and_a_rejected_withdrawal_end_in_their_events() {
         ["account_opened", "deposited", "transaction_rejected"]
     );
     assert_eq!(queued(&db.client).await, 0);
+}
+
+/// `(accepted_at, handled_at)` in microseconds of every outbox row of the account, in id order.
+async fn stamps_of_rows(c: &Client, account_id: i64) -> Vec<(Option<i64>, Option<i64>)> {
+    c.query(
+        "SELECT (extract(epoch FROM accepted_at) * 1000000)::bigint,
+                (extract(epoch FROM handled_at) * 1000000)::bigint
+         FROM test.outbox WHERE account_id = $1 ORDER BY id",
+        &[&account_id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_queued_command_stamps_its_events_and_a_body_without_accepted_at_does_not() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let id = account(&mut db.client, &h.rt).await;
+    let before = jiff::Timestamp::now().as_microsecond();
+    submit::submit(&db.client, SIM, &post(id, Kind::Deposit, dec!(100.00)))
+        .await
+        .unwrap();
+    // a body queued by hand, as an api without stamps would have
+    let plain = serde_json::to_value(post(id, Kind::Deposit, dec!(5.00))).unwrap();
+    db::queue()
+        .send(&db.client, &plain, &format!("account:{id}"))
+        .await
+        .unwrap();
+    drain(&mut db.client, &h).await;
+    let after = jiff::Timestamp::now().as_microsecond();
+    let rows = stamps_of_rows(&db.client, id).await;
+    // account_opened (no stamps: opened directly), then the stamped deposit, then the plain one
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0], (None, None));
+    let (a, hd) = (rows[1].0.unwrap(), rows[1].1.unwrap());
+    assert!(before <= a && a <= hd && hd <= after, "{rows:?}");
+    assert_eq!(rows[2], (None, None));
 }
 
 #[tokio::test]
@@ -517,12 +560,16 @@ async fn an_opening_parked_for_a_txn_id_of_another_command_can_be_cancelled() {
     at(&db.client, "2027-01-01T09:00").await;
     let id = account(&mut db.client, &h.rt).await;
     let deposit = post(id, Kind::Deposit, dec!(10.00));
-    h.execute(&mut db.client, &deposit).await.unwrap();
+    h.execute(&mut db.client, &deposit, Stamps::NONE)
+        .await
+        .unwrap();
     let first = Command::Open(OpenAccount {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     });
-    h.execute(&mut db.client, &first).await.unwrap();
+    h.execute(&mut db.client, &first, Stamps::NONE)
+        .await
+        .unwrap();
     db.client
         .execute(
             "INSERT INTO transit (id, time_zone) VALUES (2, 'Europe/Paris')",
@@ -544,7 +591,7 @@ async fn an_opening_parked_for_a_txn_id_of_another_command_can_be_cancelled() {
     ] {
         let cmd = Command::Open(clash);
         assert!(matches!(
-            h.execute(&mut db.client, &cmd).await,
+            h.execute(&mut db.client, &cmd, Stamps::NONE).await,
             Err(LedgerError::Conflict(_))
         ));
         let tx = db.client.transaction().await.unwrap();
