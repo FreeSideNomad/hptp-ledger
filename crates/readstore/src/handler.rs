@@ -125,6 +125,10 @@ pub struct Handler {
     /// is committed.
     #[doc(hidden)]
     pub pause_before_accounts: Option<Pause>,
+    /// A test hook: in a batch, after an exception's account has its children written and
+    /// before its document is committed.
+    #[doc(hidden)]
+    pub pause_before_flush: Option<Pause>,
 }
 
 /// The hook of [`Handler::pause_after_read`].
@@ -169,6 +173,7 @@ impl Handler {
             pause_after_read: None,
             pause_after_mark: None,
             pause_before_accounts: None,
+            pause_before_flush: None,
         })
     }
 
@@ -598,6 +603,10 @@ impl Handler {
     /// account then reloads at its next message. The call stops after the message that makes
     /// its second repair. An account whose commit conflicts is redone through `handle`, from
     /// its last write, and those outcomes replace the batch's.
+    ///
+    /// A conflict redo at the end of the batch discards the repairs it makes, so it may add
+    /// repairs beyond the two that stop the call. That happens only when another writer moved
+    /// the account, as on a rebalance.
     pub async fn handle_batch(&mut self, msgs: &[Msg], now: Timestamp) -> Result<Batch, Error> {
         let mut held = self.load(msgs).await?;
         let mut outcomes = Vec::with_capacity(msgs.len());
@@ -627,6 +636,10 @@ impl Handler {
             // an exception: this account only is flushed, then handled per event and dropped
             let mut h = held.remove(&account).expect("held");
             self.store.put_children(&h.children).await?;
+            if let Some(p) = &self.pause_before_flush {
+                p.reached.notify_one();
+                p.resume.notified().await;
+            }
             repairs += self.write(&mut h, msgs, &mut outcomes, now).await?;
             if repairs >= BATCH_REPAIRS {
                 handled = i;
@@ -747,6 +760,10 @@ impl Handler {
                     account = h.doc.id,
                     "the account moved during the batch: its messages go through one at a time"
                 );
+                // the held document is stale: nothing pending of it is counted or written again
+                h.applied = 0;
+                h.duplicates = 0;
+                h.children.clear();
                 let mut repairs = 0;
                 for j in std::mem::take(&mut h.since) {
                     let m = &msgs[j];
