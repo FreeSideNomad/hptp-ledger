@@ -42,8 +42,12 @@ const STACK_PRODUCTS_MOUNT: &str = "/app/stack-products";
 /// The ledger's intake workers per worker container when neither the environment nor `.env`
 /// sets them.
 pub const WORKERS: u32 = 4;
-/// The worker containers when neither the environment nor `.env` sets them.
-pub const WORKER_CONTAINERS: u32 = 1;
+/// The worker containers when neither the environment nor `.env` sets them (compose.yaml's
+/// `${WORKER_CONTAINERS:-8}`).
+pub const WORKER_CONTAINERS: u32 = 8;
+/// Each api's database connections when neither the environment nor `.env` sets them
+/// (compose.yaml's `${API_DB_CONNECTIONS:-8}`; `PREPARED_STATEMENTS` defaults to `on` there).
+pub const API_DB_CONNECTIONS: u32 = 8;
 /// The compose project when `COMPOSE_PROJECT_NAME` is unset: compose.yaml's `name:`.
 pub const DEFAULT_PROJECT: &str = "hptp-stack";
 /// The ledger's long-running services, which a ledger restart stops and starts together.
@@ -367,10 +371,10 @@ impl Deployed {
             containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
         };
         let api_extra = number("API_EXTRA", 0)?;
-        let api_db_connections = number("API_DB_CONNECTIONS", 1)?;
+        let api_db_connections = number("API_DB_CONNECTIONS", API_DB_CONNECTIONS)?;
         let prepared_statements = match settings.get("PREPARED_STATEMENTS").map(String::as_str) {
-            None | Some("off") => false,
-            Some("on") => true,
+            Some("off") => false,
+            None | Some("on") => true,
             Some(v) => return Err(format!("PREPARED_STATEMENTS {v}: on or off")),
         };
         Ok(Deployed {

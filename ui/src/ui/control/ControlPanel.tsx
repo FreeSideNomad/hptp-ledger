@@ -11,6 +11,9 @@ export type ControlApi = Pick<Harness, "profiles" | "stack" | "resetStack" | "st
 export const WORKERS = [1, 2, 4, 8, 16];
 /** Worker containers (plan 11), offered for the deployed stack only. */
 export const WORKER_CONTAINERS = [1, 2, 4, 8];
+/** A deployed run's worker containers when none is picked (control.rs `RUN_WORKER_CONTAINERS`:
+ *  the profiling runs' 4 workers × 8 containers). */
+export const DEFAULT_WORKER_CONTAINERS = 8;
 export const ACCOUNTS: Array<[number, string]> = [[1000, "1k"], [10_000, "10k"], [100_000, "100k"], [1_000_000, "1M"]];
 export const COMMANDS = [10, 20, 50];
 export const CLOSED_C = [128, 256, 512, 1024];
@@ -210,7 +213,7 @@ export function ControlPanel({ api = harness, store = runStore, pollMs = 1000 }:
       ) : (
         <>
           <Pills label="workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
-          {deployed && <Pills label="worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint="1" />}
+          {deployed && <Pills label="worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint={String(DEFAULT_WORKER_CONTAINERS)} />}
           {totalBad && <div className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{totalBad}</div>}
           <Pills label="accounts" options={ACCOUNTS} value={accounts} onPick={setAccounts} disabled={lock} hint={`profile: ${prof ? fmt(prof.accounts) : "—"}`} />
           <Pills label="commands per account per day" options={plain(COMMANDS)} value={cmds} onPick={setCmds} disabled={lock} hint="profile" />

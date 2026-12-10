@@ -99,6 +99,11 @@ describe("ControlPanel worker containers (plan 11)", () => {
     await waitFor(() => expect(api.start).toHaveBeenCalled());
     expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, { workers: 16, worker_containers: 8 }]);
   });
+  test("with none picked, the deployed stack's default of 8 worker containers is shown", async () => {
+    const r = await mount();
+    const g = await r.findByRole("group", { name: "worker containers" });
+    expect(g.querySelector(".lbl .hint")?.textContent).toBe("8");
+  });
   test("the local stack does not offer worker containers", async () => {
     stackAns = { ...stackAns, stack: "local" };
     const r = await mount();

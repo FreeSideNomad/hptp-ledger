@@ -76,9 +76,11 @@ x-ledger-env: &ledger-env
   CLOCK: simulated
   SWEEP_INTERVAL_SECS: "1"
   # the profiling knobs (spec: P3, P1b), as the service's config reads them: the api's database
-  # connections, the statement cache (on or off), and the api-extra replicas the stack runs
-  API_DB_CONNECTIONS: ${API_DB_CONNECTIONS:-1}
-  PREPARED_STATEMENTS: ${PREPARED_STATEMENTS:-off}
+  # connections, the statement cache (on or off), and the api-extra replicas the stack runs.
+  # The defaults are the profiling runs' winners: 8 connections lifted the api's accept cap,
+  # and the statement cache raised throughput from 1,452/s to 2,332/s
+  API_DB_CONNECTIONS: ${API_DB_CONNECTIONS:-8}
+  PREPARED_STATEMENTS: ${PREPARED_STATEMENTS:-on}
   API_EXTRA: ${API_EXTRA:-0}
   # flame graphs (a build with the `pprof` feature, run with PPROF=1): passed through from the
   # environment when set there, and unset in the containers otherwise
@@ -127,6 +129,16 @@ services:
       - wal_level=logical
       - -c
       - max_connections=300
+      # the profiling runs: WAL writes are the remaining wait, and group commit (commit_delay
+      # 100 µs once 3 other transactions are open) raised throughput from 2,268/s to 2,869/s;
+      # autovacuum wakes every 10 s for the queue and the outbox, which churn (their own
+      # thresholds: ledger migration 0006 and the queue's ALTER at the service's start)
+      - -c
+      - commit_delay=100
+      - -c
+      - commit_siblings=3
+      - -c
+      - autovacuum_naptime=10s
       # the image preloads pg_stat_statements,pg_partman_bgw (checked: SHOW on v1.13.2); -c replaces
       # that list, so it is repeated here. pg_stat_statements: init/init.sh creates the extension; a profiling
       # run turns auto_explain on with ALTER SYSTEM (it logs nothing until it is configured)
@@ -277,14 +289,15 @@ services:
     environment: *ledger-env
     healthcheck: *ledger-health
 
-  # The intake workers: WORKER_CONTAINERS containers of WORKERS workers each. The replica count
-  # is set only here (never `--scale`, which a later `up -d` would undo).
+  # The intake workers: WORKER_CONTAINERS containers of WORKERS workers each, 8 × 4 by default
+  # (the profiling runs: 4 workers × 8 containers cut the queue depth to a third of 4 × 4's).
+  # The replica count is set only here (never `--scale`, which a later `up -d` would undo).
   worker:
     <<: *platform
     command: ["worker"]
     restart: unless-stopped
     deploy:
-      replicas: ${WORKER_CONTAINERS:-1}
+      replicas: ${WORKER_CONTAINERS:-8}
     depends_on:
       <<: *after-migrate
     stop_grace_period: 45s

@@ -203,7 +203,8 @@ impl Runner for Fake {
     }
 }
 
-/// A stack directory: the repository's `.env`, and a product in its `products/`.
+/// A stack directory: the repository's `.env` with one worker container (the fakes' stacks
+/// run one; the repository's default is 8), and a product in its `products/`.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -213,7 +214,8 @@ impl Dir {
         let env = std::fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/stack/.env"),
         )
-        .unwrap();
+        .unwrap()
+        .replace("WORKER_CONTAINERS=8", "WORKER_CONTAINERS=1");
         std::fs::write(d.join(".env"), env).unwrap();
         std::fs::write(d.join("products/corrected.json"), "{}").unwrap();
         Dir(d)
@@ -473,17 +475,17 @@ fn api_env(connections: &str, prepared: &str) -> Vec<String> {
 }
 
 /// Every compose call passes `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS` (`.env`'s, or
-/// the defaults 1 and off, until a run sets them), so a restart keeps them; applying them
+/// the defaults 8 and on, until a run sets them), so a restart keeps them; applying them
 /// recreates `api` and `sweep` only (the workers follow with their shape).
 #[tokio::test]
 async fn every_compose_call_carries_the_api_settings() {
     let dir = Dir::new();
-    let e = api_env("8", "on");
+    let e = api_env("16", "off");
     let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
     let d = dir.deployed(&fake);
-    assert_eq!(d.api_settings(), (1, false));
-    d.apply_api_settings(8, true).await.unwrap();
     assert_eq!(d.api_settings(), (8, true));
+    d.apply_api_settings(16, false).await.unwrap();
+    assert_eq!(d.api_settings(), (16, false));
     let compose = fake.compose_calls();
     let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
     assert_eq!(ups.len(), 1, "{compose:?}");
@@ -491,8 +493,8 @@ async fn every_compose_call_carries_the_api_settings() {
     d.apply_shape(shape(4, 1)).await.unwrap();
     d.faults().restart_ledger(None, true).await.unwrap();
     for (args, env) in fake.compose_calls() {
-        assert_eq!(get(&env, "API_DB_CONNECTIONS"), Some("8"), "{args:?}");
-        assert_eq!(get(&env, "PREPARED_STATEMENTS"), Some("on"), "{args:?}");
+        assert_eq!(get(&env, "API_DB_CONNECTIONS"), Some("16"), "{args:?}");
+        assert_eq!(get(&env, "PREPARED_STATEMENTS"), Some("off"), "{args:?}");
     }
 }
 

@@ -1095,7 +1095,8 @@ async fn a_run_past_the_connection_budget_is_refused() {
         .post(
             "/runs",
             json!({ "profile": "smoke",
-                    "overrides": { "api_replicas": 4, "api_db_connections": 64 } }),
+                    "overrides": { "worker_containers": 1, "api_replicas": 4,
+                                   "api_db_connections": 64 } }),
         )
         .await;
     assert_eq!(

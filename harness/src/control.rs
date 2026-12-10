@@ -231,22 +231,22 @@ impl Overrides {
         }
     }
 
-    /// The run's worker shape: the overrides over the stack's default workers per container
-    /// (`default_workers`) and one worker container.
-    pub fn worker_shape(&self, default_workers: u32) -> WorkerShape {
+    /// The run's worker shape: the overrides over the stack's default (`default`: its workers
+    /// per container, and [`Backend::default_worker_containers`]).
+    pub fn worker_shape(&self, default: WorkerShape) -> WorkerShape {
         WorkerShape {
-            workers: self.workers.unwrap_or(default_workers),
-            containers: self.worker_containers.unwrap_or(1),
+            workers: self.workers.unwrap_or(default.workers),
+            containers: self.worker_containers.unwrap_or(default.containers),
         }
     }
 
-    /// The effective parameters: the overrides over the profile (and the stack's default
-    /// workers per container; one worker container unless overridden), and the profile to run.
+    /// The effective parameters: the overrides over the profile (and the stack's default worker
+    /// shape, `default`), and the profile to run.
     pub fn apply(
         &self,
         mut profile: Profile,
         seed: Option<u64>,
-        workers: u32,
+        default: WorkerShape,
     ) -> (Profile, Params) {
         if let Some(s) = seed {
             profile.seed = s;
@@ -275,7 +275,7 @@ impl Overrides {
         let WorkerShape {
             workers,
             containers: worker_containers,
-        } = self.worker_shape(workers);
+        } = self.worker_shape(default);
         let params = Params {
             profile: profile.name.clone(),
             seed: profile.seed,
@@ -316,6 +316,11 @@ pub fn report_file_type(name: &str) -> Option<&'static str> {
         && !name.contains("..");
     ok.then_some("image/svg+xml")
 }
+
+/// A deployed run's worker containers unless it overrides `worker_containers`: the profiling
+/// runs' winner, 4 workers × 8 containers (a third of 4 × 4's queue depth). Not `.env`'s
+/// `WORKER_CONTAINERS`, which is only what `make up` starts.
+pub const RUN_WORKER_CONTAINERS: u32 = 8;
 
 /// The most intake workers a run may have in all (`workers` × `worker_containers`).
 pub const MAX_WORKERS_TOTAL: u32 = 128;
@@ -742,6 +747,21 @@ pub trait Backend: Send + Sync + 'static {
     fn kind(&self) -> StackKind;
     /// The service's intake workers when no override sets them.
     fn default_workers(&self) -> u32;
+    /// The worker containers when no override sets them: one on the local stack (the ledger
+    /// runs in-process), [`RUN_WORKER_CONTAINERS`] on the deployed one.
+    fn default_worker_containers(&self) -> u32 {
+        match self.kind() {
+            StackKind::Local => 1,
+            StackKind::Deployed => RUN_WORKER_CONTAINERS,
+        }
+    }
+    /// The run's worker shape when no override sets it.
+    fn default_shape(&self) -> WorkerShape {
+        WorkerShape {
+            workers: self.default_workers(),
+            containers: self.default_worker_containers(),
+        }
+    }
     /// The stack's container limits, as recorded with a run (`"none"` in `Local`).
     fn limits(&self) -> Value;
     /// Why the stack the next run would use is not fresh ([`crate::drive::freshness`]); empty
@@ -1034,7 +1054,7 @@ impl RunControl {
         // the deployed stack, the last run's), and the api's settings may be the profile's, so
         // the overrides alone cannot tell
         {
-            let (_, p) = overrides.apply(profile.clone(), seed, backend.default_workers());
+            let (_, p) = overrides.apply(profile.clone(), seed, backend.default_shape());
             check_total(p.worker_shape(), p.api_replicas, p.api_db_connections)
                 .map_err(ControlError::BadOverride)?;
         }
@@ -1047,7 +1067,7 @@ impl RunControl {
         }
         if backend.kind() == StackKind::Local {
             // the local stack runs the ledger in-process: one api, one connection, no cache
-            let (p, _) = overrides.apply(profile.clone(), seed, backend.default_workers());
+            let (p, _) = overrides.apply(profile.clone(), seed, backend.default_shape());
             let refused = [
                 (
                     "api_replicas",
@@ -1082,7 +1102,7 @@ impl RunControl {
         if !reasons.is_empty() {
             return Err(ControlError::StackNotFresh(reasons));
         }
-        let (profile, params) = overrides.apply(profile, seed, backend.default_workers());
+        let (profile, params) = overrides.apply(profile, seed, backend.default_shape());
         if let Some(a) = overrides.accounts {
             // the fault schedule must still find its cohorts among the accounts
             // (generating the plans is CPU work: off the runtime's threads)
@@ -1952,6 +1972,29 @@ pub async fn drive_sampled(
 mod tests {
     use super::*;
 
+    /// The deployed stack's default shape: 4 workers × [`RUN_WORKER_CONTAINERS`].
+    const SHAPE: WorkerShape = WorkerShape {
+        workers: 4,
+        containers: RUN_WORKER_CONTAINERS,
+    };
+
+    #[test]
+    fn a_runs_default_shape_is_4_by_8_and_fits_the_connection_budget() {
+        let o = Overrides::default();
+        assert_eq!(
+            o.worker_shape(SHAPE),
+            WorkerShape {
+                workers: 4,
+                containers: 8
+            }
+        );
+        // the stack's defaults: 4 × 8 workers, one api with API_DB_CONNECTIONS 8:
+        // 32 + 1 × (8 + 1) + 15 = 56
+        assert!(check_total(SHAPE, 1, 8).is_ok());
+        let given: Overrides = serde_json::from_value(json!({ "worker_containers": 2 })).unwrap();
+        assert_eq!(given.worker_shape(SHAPE).containers, 2);
+    }
+
     #[test]
     fn an_image_built_from_another_commit_than_the_clone_is_noted() {
         let c = |image: Value, clone: Value| json!({ "image": image, "clone": clone });
@@ -2136,7 +2179,7 @@ mod tests {
     fn the_profiling_overrides_reach_the_profile_and_the_params() {
         let profile = Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap();
         // nothing overridden: the profile's (its defaults)
-        let (p, params) = Overrides::default().apply(profile.clone(), None, 4);
+        let (p, params) = Overrides::default().apply(profile.clone(), None, SHAPE);
         assert_eq!(
             (p.api_replicas, p.api_db_connections, p.prepared_statements),
             (1, 1, false)
@@ -2154,7 +2197,7 @@ mod tests {
             "profiling": { "enabled": true, "wait_sample_hz": 5 }
         }))
         .unwrap();
-        let (p, params) = o.apply(profile, None, 4);
+        let (p, params) = o.apply(profile, None, SHAPE);
         assert_eq!(
             (p.api_replicas, p.api_db_connections, p.prepared_statements),
             (3, 16, true)
