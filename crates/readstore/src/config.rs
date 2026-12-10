@@ -1,6 +1,9 @@
 //! The settings of `hptp-readstore`, from its environment.
 use std::fmt;
 
+/// `READSTORE_BATCH` when unset.
+pub const DEFAULT_BATCH: usize = 5_000;
+
 #[derive(Clone)]
 pub struct Config {
     pub brokers: String,
@@ -13,6 +16,8 @@ pub struct Config {
     pub product_path: String,
     /// `METRICS_ADDR`: where `GET /metrics` is served; unset or empty, no endpoint.
     pub metrics_addr: Option<std::net::SocketAddr>,
+    /// `READSTORE_BATCH`: the most messages one batch handles; at least 1.
+    pub batch: usize,
 }
 
 impl fmt::Debug for Config {
@@ -24,6 +29,7 @@ impl fmt::Debug for Config {
             .field("group_id", &self.group_id)
             .field("mongodb_database", &self.mongodb_database)
             .field("product_path", &self.product_path)
+            .field("batch", &self.batch)
             .finish_non_exhaustive()
     }
 }
@@ -47,6 +53,14 @@ impl Config {
             ledger_repair_url: required("LEDGER_REPAIR_URL")?,
             product_path: required("PRODUCT_PATH")?,
             metrics_addr: telemetry::addr_from(value("METRICS_ADDR"))?,
+            batch: match value("READSTORE_BATCH") {
+                None => DEFAULT_BATCH,
+                Some(v) => {
+                    v.parse().ok().filter(|n: &usize| *n >= 1).ok_or_else(|| {
+                        format!("READSTORE_BATCH is not a count of at least 1: {v}")
+                    })?
+                }
+            },
         })
     }
 }
@@ -132,6 +146,24 @@ mod tests {
             Config::from_vars(vars(&empty_default)).unwrap().topic,
             "events"
         );
+    }
+
+    #[test]
+    fn batch_defaults_to_5000_and_a_bad_one_is_named() {
+        let c = Config::from_vars(vars(&REQUIRED)).unwrap();
+        assert_eq!(c.batch, 5_000);
+        let mut v = REQUIRED.to_vec();
+        v.push(("READSTORE_BATCH", ""));
+        assert_eq!(Config::from_vars(vars(&v)).unwrap().batch, 5_000);
+        let mut v = REQUIRED.to_vec();
+        v.push(("READSTORE_BATCH", "4"));
+        assert_eq!(Config::from_vars(vars(&v)).unwrap().batch, 4);
+        for bad in ["0", "x", "-1", "1.5"] {
+            let mut v = REQUIRED.to_vec();
+            v.push(("READSTORE_BATCH", bad));
+            let e = Config::from_vars(vars(&v)).unwrap_err();
+            assert!(e.contains("READSTORE_BATCH"), "{bad}: {e}");
+        }
     }
 
     #[test]
