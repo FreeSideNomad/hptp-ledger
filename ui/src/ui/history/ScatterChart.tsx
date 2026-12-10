@@ -63,17 +63,21 @@ export function ScatterChart(p: ScatterProps) {
         {p.points.map((q) => {
           const si = p.selected.indexOf(q.id);
           const color = si >= 0 ? selColor(si) : gColor(q.group);
+          const name = `${q.label}: ${p.yLabel} ${p.format(q.y)}, ${p.xLabel} ${fmt(q.x)}`;
           return (
             <button key={q.id} type="button" className="dot" aria-pressed={si >= 0}
-              aria-label={`${q.label}: ${p.yLabel} ${p.format(q.y)}, ${p.xLabel} ${fmt(q.x)}`}
+              aria-label={name} title={name}
               onClick={() => p.onSelect(q.id)}
               style={{ left: `${xPct(q.x)}%`, bottom: `${yPct(q.y)}%`, borderColor: color, background: si >= 0 ? color : "var(--panel)", boxShadow: si >= 0 ? `0 0 8px ${color}` : "none" }} />
           );
         })}
         <div className="xlabel">{p.xLabel} →</div>
       </div>
-      <div className="legend-row" aria-label="lines">
-        {lines.map(([name, g]) => <span key={name} style={{ color: gColor(name) }}>━ {g[0]!.groupLabel ?? name}</span>)}
+      {/* every group: ━ for a line, ● for a group of one run (no line to name) */}
+      <div className="legend-row" aria-label="groups">
+        {[...groups].map(([name, g]) => (
+          <span key={name} style={{ color: gColor(name) }}>{g.length >= 2 ? "━" : "●"} {g[0]!.groupLabel ?? name}</span>
+        ))}
       </div>
     </section>
   );

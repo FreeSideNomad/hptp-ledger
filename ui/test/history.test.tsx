@@ -222,6 +222,18 @@ describe("History", () => {
     render(<History />);
     expect(screen.getAllByText(/smoke · 1\.00M acc · k20 · closed 16 · metrics on/).length).toBe(1);
   });
+  test("a group of one run (no line) is still named in the legend, with a dot, and dots carry a tooltip", () => {
+    historyStore.setState({
+      runs: [item("a"), item("b"), item("c")],
+      results: { a: mk({ workers: 2 }), b: mk({ workers: 4 }), c: mk({ workers: 4, containers: 2 }) },
+    });
+    render(<History />);
+    const chart = screen.getByRole("region", { name: /against workers/ });
+    expect(within(chart).getAllByText(/^━/)).toHaveLength(1);
+    expect(within(chart).getByText(/^● .*2 containers/)).toBeTruthy();
+    const dot = within(chart).getByRole("button", { name: /^c:/ });
+    expect(dot.getAttribute("title")).toBe(dot.getAttribute("aria-label"));
+  });
   test("the metric pills change the charted metric", () => {
     historyStore.setState({ runs: [item("run-a")], results: { "run-a": mk({}) } });
     render(<History />);
