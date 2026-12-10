@@ -297,9 +297,9 @@ fn every_role_but_migrate_reads_the_metrics_addr() {
 }
 
 #[test]
-fn api_db_connections_is_1_to_64_default_1() {
-    assert_eq!(ApiConfig::from_env(env(&[])).unwrap().api_db_connections, 1);
-    assert_eq!(Config::from_env(env(&[])).unwrap().api_db_connections, 1);
+fn api_db_connections_is_1_to_64_default_8() {
+    assert_eq!(ApiConfig::from_env(env(&[])).unwrap().api_db_connections, 8);
+    assert_eq!(Config::from_env(env(&[])).unwrap().api_db_connections, 8);
     for n in ["1", "8", "16", "64"] {
         let pairs = [("API_DB_CONNECTIONS", n)];
         let want: usize = n.parse().unwrap();
@@ -324,14 +324,14 @@ fn api_db_connections_is_1_to_64_default_1() {
 }
 
 #[test]
-fn prepared_statements_is_on_or_off_default_off() {
-    assert!(!ApiConfig::from_env(env(&[])).unwrap().prepared_statements);
+fn prepared_statements_is_on_or_off_default_on() {
+    assert!(ApiConfig::from_env(env(&[])).unwrap().prepared_statements);
     assert!(
-        !WorkerConfig::from_env(env(&[]))
+        WorkerConfig::from_env(env(&[]))
             .unwrap()
             .prepared_statements
     );
-    assert!(!Config::from_env(env(&[])).unwrap().prepared_statements);
+    assert!(Config::from_env(env(&[])).unwrap().prepared_statements);
     for (v, want) in [("on", true), ("off", false)] {
         let pairs = [("PREPARED_STATEMENTS", v)];
         assert_eq!(

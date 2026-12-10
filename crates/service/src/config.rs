@@ -35,11 +35,11 @@ pub struct Config {
     /// `METRICS_ADDR`, optional (unset or empty: no endpoint): where `GET /metrics` is served,
     /// on its own listener.
     pub metrics_addr: Option<SocketAddr>,
-    /// `API_DB_CONNECTIONS`, default 1, 1 to [`MAX_API_DB_CONNECTIONS`]: the api's connections
-    /// for submissions (an experiment; 1 is today's one connection).
+    /// `API_DB_CONNECTIONS`, default 8, 1 to [`MAX_API_DB_CONNECTIONS`]: the api's connections
+    /// for submissions (8 lifted the accept cap in the profiling runs).
     pub api_db_connections: usize,
-    /// `PREPARED_STATEMENTS`, `on` or `off` (default): each connection caches its hot statements
-    /// (an experiment; `off` is today's prepare per query).
+    /// `PREPARED_STATEMENTS`, `on` (default) or `off`: each connection caches its hot statements
+    /// (`off` prepares per query; the profiling runs measured `on` faster).
     pub prepared_statements: bool,
 }
 
@@ -169,9 +169,9 @@ pub struct ApiConfig {
     pub schema_wait: Duration,
     /// `METRICS_ADDR`, optional (unset or empty: no endpoint).
     pub metrics_addr: Option<SocketAddr>,
-    /// `API_DB_CONNECTIONS`, default 1, 1 to [`MAX_API_DB_CONNECTIONS`].
+    /// `API_DB_CONNECTIONS`, default 8, 1 to [`MAX_API_DB_CONNECTIONS`].
     pub api_db_connections: usize,
-    /// `PREPARED_STATEMENTS`, `on` or `off` (default).
+    /// `PREPARED_STATEMENTS`, `on` (default) or `off`.
     pub prepared_statements: bool,
 }
 
@@ -187,7 +187,7 @@ pub struct WorkerConfig {
     pub lease: Lease,
     pub schema_wait: Duration,
     pub metrics_addr: Option<SocketAddr>,
-    /// `PREPARED_STATEMENTS`, `on` or `off` (default).
+    /// `PREPARED_STATEMENTS`, `on` (default) or `off`.
     pub prepared_statements: bool,
 }
 
@@ -304,7 +304,7 @@ fn workers(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
 }
 
 fn api_db_connections(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
-    let n: usize = parse(var, "API_DB_CONNECTIONS", "1")?;
+    let n: usize = parse(var, "API_DB_CONNECTIONS", "8")?;
     if !(1..=MAX_API_DB_CONNECTIONS).contains(&n) {
         return Err(format!(
             "API_DB_CONNECTIONS must be 1 to {MAX_API_DB_CONNECTIONS}, not {n}"
@@ -314,7 +314,7 @@ fn api_db_connections(var: &impl Fn(&str) -> Option<String>) -> Result<usize, St
 }
 
 fn prepared_statements(var: &impl Fn(&str) -> Option<String>) -> Result<bool, String> {
-    match var("PREPARED_STATEMENTS").as_deref().unwrap_or("off") {
+    match var("PREPARED_STATEMENTS").as_deref().unwrap_or("on") {
         "on" => Ok(true),
         "off" => Ok(false),
         other => Err(format!("PREPARED_STATEMENTS={other:?}: on or off")),

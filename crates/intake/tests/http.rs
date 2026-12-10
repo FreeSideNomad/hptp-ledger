@@ -351,7 +351,7 @@ fn the_round_robin_spreads_submissions_evenly() {
         counts[round_robin(&next, 3)] += 1;
     }
     assert_eq!(counts, [10, 10, 10]);
-    // one connection: always the first (API_DB_CONNECTIONS=1, today's behaviour)
+    // one connection: always the first (API_DB_CONNECTIONS=1)
     let one = AtomicUsize::new(0);
     assert!((0..10).all(|_| round_robin(&one, 1) == 0));
     // concurrent callers

@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// What the routes share.
 #[derive(Clone)]
 pub struct Api {
-    /// For submissions: `API_DB_CONNECTIONS` connections (1 by default), each of which
+    /// For submissions: `API_DB_CONNECTIONS` connections (8 by default), each of which
     /// tokio-postgres pipelines concurrent queries on, handed out round-robin by [`Api::next`].
     pub dbs: Arc<[Client]>,
     /// Each of `dbs`'s statement cache (`PREPARED_STATEMENTS`), by the same index.
