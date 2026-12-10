@@ -88,12 +88,14 @@ fn calls_text(c: &crate::profiling::report::Calls) -> String {
 fn worker_trips(r: &Report) -> String {
     match &r.worker_round_trips {
         Section::Taken(w) => format!(
-            "workers only {} over {} commands; workers + sweep (statements the sweep's \
-             catch-up also runs, nothing subtracted) {}, beside the sweep's {} rolls in {} \
-             passes (the whole run)",
+            "worker-only statements per command (4 of the posting transaction's 9) {} over {} \
+             commands; workers + sweep (statements the sweep's catch-up also runs, nothing \
+             subtracted) {}; all 9 together {:.2} per command; beside the sweep's {} rolls in \
+             {} passes (the whole run)",
             calls_text(&w.workers),
             thousands(w.commands),
             calls_text(&w.with_sweep),
+            w.total_per_command,
             opt(w.sweep_rolls.map(thousands)),
             opt(w.sweep_catch_ups.map(thousands))
         ),

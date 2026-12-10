@@ -142,7 +142,11 @@ pub const WORKER_ONLY_STATEMENTS: [(&str, &str); 4] = [
         "outcome_lookup",
         "SELECT command, outcome FROM command_outcome",
     ),
-    ("history", "FROM ledger_entry WHERE account_id"),
+    // the worker's form (`store.rs`): the consumers' repair read is `booking_date >=`
+    (
+        "history",
+        "FROM ledger_entry WHERE account_id = $1 AND value_date >=",
+    ),
     ("record_outcome", "INSERT INTO command_outcome"),
 ];
 
@@ -178,6 +182,9 @@ pub struct Calls {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerRoundTrips {
     pub commands: f64,
+    /// Worker-only and shared together: the whole posting transaction's statements found,
+    /// the sweep's calls of the shared ones included.
+    pub total_per_command: f64,
     pub workers: Calls,
     pub with_sweep: Calls,
     pub sweep_rolls: Option<f64>,
@@ -220,6 +227,7 @@ pub fn worker_round_trips(
     }
     Ok(WorkerRoundTrips {
         commands,
+        total_per_command: (workers.calls + with_sweep.calls) as f64 / commands,
         workers,
         with_sweep,
         sweep_rolls: sweep.0,

@@ -533,7 +533,7 @@ async fn the_database_harness_and_flame_parts() {
     assert!(close(lock.share, 0.2));
     let one = w.iter().find(|g| g.name == "worker-abc123-1").unwrap();
     assert_eq!(one.instances.len(), 2);
-    assert_eq!(r.statements.taken().unwrap().len(), 9);
+    assert_eq!(r.statements.taken().unwrap().len(), 11);
     let p = r.slow_plans.taken().unwrap();
     assert_eq!(p[0].depth_min, Some(1_000));
     assert_eq!(r.containers.taken().unwrap()[0].name, "hptp-prof-api-1");
@@ -641,9 +641,12 @@ async fn the_workers_round_trips_per_command_from_the_top_statements() {
     let r = report().await;
     let w = r.worker_round_trips.taken().expect("worker round trips");
     assert!(close(w.commands, 1000.0));
-    // workers only: the lock and the outcome lookup, 2 × 1000 calls over 1000 commands
-    assert_eq!(w.workers.calls, 2000);
-    assert!(close(w.workers.per_command.unwrap(), 2.0));
+    // worker-only: the lock, the outcome lookup and the worker's history read (500), over
+    // 1000 commands; the consumers' repair read (700 calls) is not the history read
+    assert_eq!(w.workers.calls, 2500);
+    assert_eq!(w.workers.found["history"], 500);
+    assert!(close(w.workers.per_command.unwrap(), 2.5));
+    assert!(close(w.total_per_command, 5.5));
     assert!(w.workers.missing.contains(&"record_outcome".to_string()));
     // workers + sweep: the ledger, account and outbox writes, the sweep's calls included
     assert_eq!(w.with_sweep.calls, 3000);
@@ -657,7 +660,10 @@ async fn the_workers_round_trips_per_command_from_the_top_statements() {
     assert!(!w.workers.found.contains_key("lock_account"));
     let md = markdown::render(&r);
     assert!(
-        md.contains("api 9.50 per submission; workers only 2.00"),
+        md.contains(
+            "api 9.50 per submission; worker-only statements per command (4 of the posting \
+             transaction's 9) 2.50"
+        ),
         "{md}"
     );
     assert!(
@@ -667,6 +673,7 @@ async fn the_workers_round_trips_per_command_from_the_top_statements() {
         ),
         "{md}"
     );
+    assert!(md.contains("all 9 together 5.50 per command"), "{md}");
     assert!(md.contains("the sweep's 200 rolls in 10 passes"), "{md}");
     // none found, or no command: not known
     assert!(worker_round_trips(&top20()[..3], Some(1000.0), (None, None)).is_err());
