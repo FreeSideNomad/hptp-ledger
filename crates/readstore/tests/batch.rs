@@ -59,8 +59,10 @@ struct Held {
 
 async fn held(store: &ReadStore, a: i64, without_rev: bool) -> Held {
     let mut doc = store.account(a).await.unwrap();
-    if without_rev && let Some(d) = &mut doc {
-        d.rev = 0;
+    if without_rev {
+        if let Some(d) = &mut doc {
+            d.rev = 0;
+        }
     }
     Held {
         doc,
