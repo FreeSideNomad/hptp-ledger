@@ -45,7 +45,9 @@ pub const WORKERS: u32 = 4;
 /// The worker containers when neither the environment nor `.env` sets them.
 pub const WORKER_CONTAINERS: u32 = 1;
 /// The ledger's long-running services, which a ledger restart stops and starts together.
-pub const LEDGER_SERVICES: [&str; 3] = ["api", "worker", "sweep"];
+pub const LEDGER_SERVICES: [&str; 4] = ["api", "api-extra", "worker", "sweep"];
+/// The api's port inside the stack's network (compose.yaml), where the replicas listen.
+const API_PORT: u16 = 8080;
 /// A restart that takes longer than this is a failure.
 const HEALTH_LIMIT: Duration = Duration::from_secs(180);
 /// A consumer restarted by Docker this many times during a run has stopped (a crash loop).
@@ -265,6 +267,20 @@ pub fn parse_ps(text: &str) -> Result<Vec<Container>, String> {
         .collect())
 }
 
+/// A container as `docker inspect --format` [`HOST_FORMAT`] gives it: its hostname and its
+/// first network address.
+pub fn parse_host(text: &str) -> Result<(String, String), String> {
+    let mut f = text.split_whitespace();
+    match (f.next(), f.next()) {
+        (Some(host), Some(addr)) => Ok((host.to_string(), addr.to_string())),
+        _ => Err(format!("no hostname and address in {:?}", text.trim())),
+    }
+}
+
+/// The `docker inspect` format [`parse_host`] reads: the hostname, then each network's address.
+const HOST_FORMAT: &str =
+    "{{.Config.Hostname}} {{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}";
+
 /// What the ledger runs: its compose settings.
 #[derive(Clone, Debug)]
 struct LedgerSettings {
@@ -292,6 +308,9 @@ pub struct Deployed {
     /// `load`): passed on every compose call. `None`: compose's default, the file's `name`.
     project: Option<String>,
     ledger: Mutex<LedgerSettings>,
+    /// The api replicas' `address:port` on the stack's network, when there is more than one
+    /// ([`Deployed::resolve_api_addresses`]); empty: the one api, at [`Stack::intake_url`].
+    api_addresses: Mutex<Vec<String>>,
     /// Each consumer's Docker restart count when the run began.
     baseline: Mutex<BTreeMap<String, i64>>,
 }
@@ -362,6 +381,7 @@ impl Deployed {
                 api_db_connections,
                 prepared_statements,
             }),
+            api_addresses: Mutex::new(Vec::new()),
             baseline: Mutex::new(BTreeMap::new()),
         })
     }
@@ -638,6 +658,96 @@ impl Deployed {
         Ok(())
     }
 
+    /// More than one api replica cannot be reached from the host: a container's address is
+    /// not routable from macOS, and only the first api publishes ports.
+    pub fn check_replicas_reachable(&self, api_replicas: u32) -> Result<(), String> {
+        if api_replicas > 1 && self.reach == Reach::Host {
+            return Err(format!(
+                "api_replicas {api_replicas} needs the harness on the stack's network \
+                 (HPTP_STACK_NETWORK=1, the load service): the replicas' container addresses \
+                 are unreachable from the host, and only the first api publishes ports"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The `api-extra` replicas as the next compose call sets them, without running them.
+    pub fn set_api_extra(&self, n: u32) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .api_extra = n;
+    }
+
+    /// The ledger's start for a run: the api's replicas, settings and the workers' shape, each
+    /// read back. Order matters: `API_EXTRA` is set first, so every service's compose
+    /// configuration carries it and none is recreated for it later; the api's settings come
+    /// before the replicas, which are created with them; the replicas are brought to their
+    /// count (leftovers from an earlier run removed) before the settings check reads every
+    /// ledger container, replicas included. Last, the replicas' addresses are resolved.
+    pub async fn start_ledger(
+        &self,
+        api_replicas: u32,
+        api_db_connections: u32,
+        prepared_statements: bool,
+        shape: WorkerShape,
+    ) -> Result<(), String> {
+        self.check_replicas_reachable(api_replicas)?;
+        let extra = api_replicas.saturating_sub(1);
+        self.set_api_extra(extra);
+        self.apply_api_settings(api_db_connections, prepared_statements)
+            .await?;
+        self.apply_api_replicas(extra).await?;
+        self.apply_shape(shape).await?;
+        self.check_api_settings(api_db_connections, prepared_statements)
+            .await?;
+        self.resolve_api_addresses().await
+    }
+
+    /// Hostname to network address of the running containers of `services`, from `docker
+    /// inspect`.
+    pub async fn hosts(&self, services: &[&str]) -> Result<BTreeMap<String, String>, String> {
+        let mut hosts = BTreeMap::new();
+        for c in self.containers(services).await? {
+            if c.state != "running" {
+                continue;
+            }
+            let text = self.inspect(&c.id, HOST_FORMAT).await?;
+            let (host, addr) =
+                parse_host(&text).map_err(|e| format!("{} {}: {e}", c.service, c.id))?;
+            hosts.insert(host, addr);
+        }
+        Ok(hosts)
+    }
+
+    /// The api replicas' addresses, resolved from the Docker API: at a run's start and after
+    /// every `restart_ledger` (a restarted container may have another address). One api (no
+    /// `api-extra`): nothing to resolve, and [`Stack::intake_url`] is the one address. More:
+    /// every running `api` and `api-extra` container, which must be as many as asked.
+    pub async fn resolve_api_addresses(&self) -> Result<(), String> {
+        let want = 1 + self.api_extra() as usize;
+        let addresses = if want == 1 {
+            vec![]
+        } else {
+            self.check_replicas_reachable(want as u32)?;
+            let found: Vec<String> = self
+                .hosts(&["api", "api-extra"])
+                .await?
+                .into_values()
+                .map(|a| format!("{a}:{API_PORT}"))
+                .collect();
+            if found.len() != want {
+                return Err(format!(
+                    "{} api container(s) have an address, not {want}",
+                    found.len()
+                ));
+            }
+            found
+        };
+        *self.api_addresses.lock().unwrap_or_else(|p| p.into_inner()) = addresses;
+        Ok(())
+    }
+
     /// The running `worker` containers are `worker_containers`, each with `WORKERS` set to
     /// `workers`; otherwise an error naming the difference.
     pub async fn check_shape(&self, workers: u32, worker_containers: u32) -> Result<(), String> {
@@ -867,8 +977,12 @@ impl Deployed {
                 ));
             }
         }
-        // the run's worker shape, checked after each restart (a difference stops the run)
-        self.check_shape(s.shape.workers, s.shape.containers).await
+        // the run's worker shape and api replicas, checked after each restart (a difference
+        // stops the run); the replicas may have new addresses
+        self.check_shape(s.shape.workers, s.shape.containers)
+            .await?;
+        self.check_api_extra(s.api_extra).await?;
+        self.resolve_api_addresses().await
     }
 
     async fn restart_service(&self, name: &str) -> Result<(), String> {
@@ -975,6 +1089,19 @@ impl Stack for Deployed {
 
     fn intake_url(&self) -> String {
         format!("http://{}", self.local("LEDGER_PORT"))
+    }
+
+    fn intake_urls(&self) -> Vec<String> {
+        let found = self
+            .api_addresses
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if found.is_empty() {
+            vec![self.intake_url()]
+        } else {
+            found.iter().map(|a| format!("http://{a}")).collect()
+        }
     }
 
     fn operator_url(&self) -> String {
@@ -1145,6 +1272,24 @@ fn compose_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `docker inspect --format` [`HOST_FORMAT`]: the hostname, then the addresses of each
+    /// network the container is on (a fixture of what Docker prints).
+    #[test]
+    fn a_host_is_its_hostname_and_first_address() {
+        assert_eq!(
+            parse_host("3f2a9c1d7e44 172.20.0.5 \n"),
+            Ok(("3f2a9c1d7e44".into(), "172.20.0.5".into()))
+        );
+        // two networks: the first address
+        assert_eq!(
+            parse_host("abc 172.20.0.5 10.1.0.3 "),
+            Ok(("abc".into(), "172.20.0.5".into()))
+        );
+        // a container with no address (stopped, host network): an error
+        assert!(parse_host("abc \n").is_err());
+        assert!(parse_host("").is_err());
+    }
 
     /// With `COMPOSE_FILE` naming the stack's own compose.yaml first (the `metrics` override
     /// sets it in `load`), compose's own file list is used: no `-f`, the project directory

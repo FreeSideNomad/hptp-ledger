@@ -331,6 +331,34 @@ fn short<T: fmt::Debug>(items: impl IntoIterator<Item = T>) -> String {
     }
 }
 
+/// Round-robin over the command API's addresses (api replicas): each send takes the next one.
+/// Counts the sends per address, for the report's spread check.
+#[derive(Default)]
+pub struct Spread {
+    next: AtomicU64,
+    counts: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Spread {
+    /// The next of `urls` (never empty), counted.
+    pub fn pick(&self, urls: &[String]) -> String {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) as usize;
+        let url = urls[n % urls.len()].clone();
+        *self
+            .counts
+            .lock()
+            .expect("the spread")
+            .entry(url.clone())
+            .or_default() += 1;
+        url
+    }
+
+    /// The sends so far, by address.
+    pub fn counts(&self) -> BTreeMap<String, u64> {
+        self.counts.lock().expect("the spread").clone()
+    }
+}
+
 pub struct Driver {
     profile: Profile,
     generator: Generator,
@@ -356,6 +384,8 @@ pub struct Driver {
     answered_202: AtomicU64,
     discarded: AtomicU64,
     http: reqwest::Client,
+    /// The sends' round-robin over the stack's intake addresses.
+    spread: Spread,
     hook: Option<Arc<dyn AnswerHook>>,
     keep_events: bool,
     keep_log: bool,
@@ -409,6 +439,7 @@ impl Driver {
             answered_202: AtomicU64::new(0),
             discarded: AtomicU64::new(0),
             http: reqwest::Client::new(),
+            spread: Spread::default(),
             hook: None,
             keep_events: false,
             keep_log: false,
@@ -526,6 +557,11 @@ impl Driver {
             });
     }
 
+    /// The sends so far, by intake address (the report's replica spread).
+    pub fn sends_by_address(&self) -> BTreeMap<String, u64> {
+        self.spread.counts()
+    }
+
     fn skip(&self, f: Finding) {
         self.skipped.lock().expect("the skipped").push(f);
     }
@@ -555,7 +591,9 @@ impl Driver {
         let mut backoff = FIRST_BACKOFF;
         let mut answers = Vec::new();
         loop {
-            let url = format!("{}{path}", self.stack.intake_url());
+            // the addresses are read on each attempt (a restart may change them), and each
+            // attempt takes the next one: Docker's DNS is not relied on to spread the load
+            let url = format!("{}{path}", self.spread.pick(&self.stack.intake_urls()));
             let at_ms = now_ms();
             let status = match self
                 .http
@@ -2000,6 +2038,35 @@ mod tests {
         }
         assert_eq!(tsq_answer(Some(400), 204), TsqAnswer::Refused);
         assert_eq!(tsq_answer(Some(401), 202), TsqAnswer::Refused);
+    }
+
+    /// Three addresses, 300 sends through a fake sender: 100 to each, in turn; a changed set
+    /// (after a restart) is spread over the new addresses.
+    #[test]
+    fn sends_are_spread_round_robin_over_every_address() {
+        let urls: Vec<String> = (1..=3).map(|i| format!("http://10.0.0.{i}:8080")).collect();
+        let spread = Spread::default();
+        let mut sent: Vec<String> = Vec::new();
+        for _ in 0..300 {
+            sent.push(spread.pick(&urls));
+        }
+        assert_eq!(
+            sent[..4],
+            [&urls[0], &urls[1], &urls[2], &urls[0]].map(String::clone)
+        );
+        for u in &urls {
+            assert_eq!(sent.iter().filter(|s| *s == u).count(), 100, "{u}");
+            assert_eq!(spread.counts()[u], 100);
+        }
+        // one address: all of them; after a restart two new ones are found at once
+        let moved: Vec<String> = vec!["http://10.0.1.1:8080".into(), "http://10.0.1.2:8080".into()];
+        for _ in 0..10 {
+            spread.pick(&moved);
+        }
+        assert_eq!(spread.counts()[&moved[0]], 5);
+        assert_eq!(spread.counts()[&moved[1]], 5);
+        let one = vec!["http://api:8080".to_string()];
+        assert!((0..7).all(|_| Spread::default().pick(&one) == one[0]));
     }
 
     const SEC: Duration = Duration::from_secs(1);

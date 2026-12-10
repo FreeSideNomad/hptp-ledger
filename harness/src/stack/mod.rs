@@ -80,6 +80,11 @@ pub trait Stack: Send + Sync {
     fn kind(&self) -> StackKind;
     /// The command API's base URL, `http://host:port`.
     fn intake_url(&self) -> String;
+    /// Every address the command API answers at (api replicas): the driver spreads its sends
+    /// across them. The one [`Stack::intake_url`] unless the stack runs replicas.
+    fn intake_urls(&self) -> Vec<String> {
+        vec![self.intake_url()]
+    }
     /// The operator API's base URL.
     fn operator_url(&self) -> String;
     fn operator_token(&self) -> String;

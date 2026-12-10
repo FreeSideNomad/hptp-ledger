@@ -21,6 +21,8 @@ struct Fake {
     calls: Mutex<Vec<Call>>,
     containers: Mutex<Vec<(String, String)>>,
     env: Mutex<BTreeMap<String, Vec<String>>>,
+    /// Each container's `Config.Hostname` and network addresses, as `inspect` prints them.
+    hosts: Mutex<BTreeMap<String, String>>,
 }
 
 impl Fake {
@@ -34,6 +36,15 @@ impl Fake {
             f.env.lock().unwrap().insert(id.to_string(), env.to_vec());
         }
         Arc::new(f)
+    }
+
+    /// `id`'s hostname and addresses, as `docker inspect` prints them.
+    fn host(self: Arc<Self>, id: &str, line: &str) -> Arc<Self> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), line.to_string());
+        self
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -103,6 +114,15 @@ impl Fake {
                     .cloned()
                     .unwrap_or_default();
                 return serde_json::to_string(&env).unwrap();
+            }
+            if format.contains("Config.Hostname") {
+                return self
+                    .hosts
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
             }
             if format.contains("State.Status") {
                 return "exited 0".into();
@@ -256,7 +276,10 @@ async fn a_ledger_restart_stops_and_starts_api_worker_and_sweep() {
             .iter()
             .position(|(a, _)| a.first().map(String::as_str) == Some(first))
             .unwrap_or_else(|| panic!("no {first}: {compose:?}"));
-        assert_eq!(compose[stop].0, [first, "api", "worker", "sweep"]);
+        assert_eq!(
+            compose[stop].0,
+            [first, "api", "api-extra", "worker", "sweep"]
+        );
         let up = compose
             .iter()
             .position(|(a, _)| a.first().map(String::as_str) == Some("up"))
@@ -264,7 +287,15 @@ async fn a_ledger_restart_stops_and_starts_api_worker_and_sweep() {
         assert!(stop < up, "{compose:?}");
         assert_eq!(
             compose[up].0,
-            ["up", "-d", "--no-deps", "api", "worker", "sweep"]
+            [
+                "up",
+                "-d",
+                "--no-deps",
+                "api",
+                "api-extra",
+                "worker",
+                "sweep"
+            ]
         );
         assert_eq!(get(&compose[up].1, "PRODUCT_PATH"), Some(CORRECTED));
         if !graceful {
@@ -493,4 +524,201 @@ async fn docker_stats_are_read_for_the_projects_containers() {
     let ps = fake.compose_calls();
     assert_eq!(ps[0].0, ["ps", "-q"]);
     assert_eq!(get(&ps[0].1, "COMPOSE_PROJECT_NAME"), Some("hptp-prof"));
+}
+
+/// Profiling plan, Task 11: api replicas.
+fn replicas_fake(extra: usize) -> Arc<Fake> {
+    let e = api_env("1", "off");
+    let mut list: Vec<(&str, String, &[String])> = vec![
+        ("api", "a1".into(), &e),
+        ("worker", "w1".into(), &e),
+        ("sweep", "s1".into(), &e),
+    ];
+    for i in 0..extra {
+        list.push(("api-extra", format!("x{i}"), &e));
+    }
+    let refs: Vec<(&str, &str, &[String])> = list
+        .iter()
+        .map(|(s, id, e)| (*s, id.as_str(), *e))
+        .collect();
+    let mut fake = Fake::new(&refs);
+    fake = fake.host("a1", "api1 172.20.0.2 ");
+    for i in 0..extra {
+        fake = fake.host(&format!("x{i}"), &format!("apix{i} 172.20.0.{} ", 10 + i));
+    }
+    fake
+}
+
+fn network(dir: &Dir, fake: &Arc<Fake>) -> Deployed {
+    Deployed::with_runner(dir.0.clone(), Reach::Network, fake.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn the_start_sets_the_api_extra_first_and_runs_the_replicas_after_the_settings() {
+    let dir = Dir::new();
+    let fake = replicas_fake(2);
+    let d = network(&dir, &fake);
+    d.start_ledger(3, 1, false, shape(4, 1)).await.unwrap();
+    let compose = fake.compose_calls();
+    let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
+    let names: Vec<&[String]> = ups.iter().map(|(a, _)| a.as_slice()).collect();
+    assert_eq!(
+        names,
+        [
+            ["up", "-d", "--no-deps", "api", "sweep"]
+                .map(String::from)
+                .as_slice(),
+            ["up", "-d", "--no-deps", "api-extra"]
+                .map(String::from)
+                .as_slice(),
+            ["up", "-d", "--no-deps", "worker"]
+                .map(String::from)
+                .as_slice(),
+        ]
+    );
+    // api_replicas 3 is API_EXTRA 2 on every compose call, the first included
+    for (args, env) in &compose {
+        assert_eq!(get(env, "API_EXTRA"), Some("2"), "{args:?}");
+    }
+    // the replicas' addresses, resolved from the containers (hostname order)
+    assert_eq!(
+        d.intake_urls(),
+        [
+            "http://172.20.0.2:8080",
+            "http://172.20.0.10:8080",
+            "http://172.20.0.11:8080"
+        ]
+        .map(String::from)
+    );
+}
+
+#[tokio::test]
+async fn one_api_keeps_its_one_address_and_still_runs_apply_api_replicas_to_clear_leftovers() {
+    let dir = Dir::new();
+    let fake = replicas_fake(0);
+    let d = dir.deployed(&fake);
+    d.start_ledger(1, 1, false, shape(4, 1)).await.unwrap();
+    let compose = fake.compose_calls();
+    let up = compose
+        .iter()
+        .find(|(a, _)| a.last().map(String::as_str) == Some("api-extra") && a[0] == "up")
+        .expect("an up of api-extra even for one api");
+    assert_eq!(get(&up.1, "API_EXTRA"), Some("0"));
+    assert_eq!(d.intake_urls(), [d.intake_url()]);
+}
+
+/// A wrong count at the start fails. The start waits for the count it set (a leftover replica,
+/// or a missing one, runs out the 180 s health limit: too slow for a test), so the check
+/// itself is tested: leftovers from an earlier run, and too few.
+#[tokio::test]
+async fn the_replica_check_fails_on_leftovers_and_on_too_few() {
+    let dir = Dir::new();
+    let err = network(&dir, &replicas_fake(2))
+        .check_api_extra(0)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("2 api-extra") && err.contains("not 0"),
+        "{err}"
+    );
+    let err = network(&dir, &replicas_fake(1))
+        .check_api_extra(2)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("1 api-extra") && err.contains("not 2"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_restart_restarts_api_extra_checks_its_product_and_resolves_again() {
+    let dir = Dir::new();
+    let mut e = api_env("1", "off");
+    e.retain(|v| !v.starts_with("PRODUCT_PATH"));
+    e.push(format!("PRODUCT_PATH={CORRECTED}"));
+    let stale = env_of("4", PRODUCT);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("api-extra", "x0", &stale),
+        ("worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ])
+    .host("a1", "api1 172.20.0.2 ")
+    .host("x0", "apix0 172.20.0.9 ");
+    let d = network(&dir, &fake);
+    d.set_api_extra(1);
+    d.resolve_api_addresses().await.unwrap();
+    // the replica still runs the old product: two products at once, an error naming it
+    let err = d
+        .faults()
+        .restart_ledger(Some(&dir.0.join("products/corrected.json")), true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("api-extra") && err.contains("x0"), "{err}");
+    let compose = fake.compose_calls();
+    let stop = compose.iter().find(|(a, _)| a[0] == "stop").unwrap();
+    assert!(stop.0.contains(&"api-extra".to_string()), "{stop:?}");
+
+    // the replica restarted elsewhere: the addresses are read again after the restart
+    let e = {
+        let mut e = api_env("1", "off");
+        e.retain(|v| !v.starts_with("PRODUCT_PATH"));
+        e.push(format!("PRODUCT_PATH={CORRECTED}"));
+        e
+    };
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("api-extra", "x0", &e),
+        ("worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ])
+    .host("a1", "api1 172.20.0.2 ")
+    .host("x0", "apix0 172.20.0.9 ");
+    let d = network(&dir, &fake);
+    d.set_api_extra(1);
+    d.resolve_api_addresses().await.unwrap();
+    assert_eq!(d.intake_urls()[1], "http://172.20.0.9:8080");
+    fake.hosts
+        .lock()
+        .unwrap()
+        .insert("x0".into(), "apix0 172.20.0.77 ".into());
+    d.faults()
+        .restart_ledger(Some(&dir.0.join("products/corrected.json")), true)
+        .await
+        .unwrap();
+    assert_eq!(d.intake_urls()[1], "http://172.20.0.77:8080");
+}
+
+#[tokio::test]
+async fn more_than_one_api_is_refused_from_the_host() {
+    let dir = Dir::new();
+    let fake = replicas_fake(1);
+    let d = dir.deployed(&fake);
+    let err = d.start_ledger(2, 1, false, shape(4, 1)).await.unwrap_err();
+    assert!(
+        err.contains("api_replicas 2") && err.contains("HPTP_STACK_NETWORK=1"),
+        "{err}"
+    );
+    // refused before any docker call
+    assert!(fake.calls().is_empty());
+    assert!(d.check_replicas_reachable(1).is_ok());
+    assert!(network(&dir, &fake).check_replicas_reachable(8).is_ok());
+}
+
+/// `docker inspect`'s hostname and addresses, one container each (a fixture).
+#[tokio::test]
+async fn hosts_maps_each_hostname_to_its_address() {
+    let dir = Dir::new();
+    let fake = replicas_fake(2);
+    let d = network(&dir, &fake);
+    let hosts = d.hosts(&["api", "api-extra"]).await.unwrap();
+    assert_eq!(
+        hosts,
+        BTreeMap::from([
+            ("api1".to_string(), "172.20.0.2".to_string()),
+            ("apix0".to_string(), "172.20.0.10".to_string()),
+            ("apix1".to_string(), "172.20.0.11".to_string()),
+        ])
+    );
 }

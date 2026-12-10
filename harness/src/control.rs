@@ -1636,19 +1636,17 @@ impl Backend for DeployedBackend {
                 let r = match rt {
                     Ok(rt) => rt.block_on(async move {
                         run.set_phase(Phase::Setup);
+                        // refused before anything starts: the host cannot reach replicas
+                        stack.check_replicas_reachable(profile.api_replicas)?;
                         stack.check_first_day(profile.first_day).await?;
+                        // the api's settings and replicas, then the workers, each read back
+                        // from the containers, and the replicas' addresses resolved
                         stack
-                            .apply_api_settings(
+                            .start_ledger(
+                                profile.api_replicas,
                                 profile.api_db_connections,
                                 profile.prepared_statements,
-                            )
-                            .await?;
-                        stack.apply_shape(shape).await?;
-                        // the settings read back from every ledger container's environment
-                        stack
-                            .check_api_settings(
-                                profile.api_db_connections,
-                                profile.prepared_statements,
+                                shape,
                             )
                             .await?;
                         stack.begin_run().await?;
