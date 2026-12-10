@@ -18,9 +18,10 @@
 name: hptp-stack
 
 # The ledger's roles and the consumers use the image the `api` service pulls or builds (`up
-# --build` builds it once).
+# --build` builds it once). HPTP_IMAGE names another tag (a branch's build beside main's), so a
+# build never overwrites the `:latest` another stack runs; unset, it is `:latest` as before.
 x-platform: &platform
-  image: ghcr.io/freesidenomad/hptp-ledger:latest
+  image: ${HPTP_IMAGE:-ghcr.io/freesidenomad/hptp-ledger:latest}
   pull_policy: never
   restart: on-failure
   volumes:
@@ -432,7 +433,7 @@ services:
   # /prom/* proxied to Prometheus (PROM_URL): with the `metrics` profile off, /prom answers 502
   # and the UI shows metrics as off.
   load:
-    image: ghcr.io/freesidenomad/hptp-ledger:latest
+    image: ${HPTP_IMAGE:-ghcr.io/freesidenomad/hptp-ledger:latest}
     pull_policy: never
     profiles: ["load"]
     command:
@@ -453,6 +454,8 @@ services:
       # the compose project this stack runs as: the harness's own compose calls (faults, resets,
       # worker shape, api replicas) act on it and on no other stack on the Docker daemon
       COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-hptp-stack}
+      # the image its own compose calls (restarts, api replicas) must keep using
+      HPTP_IMAGE: ${HPTP_IMAGE:-ghcr.io/freesidenomad/hptp-ledger:latest}
       # the clone's HEAD, recorded with each run beside the image's own commit
       HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
       PROM_URL: http://prometheus:9090
