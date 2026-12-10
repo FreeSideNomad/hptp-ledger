@@ -42,7 +42,7 @@ pub fn command_router(api: Api) -> Router {
         .route("/accounts/{id}/deposits", post(deposit))
         .route("/accounts/{id}/withdrawals", post(withdrawal))
         .with_state(api);
-    count_statuses(router)
+    time_requests(count_statuses(router))
 }
 
 /// Count every answer under `hptp_intake_requests_total{status}`, by its HTTP status code
@@ -56,6 +56,19 @@ pub fn count_statuses(router: Router) -> Router {
                 "status" => response.status().as_u16().to_string()
             )
             .increment(1);
+            response
+        },
+    ))
+}
+
+/// Record every request's time, from the request in to the response out, under
+/// `hptp_api_stage_seconds{stage="request"}` (without a recorder installed this does nothing).
+pub fn time_requests(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        async |req: axum::extract::Request, next: axum::middleware::Next| {
+            let t0 = std::time::Instant::now();
+            let response = next.run(req).await;
+            stages::record(stages::API_STAGE, "request", t0.elapsed());
             response
         },
     ))

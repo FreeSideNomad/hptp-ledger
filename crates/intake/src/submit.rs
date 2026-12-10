@@ -5,7 +5,37 @@ use jiff::Timestamp;
 use ledger::LedgerError;
 use ledger::clock::{self, Clock};
 use ledger::commands::{self, Posting};
-use tokio_postgres::GenericClient;
+use std::time::Instant;
+use tokio_postgres::{GenericClient, Row, types::ToSql};
+
+/// Run `fut`, recording its time under api stage `stage`.
+async fn timed<T>(stage: &'static str, fut: impl Future<Output = T>) -> T {
+    let t0 = Instant::now();
+    let out = fut.await;
+    stages::record(stages::API_STAGE, stage, t0.elapsed());
+    out
+}
+
+/// The intake's one way to run a statement: prepare it, then execute it, each timed into
+/// `hptp_api_stage_seconds` as `prepare` and `execute` (the same two round trips as passing the
+/// `&str` to `query`, split). A statement cache replaces the prepare here, and nowhere else.
+async fn query(
+    c: &impl GenericClient,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<Row>, tokio_postgres::Error> {
+    let stmt = timed("prepare", c.prepare(sql)).await?;
+    timed("execute", c.query(&stmt, params)).await
+}
+
+/// [`query`] for at most one row.
+async fn query_opt(
+    c: &impl GenericClient,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Option<Row>, tokio_postgres::Error> {
+    Ok(query(c, sql, params).await?.into_iter().next())
+}
 
 /// Why a command was not queued.
 #[derive(Debug)]
@@ -57,7 +87,7 @@ pub async fn submit(
     }
     let (cmd, canonical) = match cmd {
         Command::Open(o) => {
-            c.query_opt("SELECT 1 FROM transit WHERE id = $1", &[&o.transit_id])
+            query_opt(c, "SELECT 1 FROM transit WHERE id = $1", &[&o.transit_id])
                 .await?
                 .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
             (
@@ -66,16 +96,19 @@ pub async fn submit(
             )
         }
         Command::Post(p) => {
-            let time_zone: String = c
-                .query_opt(
-                    "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
+            let time_zone: String = query_opt(
+                c,
+                "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
                      WHERE a.id = $1",
-                    &[&p.account_id],
-                )
+                &[&p.account_id],
+            )
+            .await?
+            .ok_or(SubmitError::UnknownAccount(p.account_id))?
+            .get(0);
+            let clock_row = query_opt(c, clock::sql(clock), &[])
                 .await?
-                .ok_or(SubmitError::UnknownAccount(p.account_id))?
-                .get(0);
-            let today = clock::date_in(clock::now(c, clock).await?, &time_zone)?;
+                .ok_or_else(|| SubmitError::Clock("the clock returned no row".into()))?;
+            let today = clock::date_in(clock::from_row(&clock_row)?, &time_zone)?;
             let stamped = Posting {
                 accepted_on: Some(today),
                 ..p.clone()
@@ -84,17 +117,17 @@ pub async fn submit(
             (Command::Post(stamped), canonical)
         }
     };
-    let stored = c
-        .query_opt(
-            "SELECT command FROM command_outcome WHERE txn_id = $1",
-            &[&cmd.txn_id()],
-        )
-        .await?;
+    let stored = query_opt(
+        c,
+        "SELECT command FROM command_outcome WHERE txn_id = $1",
+        &[&cmd.txn_id()],
+    )
+    .await?;
     if stored.is_some_and(|r| r.get::<_, serde_json::Value>(0) != canonical) {
         return Err(SubmitError::Conflict(cmd.txn_id()));
     }
     let body = queued_body(&cmd, Timestamp::now());
-    Ok(db::queue().send(c, &body, &cmd.fifo_group()).await?)
+    Ok(timed("send", db::queue().send(c, &body, &cmd.fifo_group())).await?)
 }
 
 /// The body that is queued: the command as the ledger's types serialise it, plus `accepted_at`

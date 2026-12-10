@@ -13,17 +13,27 @@ pub enum Clock {
     Simulated,
 }
 
-/// The platform clock now.
-pub async fn now(c: &impl GenericClient, clock: Clock) -> Result<Timestamp, LedgerError> {
-    let sql = match clock {
+/// The statement that reads the platform clock: one row, one `bigint` column (microseconds
+/// since the epoch; null for an unset simulated clock). [`from_row`] reads its row.
+pub fn sql(clock: Clock) -> &'static str {
+    match clock {
         Clock::Wall => "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint",
         Clock::Simulated => {
             "SELECT (extract(epoch FROM instant) * 1000000)::bigint FROM platform_clock"
         }
-    };
-    let micros: Option<i64> = c.query_one(sql, &[]).await?.get(0);
+    }
+}
+
+/// The instant in the row [`sql`] returned.
+pub fn from_row(row: &tokio_postgres::Row) -> Result<Timestamp, LedgerError> {
+    let micros: Option<i64> = row.get(0);
     let micros = micros.ok_or_else(|| LedgerError::Clock("the simulated clock is unset".into()))?;
     Timestamp::from_microsecond(micros).map_err(|e| LedgerError::Clock(e.to_string()))
+}
+
+/// The platform clock now. Records no api stage: the intake prepares and times [`sql`] itself.
+pub async fn now(c: &impl GenericClient, clock: Clock) -> Result<Timestamp, LedgerError> {
+    from_row(&c.query_one(sql(clock), &[]).await?)
 }
 
 /// Set the simulated instant. It may stay the same or move forward, never backwards.

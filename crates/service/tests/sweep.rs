@@ -440,3 +440,59 @@ async fn two_sweeps_do_not_double_roll() {
         }
     }
 }
+
+/// The value of `name{stage="..."}_count` in a rendered histogram (0 when it has none).
+fn stage_count(text: &str, name: &str, stage: &str) -> f64 {
+    let series = format!("{name}_count{{stage=\"{stage}\"}}");
+    text.lines()
+        .find_map(|l| {
+            l.strip_prefix(series.as_str())
+                .and_then(|r| r.trim().parse().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+/// A pass records `catch_up` once, and `roll` once per account rolled; it records no api stage.
+#[tokio::test]
+async fn a_pass_records_catch_up_once_and_roll_per_account_rolled() {
+    let mut db = support::start().await;
+    let rt = v2();
+    at(&db.client, "2027-01-01T09:00").await;
+    for _ in 0..3 {
+        open_in(&mut db.client, &rt, 1).await;
+    }
+    at(&db.client, "2027-01-02T00:30").await;
+    let (recorder, handle) = service::metrics::recorder();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    let p = sweep::pass(&mut db.client, &rt, SIM, PAGE, &running())
+        .await
+        .unwrap();
+    assert_eq!(p, pass_of(3, 0, 0));
+    let text = handle.render();
+    assert_eq!(
+        stage_count(&text, "hptp_sweep_stage_seconds", "catch_up"),
+        1.0,
+        "{text}"
+    );
+    assert_eq!(
+        stage_count(&text, "hptp_sweep_stage_seconds", "roll"),
+        3.0,
+        "{text}"
+    );
+    assert!(!text.contains("hptp_api_stage_seconds"), "{text}");
+    // an idle pass is still a pass
+    sweep::pass(&mut db.client, &rt, SIM, PAGE, &running())
+        .await
+        .unwrap();
+    let text = handle.render();
+    assert_eq!(
+        stage_count(&text, "hptp_sweep_stage_seconds", "catch_up"),
+        2.0,
+        "{text}"
+    );
+    assert_eq!(
+        stage_count(&text, "hptp_sweep_stage_seconds", "roll"),
+        3.0,
+        "{text}"
+    );
+}

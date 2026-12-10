@@ -6,7 +6,7 @@ use ledger::LedgerError;
 use ledger::catch_up;
 use ledger::clock::{self, Clock};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
@@ -33,6 +33,19 @@ pub struct Pass {
 /// each pass retries its failed day-end. One account's error doesn't stop the pass, but a lost
 /// connection does. Once `stop` turns true the pass ends before its next account.
 pub async fn pass(
+    c: &mut Client,
+    rt: &AccountTypeRuntime,
+    clock: Clock,
+    page: i64,
+    stop: &watch::Receiver<bool>,
+) -> Result<Pass, LedgerError> {
+    let t0 = Instant::now();
+    let result = pass_inner(c, rt, clock, page, stop).await;
+    stages::record(stages::SWEEP_STAGE, "catch_up", t0.elapsed());
+    result
+}
+
+async fn pass_inner(
     c: &mut Client,
     rt: &AccountTypeRuntime,
     clock: Clock,
@@ -73,8 +86,12 @@ pub async fn pass(
                 if *stop.borrow() {
                     return Ok(pass);
                 }
+                let t0 = Instant::now();
                 match catch_up::catch_up(c, rt, clock, id).await {
                     Ok(r) => {
+                        if !r.rolled.is_empty() {
+                            stages::record(stages::SWEEP_STAGE, "roll", t0.elapsed());
+                        }
                         pass.rolled += usize::from(!r.rolled.is_empty());
                         pass.announced += usize::from(r.announced);
                     }
