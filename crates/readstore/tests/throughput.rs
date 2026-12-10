@@ -37,8 +37,8 @@ fn event(id: i64, version: i64, booked: Date, txn: Uuid) -> Vec<u8> {
         json!({ "event_type": "account_opened", "product": "savings", "product_version": 2,
                 "opened_on": booked.to_string(), "txn_id": txn })
     } else if version % 10 == 0 {
-        // deposits so far: every version but the opening and the day closes
-        let deposits = version - 1 - (version / 10 - 1);
+        // deposits before this version: all but the opening and the earlier day closes
+        let deposits = version - 1 - version / 10;
         json!({ "event_type": "day_closed", "day": booked.to_string(), "late": false,
                 "positions": {
                     "balance": (deposits * 10).to_string(), "interest_paid": "0",
