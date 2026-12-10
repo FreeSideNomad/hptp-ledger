@@ -97,6 +97,26 @@ pub struct Runner {
     pending: Pending,
 }
 
+/// The high watermark librdkafka has cached for `topic`'s `partition` from fetch responses:
+/// no broker call, never blocks. `None` while it is unknown (-1001).
+fn cached_high(kafka: &StreamConsumer, topic: &str, partition: i32) -> Option<i64> {
+    let topic = std::ffi::CString::new(topic).ok()?;
+    let (mut low, mut high) = (0i64, -1i64);
+    // SAFETY: the consumer owns a live client for the call; `topic` is a NUL-terminated string
+    // and `low` and `high` are valid for writes.
+    let err = unsafe {
+        rdkafka::bindings::rd_kafka_get_watermark_offsets(
+            kafka.client().native_ptr(),
+            topic.as_ptr(),
+            partition,
+            &mut low,
+            &mut high,
+        )
+    };
+    (err == rdkafka::bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR && high >= 0)
+        .then_some(high)
+}
+
 fn kafka_err(e: impl std::fmt::Display) -> ReconError {
     ReconError::Kafka(e.to_string())
 }
@@ -193,6 +213,15 @@ impl Runner {
             .collect()
     }
 
+    /// The high watermarks the consumer has cached from fetch responses (no broker call); a
+    /// partition whose watermark is not known yet is left out.
+    fn cached_marks(&self) -> BTreeMap<i32, i64> {
+        self.partitions
+            .iter()
+            .filter_map(|p| cached_high(&self.kafka, &self.config.topic, *p).map(|h| (*p, h)))
+            .collect()
+    }
+
     /// Every partition read up to `marks`.
     fn reached(&self, marks: &BTreeMap<i32, i64>) -> bool {
         marks
@@ -256,6 +285,12 @@ impl Runner {
 
     /// Answers in, repairs and reads out, ready days confirmed and reported.
     fn service(&mut self) -> Result<(), ReconError> {
+        let done = self.serve();
+        metrics::gauge!("hptp_recon_days_waiting").set(self.days.len() as f64);
+        done
+    }
+
+    fn serve(&mut self) -> Result<(), ReconError> {
         while let Ok(a) = self.from_reader.try_recv() {
             self.answer(a);
         }
@@ -323,7 +358,6 @@ impl Runner {
                 self.send(id, d, Purpose::Late { transit: t, day: d }, None, 1);
             }
         }
-        metrics::gauge!("hptp_recon_days_waiting").set(self.days.len() as f64);
         Ok(())
     }
 
@@ -495,9 +529,9 @@ impl Runner {
         profile::stage("settle", started.elapsed());
         // the events' effects are durable now: their legs, and the days' stage
         self.pending.durable(stages::now_us());
-        match self.marks() {
-            Ok(marks) => profile::set_lag(&marks, &self.offsets),
-            Err(e) => tracing::warn!("recon lag: {e}"),
+        let marks = self.cached_marks();
+        if !marks.is_empty() {
+            profile::set_lag(&marks, &self.offsets);
         }
         Ok(())
     }
