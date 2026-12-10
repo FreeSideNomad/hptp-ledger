@@ -51,7 +51,7 @@ async fn altered(c: &Client) -> i64 {
 
 async fn marked(c: &Client) -> i64 {
     c.query_one(
-        "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%424242%'",
+        "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%profiling_marker%'",
         &[],
     )
     .await
@@ -118,8 +118,11 @@ async fn the_runs_database_setup_sets_reads_and_resets() {
         "ALTER SYSTEM RESET leaves nothing set"
     );
 
-    // 3. the statements reset empties pg_stat_statements
-    c.batch_execute("SELECT 424242").await.unwrap();
+    // 3. the statements reset empties pg_stat_statements (marked by a column alias: constants
+    // are normalised to $1, an alias is kept)
+    c.batch_execute("SELECT 1 AS profiling_marker")
+        .await
+        .unwrap();
     assert!(marked(&c).await > 0);
     db::setup(&c, &off).await.unwrap();
     assert_eq!(marked(&c).await, 0);
