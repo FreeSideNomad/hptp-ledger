@@ -1,0 +1,17 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "stage": "event"
+    },
+    "value": [
+     1798797700,
+     "10"
+    ]
+   }
+  ]
+ }
+}

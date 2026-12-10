@@ -1,0 +1,626 @@
+//! The report from recorded Prometheus answers (`harness/tests/fixtures/prom`, each in the
+//! shape of Prometheus's query API), a fed run and a fed profiler.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::control::Run;
+use crate::measure::Queue;
+use crate::profiling::prom::Canned;
+use crate::profiling::sampler::{ContainerStat, WaitKey};
+
+/// The window: 100 s of a full-volume day's intake.
+const FROM_MS: i64 = 1_798_797_600_000;
+const TO_MS: i64 = 1_798_797_700_000;
+
+fn fixture(name: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/prom")
+        .join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Which recorded answer each query gets: the longest needle it contains.
+fn canned() -> Canned {
+    let instant = [
+        ("hptp_worker_stage_seconds_count[", "worker_count.json"),
+        ("hptp_worker_stage_seconds_sum[", "worker_sum.json"),
+        ("hptp_worker_stage_seconds_bucket[", "worker_bucket.json"),
+        ("hptp_api_stage_seconds_count[", "api_count.json"),
+        ("hptp_api_stage_seconds_sum[", "api_sum.json"),
+        ("hptp_intake_requests_total[", "intake_requests.json"),
+        ("hptp_event_stage_seconds_count[", "event_count.json"),
+        ("hptp_event_stage_seconds_sum[", "event_sum.json"),
+        ("hptp_event_stage_seconds_bucket[", "event_bucket.json"),
+        ("avg_over_time(debezium", "debezium_avg.json"),
+        ("max_over_time(debezium", "debezium_max.json"),
+        ("hptp_gl_stage_seconds_count[", "gl_count.json"),
+        ("hptp_gl_stage_seconds_sum[", "gl_sum.json"),
+        (
+            "hptp_readstore_stage_seconds_count[",
+            "readstore_count.json",
+        ),
+        ("hptp_readstore_stage_seconds_sum[", "readstore_sum.json"),
+        ("hptp_readstore_mongo_calls_total[", "mongo_calls.json"),
+        (
+            "hptp_readstore_document_bytes_count[",
+            "document_bytes_count.json",
+        ),
+        (
+            "hptp_readstore_document_bytes_sum[",
+            "document_bytes_sum.json",
+        ),
+        (
+            "max_over_time(hptp_recon_reader_queue",
+            "recon_reader_queue.json",
+        ),
+        ("count({__name__=~\"hptp_.+\"})", "series_hptp.json"),
+        ("count({__name__=~\".+\"})", "series_all.json"),
+        ("_events_total\"}[", "events_total.json"),
+    ];
+    let range = [
+        (
+            "hptp_worker_stage_seconds_sum{worker!=\"\"}",
+            "worker_range_outer_sum.json",
+        ),
+        (
+            "hptp_worker_stage_seconds_count{worker!=\"\"}",
+            "worker_range_outer_count.json",
+        ),
+        (
+            "hptp_worker_stage_seconds_sum{worker=\"\"}",
+            "worker_range_inner_sum.json",
+        ),
+        (
+            "hptp_worker_stage_seconds_count{worker=\"\"}",
+            "worker_range_inner_count.json",
+        ),
+        (
+            "hptp_readstore_stage_seconds_sum{stage=\"event\"}",
+            "readstore_range_event_sum.json",
+        ),
+        (
+            "hptp_readstore_stage_seconds_count{stage=\"event\"}",
+            "readstore_range_event_count.json",
+        ),
+        (
+            "hptp_readstore_mongo_calls_total[10s]",
+            "readstore_range_calls.json",
+        ),
+        (
+            "hptp_readstore_document_bytes_sum[10s]",
+            "readstore_range_bytes_sum.json",
+        ),
+        (
+            "hptp_readstore_document_bytes_count[10s]",
+            "readstore_range_bytes_count.json",
+        ),
+    ];
+    let mut c = Canned::new();
+    for (needle, file) in instant {
+        c = c.instant(needle, fixture(file));
+    }
+    for (needle, file) in range {
+        c = c.range(needle, fixture(file));
+    }
+    c
+}
+
+/// Prometheus not answering.
+struct Down;
+
+impl Prom for Down {
+    fn instant<'a>(&'a self, _: &'a str, _: i64) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err("connection refused".to_string()) })
+    }
+
+    fn range<'a>(
+        &'a self,
+        _: &'a str,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err("connection refused".to_string()) })
+    }
+}
+
+fn statement(query: &str, calls: i64, exec: f64, plan: f64) -> db::Statement {
+    db::Statement {
+        database: Some("ledger".into()),
+        queryid: Some(1),
+        query: query.into(),
+        calls,
+        total_exec_ms: exec,
+        mean_exec_ms: exec / calls as f64,
+        total_plan_ms: plan,
+        rows: calls,
+        share: 0.1,
+    }
+}
+
+const PLAN_LOG: &str = "\
+2027-01-01T10:00:10.000000000Z 2027-01-01 10:00:10.000 UTC [91] LOG:  duration: 7.500 ms  plan:
+2027-01-01T10:00:10.000000000Z \tQuery Text: SELECT * FROM pgmq.read_grouped_head($1, $2, $3)
+2027-01-01T10:00:10.000000000Z \tFunction Scan on read_grouped_head  (cost=0.25..10.25 rows=1000 width=8) (actual rows=1 loops=1)
+";
+
+/// A run as a deployed P3 run leaves it: its measurements and its profiler fed.
+fn run() -> Run {
+    let run = Run::new();
+    let m = run.measure();
+    let day: jiff::civil::Date = "2027-01-01".parse().unwrap();
+    m.intake(day, FROM_MS, TO_MS);
+    for (at, depth) in [(FROM_MS + 10_000, 1_000), (FROM_MS + 20_000, 78_000)] {
+        m.queue(
+            at,
+            Queue {
+                depth: Some(depth),
+                ..Queue::default()
+            },
+        );
+    }
+    m.accepted(FROM_MS, Duration::from_millis(320));
+    let p = run.profiler();
+    p.set_statements(vec![
+        statement(
+            "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id WHERE a.id = $1",
+            1000,
+            500.0,
+            100.0,
+        ),
+        statement(
+            "SELECT command FROM command_outcome WHERE txn_id = $1",
+            1000,
+            300.0,
+            100.0,
+        ),
+        statement(
+            "SELECT * FROM pgmq.read_grouped_head($1, $2, $3)",
+            5000,
+            9000.0,
+            0.0,
+        ),
+    ]);
+    let key = |name: &str, state: &str, wait: Option<(&str, &str)>| WaitKey {
+        name: name.into(),
+        state: Some(state.into()),
+        wait_event_type: wait.map(|w| w.0.into()),
+        wait_event: wait.map(|w| w.1.into()),
+    };
+    for i in 0..10 {
+        let lock = i < 4;
+        p.waits.record(
+            FROM_MS + i * 100,
+            vec![
+                key(
+                    "worker-abc123-1",
+                    "active",
+                    lock.then_some(("Lock", "tuple")),
+                ),
+                key("worker-abc123-2", "active", None),
+                key("api-def456-0", if i < 7 { "active" } else { "idle" }, None),
+            ],
+        );
+    }
+    p.stats.record(
+        FROM_MS,
+        vec![ContainerStat {
+            name: "hptp-prof-api-1".into(),
+            cpu_percent: 150.0,
+            mem_bytes: 64 * 1024 * 1024,
+        }],
+    );
+    p.add_hosts(BTreeMap::from([
+        ("abc123".to_string(), "10.0.0.5".to_string()),
+        ("def456".to_string(), "10.0.0.7".to_string()),
+    ]));
+    p.add_flame(flame::Flame {
+        role: "api".into(),
+        host: Some("def456".into()),
+        outcome: flame::Outcome::Taken,
+        svg: b"<svg/>".to_vec(),
+    });
+    p.add_flame(flame::Flame::off(
+        "worker",
+        Some("abc123".into()),
+        "404: no profile route",
+    ));
+    p.set_plans(Ok(plans::entries(PLAN_LOG)));
+    let mut legs = ObserverLegs::default();
+    for (qw, l2k, k2c) in [(40, 150, 5), (60, 150, 5)] {
+        legs.queue_wait.record(Duration::from_millis(qw));
+        legs.ledger_to_kafka.record(Duration::from_millis(l2k));
+        legs.kafka_to_consumer.record(Duration::from_millis(k2c));
+        legs.accept_to_applied
+            .record(Duration::from_millis(qw + l2k + k2c));
+    }
+    p.set_legs(Some(legs));
+    run
+}
+
+fn results(state: &str, error: Value) -> Value {
+    let profiling = Profiling {
+        enabled: true,
+        cpu_roles: vec!["api".into(), "worker".into()],
+        ..Profiling::default()
+    };
+    json!({
+        "run_id": "20270101T100000Z-baseline",
+        "status": {
+            "state": state,
+            "started_at": "2027-01-01T09:59:00Z",
+            "ended_at": "2027-01-01T10:03:00Z",
+        },
+        "params": {
+            "profile": "baseline", "seed": 1, "workers": 4, "worker_containers": 4,
+            "workers_total": 16, "accounts": 100, "commands_per_day": 10,
+            "shape": { "closed": { "c": 256 } },
+            "api_replicas": 3, "api_db_connections": 1, "prepared_statements": false,
+            "profiling": profiling,
+        },
+        "figures": { "latency_ms": { "accept": {
+            "p50": 300.0, "p95": 400.0, "p99": 500.0, "max": 600.0, "count": 1
+        } } },
+        "drain": {
+            "timeline": [
+                { "event": "queue_empty", "at_ms": TO_MS },
+                { "event": "gl_complete", "at_ms": TO_MS + 20_000 },
+                { "event": "drain_end", "at_ms": TO_MS + 60_000 },
+            ],
+            "per_consumer": { "gl": TO_MS + 20_000 },
+        },
+        "profile": {
+            "taken": ["auto_explain", "track_planning", "pg_stat_statements", "db_waits",
+                      "docker_stats"],
+            "off": [],
+        },
+        "error": error,
+    })
+}
+
+async fn report() -> Report {
+    build(
+        Sources { prom: &canned() },
+        &run(),
+        &results("passed", Value::Null),
+    )
+    .await
+}
+
+fn stage<'a>(rows: &'a [StageRow], s: &str) -> &'a StageRow {
+    rows.iter()
+        .find(|r| r.stage == s)
+        .unwrap_or_else(|| panic!("no {s} in {rows:?}"))
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+#[tokio::test]
+async fn the_window_and_settings_and_series_are_stated() {
+    let r = report().await;
+    assert_eq!(
+        (r.window.from_ms, r.window.to_ms, r.window.seconds),
+        (FROM_MS, TO_MS, 100)
+    );
+    assert!(r.prometheus.on);
+    let s = r.prometheus.series.unwrap();
+    assert_eq!((s.hptp, s.all), (Some(2600.0), Some(5000.0)));
+    assert!(r.settings.sampler.on);
+    assert_eq!(r.settings.sampler.hz, 10);
+    assert_eq!(r.settings.sampler.samples, 10);
+    assert!(r.settings.auto_explain.on);
+    assert_eq!(r.settings.auto_explain.log_min_duration_ms, 5);
+    assert_eq!(r.settings.auto_explain.sample_rate, 0.01);
+    assert!(r.settings.track_planning);
+    assert_eq!(r.stage_names.len(), stages::STAGES.len());
+    let md = markdown::render(&r);
+    assert!(md.contains("2,600 hptp_*, 5,000 in all"), "{md}");
+    assert!(md.contains("wait sampler: on at 10 Hz"), "{md}");
+    assert!(
+        md.contains("log_min_duration 5 ms, sample_rate 0.01"),
+        "{md}"
+    );
+}
+
+#[tokio::test]
+async fn the_workers_split_shares_means_quantiles_and_unaccounted() {
+    let r = report().await;
+    let cs = r.workers.taken().expect("workers");
+    assert_eq!(cs.len(), 1);
+    let c = &cs[0];
+    assert_eq!(c.host.as_deref(), Some("abc123"));
+    let w1 = &c.workers[0];
+    assert_eq!(w1.worker, "1");
+    let read = stage(&w1.stages, "read");
+    assert!(close(read.share.unwrap(), 0.3));
+    assert!(close(read.mean_s.unwrap(), 0.05));
+    assert_eq!(read.p50_s, Some(Quantile::Value(0.05)));
+    let Some(Quantile::Value(p99)) = read.p99_s else {
+        panic!("{:?}", read.p99_s)
+    };
+    assert!(close(p99, 0.099), "{p99}");
+    // 99.5 of 100 s: 0.5% unaccounted; worker 2's 97 s: 3%
+    assert!(close(w1.unaccounted, 0.005), "{}", w1.unaccounted);
+    assert!(close(c.workers[1].unaccounted, 0.03));
+    // queue_wait is not wall time, and its p99 is past the top bucket
+    assert!(!w1.stages.iter().any(|s| s.stage == "queue_wait"));
+    let qw = w1.queue_wait.as_ref().unwrap();
+    assert_eq!(qw.p99_s, Some(Quantile::Above { above: 3600.0 }));
+    assert_eq!(qw.p50_s, Some(Quantile::Value(3600.0)));
+    // inner stages: 102 of 110 s of handle
+    assert!(close(c.handle_s, 110.0));
+    assert!(close(c.inner_coverage.unwrap(), 102.0 / 110.0));
+    assert!(close(
+        stage(&c.inner, "lock_account").share.unwrap(),
+        40.0 / 110.0
+    ));
+    // against depth, in 10 s steps: shares over the two workers' 20 s
+    let d = &c.over_depth;
+    assert_eq!(d.len(), 2);
+    assert_eq!((d[0].depth, d[1].depth), (Some(1_000), Some(78_000)));
+    assert!(close(d[0].outer[0].share.unwrap(), 0.2));
+    assert!(close(d[1].outer[0].mean_s.unwrap(), 0.1));
+    assert!(close(d[1].inner[0].mean_s.unwrap(), 0.05));
+
+    let check = |n: &str| r.checks.iter().find(|c| c.name == n).unwrap().clone();
+    let u = check("workers_unaccounted");
+    assert_eq!(u.ok, Some(false));
+    assert!(u.detail.contains("worker 2: 3.0%"), "{}", u.detail);
+    assert_eq!(check("inner_stages").ok, Some(true));
+    let q = check("quantiles");
+    assert!(q.detail.contains("worker 1 queue_wait p99"), "{}", q.detail);
+
+    let md = markdown::render(&r);
+    assert!(md.contains("> 3,600 s"), "{md}");
+    assert!(md.contains("| workers_unaccounted | FAIL |"), "{md}");
+}
+
+#[tokio::test]
+async fn the_legs_sum_check_and_the_split() {
+    let r = report().await;
+    let cs = r.legs.consumers.taken().unwrap();
+    let gl = cs.iter().find(|c| c.consumer == "gl").unwrap();
+    assert!(close(gl.sum_of_means_s.unwrap(), 0.23));
+    assert!(close(gl.gap.unwrap(), 0.0));
+    let rs = cs.iter().find(|c| c.consumer == "readstore").unwrap();
+    assert!(rs.gap.unwrap() > 0.01);
+    let legs = r.checks.iter().find(|c| c.name == "legs_sum").unwrap();
+    assert_eq!(legs.ok, Some(false));
+    assert!(
+        legs.detail.contains("readstore") && !legs.detail.contains("gl:"),
+        "{}",
+        legs.detail
+    );
+    // gl's accept_to_applied p99 is past the top bucket
+    let a2a = stage(&gl.legs, "accept_to_applied");
+    assert_eq!(a2a.p99_s, Some(Quantile::Above { above: 3600.0 }));
+    // the observer's means add up
+    let o = r.legs.observer.taken().unwrap();
+    assert!(o.gap.unwrap() < 0.01, "{o:?}");
+    // the split: 0.15 s = 0.102 s in the ledger + 0.048 s Debezium and produce, an estimate
+    let s = r.legs.split.taken().unwrap();
+    assert!(s.estimate);
+    assert!(close(s.ledger_to_kafka_mean_s, 0.15));
+    assert!(close(s.ledger_part_s, 0.102));
+    assert!(close(s.debezium_and_produce_s, 0.048));
+    assert_eq!(s.debezium_behind_ms_mean, Some(45.0));
+    assert_eq!(s.debezium_behind_ms_max, Some(120.0));
+    let md = markdown::render(&r);
+    assert!(md.contains("split (an estimate)"), "{md}");
+    assert!(
+        md.contains("MilliSecondsBehindSource mean 45 ms, max 120"),
+        "{md}"
+    );
+}
+
+#[tokio::test]
+async fn the_api_residual_accept_and_spread() {
+    let r = report().await;
+    let st = r.api.stages.taken().unwrap();
+    assert_eq!(st.replicas.len(), 3);
+    assert!(close(st.round_trips_per_command.unwrap(), 8.0));
+    assert!(close(stage(&st.all, "prepare").share.unwrap(), 0.2));
+    // client 60 ms a statement, server 0.5 ms
+    let res = &r.api.residual;
+    assert!(close(res.client_ms_per_statement.unwrap(), 60.0));
+    assert!(close(res.server_ms_per_statement.unwrap(), 0.5));
+    assert!(close(res.residual_ms.unwrap(), 59.5));
+    for part in [
+        "wait behind other submissions on the connection",
+        "the server's parse and analysis",
+        "the network",
+        "tokio scheduling",
+    ] {
+        assert!(res.label.contains(part), "{part}");
+    }
+    assert_eq!(r.api.statements.taken().unwrap().len(), 2);
+    // the harness's 320 ms less the api's 300 ms request
+    let a = &r.api.accept;
+    assert!(close(a.request_mean_ms.unwrap(), 300.0));
+    assert!((a.minus_request_ms.unwrap() - 20.0).abs() < 0.5, "{a:?}");
+    // 500, 400 and 100 requests: the third replica's 10% is under 25%
+    let sp = r.api.spread.taken().unwrap();
+    assert!(close(sp.shares["10.0.0.9:9100"], 0.1));
+    assert!(close(sp.least.unwrap(), 0.25));
+    assert!(!sp.valid_for_q2);
+    assert!(sp.why_invalid.as_ref().unwrap().contains("10.0.0.9:9100"));
+    assert!(close(
+        r.api.backend_active_share.taken().unwrap()["api-def456-0"],
+        0.7
+    ));
+    let md = markdown::render(&r);
+    assert!(md.contains("**Invalid for Q2**"), "{md}");
+    assert!(md.contains(RESIDUAL_LABEL), "{md}");
+}
+
+#[test]
+fn the_spread_rule() {
+    let even = BTreeMap::from([
+        ("a".to_string(), 340.0),
+        ("b".to_string(), 330.0),
+        ("c".to_string(), 330.0),
+    ]);
+    assert!(spread(3, &even).valid_for_q2);
+    // a replica that took nothing is missing from the counters
+    let two = BTreeMap::from([("a".to_string(), 500.0), ("b".to_string(), 500.0)]);
+    assert!(!spread(3, &two).valid_for_q2);
+    // one replica: no rule
+    let one = BTreeMap::from([("a".to_string(), 1.0)]);
+    let s = spread(1, &one);
+    assert!(s.valid_for_q2 && s.least.is_none());
+}
+
+#[tokio::test]
+async fn the_read_store_over_the_run_and_the_consumers() {
+    let r = report().await;
+    let steps = r.readstore_over_run.taken().unwrap();
+    // the step without events is left out
+    assert_eq!(steps.len(), 2);
+    assert!(close(steps[0].event_mean_s.unwrap(), 0.01));
+    assert!(close(steps[1].event_mean_s.unwrap(), 0.03));
+    assert!(close(steps[0].mongo_calls_per_event.unwrap(), 3.0));
+    assert!(close(steps[0].document_bytes_mean.unwrap(), 8_000.0));
+    assert!(close(steps[1].document_bytes_mean.unwrap(), 40_000.0));
+    let cs = r.consumers.taken().unwrap();
+    let rs = cs.iter().find(|c| c.consumer == "readstore").unwrap();
+    assert!(close(rs.mongo_calls_per_event.unwrap(), 3.0));
+    assert!(close(rs.document_bytes_mean.unwrap(), 8_000.0));
+    let recon = cs.iter().find(|c| c.consumer == "recon").unwrap();
+    assert_eq!(recon.gauges["hptp_recon_reader_queue"], 12.0);
+    let gl = cs.iter().find(|c| c.consumer == "gl").unwrap();
+    assert!(close(stage(&gl.stages, "store").share.unwrap(), 0.2));
+    // the drain: rates over its 60 s
+    let rates = r.drain.rates.taken().unwrap();
+    let gl = rates.iter().find(|c| c.consumer == "gl").unwrap();
+    assert!(close(gl.per_s, 2000.0 / 60.0));
+    assert!(r.drain.stages.taken().is_some());
+}
+
+#[tokio::test]
+async fn the_database_harness_and_flame_parts() {
+    let r = report().await;
+    let w = r.db_waits.taken().unwrap();
+    let all = w
+        .iter()
+        .find(|g| g.name == "worker-abc123 (all workers)")
+        .unwrap();
+    assert_eq!(all.instance.as_deref(), Some("10.0.0.5:9100"));
+    assert_eq!(all.samples, 20);
+    let lock = all
+        .rows
+        .iter()
+        .find(|r| r.wait_event.as_deref() == Some("tuple"))
+        .unwrap();
+    assert!(close(lock.share, 0.2));
+    let one = w.iter().find(|g| g.name == "worker-abc123-1").unwrap();
+    assert_eq!(one.instance.as_deref(), Some("10.0.0.5:9100"));
+    assert_eq!(r.statements.taken().unwrap().len(), 3);
+    let p = r.slow_plans.taken().unwrap();
+    assert_eq!(p[0].depth_min, Some(1_000));
+    assert_eq!(r.containers.taken().unwrap()[0].name, "hptp-prof-api-1");
+    let f = r.flames.taken().unwrap();
+    assert_eq!(f[0].file.as_deref(), Some("flame-api-def456.svg"));
+    assert!(matches!(&f[1].outcome, flame::Outcome::Off(w) if w.starts_with("404")));
+}
+
+#[tokio::test]
+async fn with_prometheus_off_the_database_harness_and_observer_parts_stay() {
+    let r = build(
+        Sources { prom: &Down },
+        &run(),
+        &results("passed", Value::Null),
+    )
+    .await;
+    assert!(!r.prometheus.on);
+    assert!(matches!(&r.workers, Section::Off(w) if w.contains("Prometheus was off")));
+    assert!(r.api.stages.taken().is_none());
+    assert!(r.db_waits.taken().is_some());
+    assert!(r.statements.taken().is_some());
+    assert!(r.slow_plans.taken().is_some());
+    assert!(r.containers.taken().is_some());
+    assert!(r.legs.observer.taken().is_some());
+    assert!(r.harness.accept_mean_ms.is_some());
+    let md = markdown::render(&r);
+    assert!(
+        md.contains("**Prometheus was off** (connection refused)"),
+        "{md}"
+    );
+    for kept in [
+        "## Database waits",
+        "## Top statements",
+        "## Harness",
+        "### The observer's legs",
+    ] {
+        let at = md.find(kept).unwrap();
+        let first = md[at..].lines().skip(1).find(|l| !l.is_empty()).unwrap();
+        assert!(!first.starts_with("_Off"), "{kept}: {md}");
+    }
+    assert!(md.contains("- gl_complete at"), "{md}");
+}
+
+#[tokio::test]
+async fn a_failed_run_with_nothing_profiled_still_writes_the_report() {
+    let run = Run::new();
+    let results = json!({
+        "run_id": "failed-run",
+        "status": { "state": "failed", "started_at": "2027-01-01T09:59:00Z",
+                    "ended_at": "2027-01-01T10:00:00Z" },
+        "error": "the run's database setup: permission denied",
+        "drain": null,
+        "profile": { "taken": [], "off": ["auto_explain"] },
+    });
+    let r = build(Sources { prom: &Down }, &run, &results).await;
+    assert!(r.window.note.as_ref().unwrap().contains("never ran"));
+    let dir = std::env::temp_dir().join(format!("hptp-report-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(write(&dir, &r, &run.profiler()), Vec::<String>::new());
+    let md = std::fs::read_to_string(dir.join("profile.md")).unwrap();
+    assert!(
+        md.contains("State: failed (error: the run's database setup"),
+        "{md}"
+    );
+    let json: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("profile.json")).unwrap()).unwrap();
+    assert_eq!(json["run_id"], "failed-run");
+    // every section says why it is off; none is empty
+    for heading in md.split("\n## ").skip(1) {
+        let body: Vec<&str> = heading.lines().skip(1).filter(|l| !l.is_empty()).collect();
+        assert!(!body.is_empty(), "an empty section: {heading}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_files_are_written_with_the_flames_and_plans() {
+    let run = run();
+    let r = build(
+        Sources { prom: &canned() },
+        &run,
+        &results("passed", Value::Null),
+    )
+    .await;
+    let dir = std::env::temp_dir().join(format!("hptp-report-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(write(&dir, &r, &run.profiler()).is_empty());
+    for f in [
+        "profile.json",
+        "profile.md",
+        "flame-api-def456.svg",
+        "auto_explain.log",
+    ] {
+        assert!(dir.join(f).is_file(), "{f}");
+    }
+    assert_eq!(
+        std::fs::read(dir.join("flame-api-def456.svg")).unwrap(),
+        b"<svg/>"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

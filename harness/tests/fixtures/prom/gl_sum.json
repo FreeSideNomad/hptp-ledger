@@ -1,0 +1,17 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "stage": "store"
+    },
+    "value": [
+     1798797700,
+     "20"
+    ]
+   }
+  ]
+ }
+}

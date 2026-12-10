@@ -1,0 +1,24 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "matrix",
+  "result": [
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "stage": "lock_account"
+    },
+    "values": [
+     [
+      1798797610,
+      "3"
+     ],
+     [
+      1798797620,
+      "5"
+     ]
+    ]
+   }
+  ]
+ }
+}

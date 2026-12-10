@@ -1,0 +1,92 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "queue_wait",
+     "le": "600"
+    },
+    "value": [
+     1798797700,
+     "100"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "queue_wait",
+     "le": "3600"
+    },
+    "value": [
+     1798797700,
+     "300"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "queue_wait",
+     "le": "+Inf"
+    },
+    "value": [
+     1798797700,
+     "600"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "read",
+     "le": "0.01"
+    },
+    "value": [
+     1798797700,
+     "0"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "read",
+     "le": "0.05"
+    },
+    "value": [
+     1798797700,
+     "300"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "read",
+     "le": "0.1"
+    },
+    "value": [
+     1798797700,
+     "600"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "worker": "1",
+     "stage": "read",
+     "le": "+Inf"
+    },
+    "value": [
+     1798797700,
+     "600"
+    ]
+   }
+  ]
+ }
+}

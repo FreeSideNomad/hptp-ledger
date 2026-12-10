@@ -722,3 +722,44 @@ async fn hosts_maps_each_hostname_to_its_address() {
         ])
     );
 }
+
+/// Profiling plan, Task 13: the postgres log since the window's start, stamped by Docker.
+#[tokio::test]
+async fn the_postgres_log_is_read_since_the_windows_start() {
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[("postgres", "p1", &e)]);
+    let d = dir.deployed(&fake);
+    assert_eq!(d.postgres_log_since(1_798_797_600_000).await.unwrap(), "");
+    let calls = fake.calls();
+    let logs = calls
+        .iter()
+        .find(|(a, _)| a.first().map(String::as_str) == Some("logs"))
+        .expect("a docker logs call");
+    assert_eq!(
+        logs.0,
+        [
+            "logs",
+            "--timestamps",
+            "--since",
+            "2027-01-01T10:00:00Z",
+            "p1"
+        ]
+    );
+}
+
+/// Profiling plan, Task 13: a role's flame graph is asked of one of its containers at its
+/// metrics port; from the host none can be reached.
+#[tokio::test]
+async fn a_flame_graph_target_is_a_container_of_the_role() {
+    use harness::profiling::flame::Targets;
+    let dir = Dir::new();
+    let fake = replicas_fake(0);
+    let (host, base) = network(&dir, &fake).target("api").await.unwrap();
+    assert_eq!(
+        (host.as_str(), base.as_str()),
+        ("api1", "http://172.20.0.2:9100")
+    );
+    let err = dir.deployed(&fake).target("api").await.unwrap_err();
+    assert!(err.contains("host mode"), "{err}");
+}

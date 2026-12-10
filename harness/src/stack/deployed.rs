@@ -1048,6 +1048,55 @@ impl Deployed {
 
 /// `docker stats` of the project's running containers (profiling spec, "Container CPU and
 /// memory"): `docker compose ps -q`, then one `docker stats --no-stream`.
+impl Deployed {
+    /// The postgres container's log since `since_ms` (Unix ms), each line stamped by Docker
+    /// (`docker logs --timestamps`); its standard output and error together (PostgreSQL logs
+    /// to standard error).
+    pub async fn postgres_log_since(&self, since_ms: i64) -> Result<String, String> {
+        let id = self.container("postgres").await?;
+        let since = jiff::Timestamp::from_millisecond(since_ms)
+            .map_err(|e| format!("the window's start {since_ms}: {e}"))?;
+        let args = ["logs", "--timestamps", "--since", &since.to_string(), &id]
+            .map(String::from)
+            .to_vec();
+        let out = self
+            .runner
+            .run(args, vec![])
+            .await
+            .map_err(|e| format!("docker logs: {e}"))?;
+        if !out.success {
+            return Err(format!("docker logs {id}: {}", out.stderr.trim()));
+        }
+        Ok(format!("{}{}", out.stdout, out.stderr))
+    }
+}
+
+/// A role's flame graph target: one running container of its service, at its metrics port.
+/// From the host its address cannot be reached (the metrics ports are not published).
+impl crate::profiling::flame::Targets for Deployed {
+    fn target<'a>(&'a self, role: &'a str) -> BoxFuture<'a, Result<(String, String), String>> {
+        async move {
+            if self.reach == Reach::Host {
+                return Err(
+                    "host mode: the containers' metrics ports are not reachable from the host"
+                        .to_string(),
+                );
+            }
+            let (host, addr) = self
+                .hosts(&[role])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("no running {role} container"))?;
+            Ok((host, format!("http://{addr}:{METRICS_PORT}")))
+        }
+        .boxed()
+    }
+}
+
+/// The metrics listener's port in every ledger and consumer container (`METRICS_ADDR`).
+const METRICS_PORT: u16 = 9100;
+
 impl crate::profiling::sampler::StatsSource for Deployed {
     fn stats(
         &self,

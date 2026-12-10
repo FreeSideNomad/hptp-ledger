@@ -1,0 +1,35 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "instance": "10.0.0.7:9100"
+    },
+    "value": [
+     1798797700,
+     "500"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.8:9100"
+    },
+    "value": [
+     1798797700,
+     "400"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.9:9100"
+    },
+    "value": [
+     1798797700,
+     "100"
+    ]
+   }
+  ]
+ }
+}

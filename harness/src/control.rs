@@ -722,6 +722,8 @@ pub enum ControlError {
     NoRun(String),
     Ended,
     NotEnded,
+    /// No profile report: the run has not ended, or none was written.
+    NoReport(String),
     ResetActive,
     NotDeployed,
     Internal(String),
@@ -740,6 +742,7 @@ impl ControlError {
             ControlError::NoRun(_) => (404, "no_run"),
             ControlError::Ended => (409, "ended"),
             ControlError::NotEnded => (409, "not_ended"),
+            ControlError::NoReport(_) => (404, "no_report"),
             ControlError::ResetActive => (409, "reset_active"),
             ControlError::NotDeployed => (409, "not_deployed"),
             ControlError::Internal(_) => (500, "internal"),
@@ -761,6 +764,7 @@ impl ControlError {
             ControlError::NoRun(id) => format!("no run {id}"),
             ControlError::Ended => "the run has ended".into(),
             ControlError::NotEnded => "the run has not ended".into(),
+            ControlError::NoReport(why) => why.clone(),
             ControlError::ResetActive => "a stack reset is running".into(),
             ControlError::NotDeployed => "only the deployed stack can be reset".into(),
             ControlError::Internal(e) => e.clone(),
@@ -1055,7 +1059,7 @@ impl RunControl {
                 Ok(o) => o,
                 Err(e) => Err(format!("the run's task: {e}")),
             };
-            control.finish(&r, &profile, config, outcome);
+            control.finish(&r, &profile, config, outcome).await;
         });
         Ok(run)
     }
@@ -1072,8 +1076,9 @@ impl RunControl {
         id
     }
 
-    /// The run's results: criteria, figures and files; then it shows as ended.
-    fn finish(
+    /// The run's results: criteria, figures and files, and its profile report (written
+    /// whatever its end); then it shows as ended.
+    async fn finish(
         &self,
         run: &Run,
         profile: &Profile,
@@ -1190,6 +1195,16 @@ impl RunControl {
                 tracing::error!("run {}: writing {file}: {e}", status.run_id);
             }
         }
+        let prom = crate::profiling::prom::Http::new(&self.inner.prometheus);
+        let report = crate::profiling::report::build(
+            crate::profiling::report::Sources { prom: &prom },
+            run,
+            &results,
+        )
+        .await;
+        for e in crate::profiling::report::write(&dir, &report, &profiler) {
+            tracing::error!("run {}: writing {e}", status.run_id);
+        }
         run.end(state, criteria, results);
     }
 
@@ -1254,6 +1269,24 @@ impl RunControl {
             Found::Live(r) => r.results().ok_or(ControlError::NotEnded),
             Found::Past(v) => Ok(v),
         }
+    }
+
+    /// `GET /runs/{id}/profile`: the profile report, once the run has ended.
+    pub fn profile(&self, id: &str) -> Result<Value, ControlError> {
+        if let Found::Live(r) = self.find(id)? {
+            if !r.state().ended() {
+                return Err(ControlError::NoReport(format!(
+                    "run {id} has not ended: its profile report is written at its end"
+                )));
+            }
+        }
+        let path = self.inner.runs.join(id).join("profile.json");
+        if !path.is_file() {
+            return Err(ControlError::NoReport(format!(
+                "run {id} has no profile report"
+            )));
+        }
+        read_json(&path).map_err(ControlError::Internal)
     }
 
     /// The current run and the past runs under `runs/`, newest first.
@@ -1708,12 +1741,55 @@ async fn drive_profiled(
         Arc::new(profiling::sampler::Activity::new(url)),
         stack.clone(),
         &profiler,
-        open,
+        open.clone(),
     );
-    let dyn_stack: Arc<dyn Stack> = stack;
+    // the flame graphs, once the window opens
+    let (flames_stop, flames_stopped) = tokio::sync::watch::channel(false);
+    let flames = tokio::spawn(profiling::flame::run(
+        stack.clone(),
+        profile.profiling.cpu_roles.clone(),
+        profile.profiling.cpu_seconds,
+        open,
+        profiler.clone(),
+        flames_stopped,
+    ));
+    let dyn_stack: Arc<dyn Stack> = stack.clone();
     let driver = Driver::new(profile, dyn_stack.clone(), observer.clone(), Model::new());
-    let r = drive_sampled(&driver, run, dyn_stack, observer).await;
+    let r = drive_sampled(&driver, run.clone(), dyn_stack, observer.clone()).await;
+    let _ = flames_stop.send(true);
+    let _ = flames.await;
     samplers.stop(&profiler).await;
+    // the report's inputs from the stack, before the observer is dropped
+    profiler.set_legs(observer.legs());
+    match stack
+        .hosts(&[
+            "api",
+            "api-extra",
+            "worker",
+            "sweep",
+            "gl",
+            "readstore",
+            "archiver",
+            "recon",
+        ])
+        .await
+    {
+        Ok(h) => profiler.add_hosts(h),
+        Err(e) => profiler.note(format!(
+            "profile: the containers' hostnames were not read: {e}"
+        )),
+    }
+    if plan.extras {
+        let since = run
+            .measure()
+            .intake_windows()
+            .iter()
+            .map(|(_, from, _)| *from)
+            .min()
+            .unwrap_or_else(|| run.status().started_at.as_millisecond());
+        let log = stack.postgres_log_since(since).await;
+        profiler.set_plans(log.map(|text| profiling::plans::entries(&text)));
+    }
     profiling::end(plan, &db, &profiler).await;
     r
 }
@@ -1808,6 +1884,30 @@ mod tests {
             c["hptp_ledger"].as_str().is_some_and(|h| h.len() == 40),
             "{c}"
         );
+    }
+
+    /// `Snapshot.db_waits`: the sampler's last 30 s while its window is open, empty after.
+    #[test]
+    fn the_snapshot_carries_the_db_waits_of_the_last_30_s() {
+        use crate::profiling::sampler::WaitKey;
+        let run = Run::new();
+        assert_eq!(run.refresh_snapshot().db_waits, vec![]);
+        let key = |wait: Option<&str>| WaitKey {
+            name: "worker-h-1".into(),
+            state: Some("active".into()),
+            wait_event_type: wait.map(|_| "Lock".into()),
+            wait_event: wait.map(String::from),
+        };
+        let now = measure::now_ms();
+        run.profiler()
+            .waits
+            .record(now - 200, vec![key(Some("tuple"))]);
+        run.profiler().waits.record(now - 100, vec![key(None)]);
+        let w = run.refresh_snapshot().db_waits;
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().all(|d| d.name == "worker-h-1" && d.share == 0.5));
+        run.profiler().waits.close();
+        assert_eq!(run.refresh_snapshot().db_waits, vec![]);
     }
 
     #[test]

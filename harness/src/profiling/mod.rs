@@ -8,6 +8,7 @@
 //! its PostgreSQL has neither library and its ledger runs in-process, so `results.json` records
 //! every part off.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
@@ -19,6 +20,10 @@ use crate::control::Phase;
 use crate::profile::{Profile, Profiling, StackKind, Window};
 
 pub mod db;
+pub mod flame;
+pub mod plans;
+pub mod prom;
+pub mod report;
 pub mod sampler;
 
 /// `auto_explain`'s slow plans.
@@ -116,8 +121,9 @@ pub fn in_window(
     }
 }
 
-/// A run's profiling data: what was taken, the samplers, the top statements and notes. Kept
-/// on the run, so it outlives a run that fails.
+/// A run's profiling data: what was taken, the samplers, the top statements, the flame
+/// graphs, the observer's legs, the slow plans, the containers' hostnames and notes. Kept on
+/// the run, so it outlives a run that fails; the profile report reads it at the run's end.
 #[derive(Default)]
 pub struct Profiler {
     pub waits: Arc<sampler::WaitSampler>,
@@ -125,6 +131,14 @@ pub struct Profiler {
     parts: Mutex<Parts>,
     statements: Mutex<Vec<db::Statement>>,
     notes: Mutex<Vec<String>>,
+    flames: Mutex<Vec<flame::Flame>>,
+    /// The observer's legs, read before the observer is dropped; `None` when not kept.
+    legs: Mutex<Option<crate::observe::ObserverLegs>>,
+    /// `auto_explain`'s entries of the window, or why they were not read; `None`: not asked.
+    plans: Mutex<Option<Result<Vec<plans::Entry>, String>>>,
+    /// Hostname to network address of the ledger's and consumers' containers (`docker
+    /// inspect`), to join `application_name` with Prometheus's `instance`.
+    hosts: Mutex<BTreeMap<String, String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -174,6 +188,39 @@ impl Profiler {
 
     pub fn set_statements(&self, s: Vec<db::Statement>) {
         *lock(&self.statements) = s;
+    }
+
+    pub fn add_flame(&self, f: flame::Flame) {
+        lock(&self.flames).push(f);
+    }
+
+    pub fn flames(&self) -> Vec<flame::Flame> {
+        lock(&self.flames).clone()
+    }
+
+    pub fn set_legs(&self, legs: Option<crate::observe::ObserverLegs>) {
+        *lock(&self.legs) = legs;
+    }
+
+    pub fn legs(&self) -> Option<crate::observe::ObserverLegs> {
+        lock(&self.legs).clone()
+    }
+
+    pub fn set_plans(&self, p: Result<Vec<plans::Entry>, String>) {
+        *lock(&self.plans) = Some(p);
+    }
+
+    pub fn plans(&self) -> Option<Result<Vec<plans::Entry>, String>> {
+        lock(&self.plans).clone()
+    }
+
+    /// Adds hostname to address pairs (a later address for a hostname replaces the earlier).
+    pub fn add_hosts(&self, hosts: BTreeMap<String, String>) {
+        lock(&self.hosts).extend(hosts);
+    }
+
+    pub fn hosts(&self) -> BTreeMap<String, String> {
+        lock(&self.hosts).clone()
     }
 }
 

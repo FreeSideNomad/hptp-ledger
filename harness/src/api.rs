@@ -114,6 +114,7 @@ fn routes(control: RunControl) -> Router {
         .route("/runs/{id}/metrics/stream", get(stream))
         .route("/runs/{id}/findings", get(findings))
         .route("/runs/{id}/results", get(results))
+        .route("/runs/{id}/profile", get(profile))
         .route("/stack", get(stack))
         .route("/stack/reset", post(reset))
         .with_state(control)
@@ -433,6 +434,13 @@ async fn findings(State(c): State<RunControl>, Path(id): Path<String>) -> Respon
 
 async fn results(State(c): State<RunControl>, Path(id): Path<String>) -> Response {
     match c.results(&id) {
+        Ok(r) => ok(StatusCode::OK, r),
+        Err(e) => refuse(e),
+    }
+}
+
+async fn profile(State(c): State<RunControl>, Path(id): Path<String>) -> Response {
+    match c.profile(&id) {
         Ok(r) => ok(StatusCode::OK, r),
         Err(e) => refuse(e),
     }

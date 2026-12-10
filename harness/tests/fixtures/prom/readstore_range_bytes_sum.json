@@ -1,0 +1,21 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "matrix",
+  "result": [
+   {
+    "metric": {},
+    "values": [
+     [
+      1798797610,
+      "800000"
+     ],
+     [
+      1798797620,
+      "4000000"
+     ]
+    ]
+   }
+  ]
+ }
+}

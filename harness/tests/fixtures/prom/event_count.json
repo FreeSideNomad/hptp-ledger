@@ -1,0 +1,108 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "job": "gl",
+     "stage": "queue_wait"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "gl",
+     "stage": "ledger_to_kafka"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "gl",
+     "stage": "kafka_to_consumer"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "gl",
+     "stage": "receive_to_durable"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "gl",
+     "stage": "accept_to_applied"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "readstore",
+     "stage": "queue_wait"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "readstore",
+     "stage": "ledger_to_kafka"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "readstore",
+     "stage": "kafka_to_consumer"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "readstore",
+     "stage": "receive_to_durable"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   },
+   {
+    "metric": {
+     "job": "readstore",
+     "stage": "accept_to_applied"
+    },
+    "value": [
+     1798797700,
+     "1000"
+    ]
+   }
+  ]
+ }
+}

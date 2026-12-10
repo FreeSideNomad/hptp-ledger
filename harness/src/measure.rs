@@ -579,6 +579,24 @@ impl Measure {
             .map(|(t, _)| t * 1000)
     }
 
+    /// The full-volume days' intake windows, `(day, from_ms, to_ms)` (the profiled window).
+    pub fn intake_windows(&self) -> Vec<(Date, i64, i64)> {
+        self.lock().intake.clone()
+    }
+
+    /// The queue's depth each second it was sampled, by Unix second.
+    pub fn depth_per_s(&self) -> BTreeMap<i64, i64> {
+        self.lock().queue_series.clone()
+    }
+
+    /// The mean accept latency (the `202`, client side) over the run, in milliseconds; `None`
+    /// before the first.
+    pub fn accept_mean_ms(&self) -> Option<f64> {
+        let i = self.lock();
+        let h = i.accept.histogram();
+        (!h.is_empty()).then(|| h.mean() / 1000.0)
+    }
+
     /// The queue sampled at `at_ms`.
     pub fn queue(&self, at_ms: i64, q: Queue) {
         let mut i = self.lock();

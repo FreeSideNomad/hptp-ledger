@@ -1,0 +1,239 @@
+{
+ "status": "success",
+ "data": {
+  "resultType": "vector",
+  "result": [
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "read"
+    },
+    "value": [
+     1798797700,
+     "30"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "handle"
+    },
+    "value": [
+     1798797700,
+     "60"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "ack"
+    },
+    "value": [
+     1798797700,
+     "5"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "read_empty"
+    },
+    "value": [
+     1798797700,
+     "1"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "idle"
+    },
+    "value": [
+     1798797700,
+     "3.5"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "queue_wait"
+    },
+    "value": [
+     1798797700,
+     "4000"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "2",
+     "stage": "read"
+    },
+    "value": [
+     1798797700,
+     "20"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "2",
+     "stage": "handle"
+    },
+    "value": [
+     1798797700,
+     "50"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "2",
+     "stage": "ack"
+    },
+    "value": [
+     1798797700,
+     "5"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "2",
+     "stage": "idle"
+    },
+    "value": [
+     1798797700,
+     "22"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "2",
+     "stage": "queue_wait"
+    },
+    "value": [
+     1798797700,
+     "3000"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "begin"
+    },
+    "value": [
+     1798797700,
+     "2"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "lock_command"
+    },
+    "value": [
+     1798797700,
+     "5"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "outcome_lookup"
+    },
+    "value": [
+     1798797700,
+     "10"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "lock_account"
+    },
+    "value": [
+     1798797700,
+     "40"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "clock"
+    },
+    "value": [
+     1798797700,
+     "5"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "decide"
+    },
+    "value": [
+     1798797700,
+     "1"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "roll"
+    },
+    "value": [
+     1798797700,
+     "2"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "write"
+    },
+    "value": [
+     1798797700,
+     "30"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "stage": "commit"
+    },
+    "value": [
+     1798797700,
+     "7"
+    ]
+   }
+  ]
+ }
+}

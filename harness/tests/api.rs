@@ -36,6 +36,8 @@ struct Fake {
     /// The profile and worker shape the last run was given.
     given: Mutex<Option<(Profile, WorkerShape)>>,
     reset_gate: AtomicBool,
+    /// The run fails with an error once released.
+    fail: AtomicBool,
 }
 
 impl Fake {
@@ -47,6 +49,7 @@ impl Fake {
             release: AtomicBool::new(false),
             given: Mutex::new(None),
             reset_gate: AtomicBool::new(false),
+            fail: AtomicBool::new(false),
         })
     }
 }
@@ -93,6 +96,9 @@ impl Backend for Fake {
                         findings: vec![f],
                         ..Summary::default()
                     });
+                }
+                if self.release.load(Ordering::SeqCst) && self.fail.load(Ordering::SeqCst) {
+                    return Err("the stack went away".to_string());
                 }
                 if self.release.load(Ordering::SeqCst) {
                     run.set(RunState::Passed);
@@ -1287,4 +1293,48 @@ async fn a_local_run_refuses_the_api_settings_and_records_the_extras_off() {
     assert_eq!(r["profile"]["taken"], json!([]), "{r}");
     // the snapshot's database waits: none, the sampler never ran
     assert_eq!(r["snapshot"]["db_waits"], json!([]), "{r}");
+}
+
+/// Profiling plan, Task 13: `GET /runs/{id}/profile` is a 404 while the run runs, then the
+/// report's JSON; the report's files are in the run's folder (Prometheus off here).
+#[tokio::test]
+async fn the_profile_report_is_served_once_the_run_ends() {
+    let a = api(StackKind::Local);
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    let (s, v) = a.get(&format!("/runs/{id}/profile")).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_report"), "{v}");
+    a.fake.release.store(true, Ordering::SeqCst);
+    a.until(&id, "passed").await;
+    let (s, v) = a.get(&format!("/runs/{id}/profile")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["run_id"], id.as_str());
+    assert_eq!(v["prometheus"]["on"], false);
+    assert!(
+        v["workers"]["off"]
+            .as_str()
+            .unwrap()
+            .contains("Prometheus was off")
+    );
+    // also under /harness for the UI, and from the files once another run is current
+    let md = std::fs::read_to_string(a.runs.join(&id).join("profile.md")).unwrap();
+    assert!(md.contains("**Prometheus was off**"), "{md}");
+    let (s, _) = a.get("/runs/no-such-run/profile").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Profiling plan, Task 13: a run that fails with an error still writes its report.
+#[tokio::test]
+async fn a_failed_run_still_writes_its_profile_report() {
+    let a = api(StackKind::Local);
+    a.fake.fail.store(true, Ordering::SeqCst);
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    a.fake.release.store(true, Ordering::SeqCst);
+    a.until(&id, "failed").await;
+    let (s, v) = a.get(&format!("/runs/{id}/profile")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["error"], "the stack went away");
+    assert!(a.runs.join(&id).join("profile.md").is_file());
 }
