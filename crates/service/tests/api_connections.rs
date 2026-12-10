@@ -17,7 +17,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn api(url: &str, n: usize, prepared: bool) -> Api {
-    let dbs = service::db::apis(url, n).await.unwrap();
+    let mut dbs = Vec::new();
+    for i in 1..=n {
+        dbs.push(service::db::api_at(url, i).await.unwrap());
+    }
     Api::new(
         dbs,
         prepared,

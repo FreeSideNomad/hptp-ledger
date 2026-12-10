@@ -114,16 +114,6 @@ pub async fn api_at(url: &str, i: usize) -> Result<Client, Error> {
     connect_as(url, &api_name(i)).await
 }
 
-/// The api's `n` connections for submissions (`API_DB_CONNECTIONS`), named `api-<host>-1` to
-/// `api-<host>-<n>`.
-pub async fn apis(url: &str, n: usize) -> Result<Vec<Client>, Error> {
-    let mut dbs = Vec::with_capacity(n);
-    for i in 1..=n {
-        dbs.push(api_at(url, i).await?);
-    }
-    Ok(dbs)
-}
-
 /// The operator endpoints' connection.
 pub async fn operator(url: &str) -> Result<Client, Error> {
     let c = connect_as(url, OPERATOR_NAME).await?;

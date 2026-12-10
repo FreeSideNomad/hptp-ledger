@@ -11,6 +11,12 @@
 //! transactions (they run on the same connection), and a protocol-level prepared statement
 //! outlives a rolled-back transaction.
 //!
+//! A cached statement is a named server-side prepared statement, so PostgreSQL's plan caching
+//! applies to it: after 5 executions it may switch from a custom plan (planned for each call's
+//! parameters) to a generic one, if the generic plan's estimated cost is not much worse
+//! (`plan_cache_mode = auto`). With the cache off each statement runs once and is always
+//! planned for its parameters. A profile that compares the modes measures this too.
+//!
 //! `reliable-command`'s queries (`Queue::send`, `read`, `delete`, `hide`) are `&str` inside that
 //! crate and stay unprepared: caching them would need a change to the crate, which the
 //! profiling plan does not make. Their prepare round trips remain with the cache on.
