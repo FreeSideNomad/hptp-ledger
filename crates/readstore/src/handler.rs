@@ -10,7 +10,7 @@ use ledger::LedgerError;
 use ledger::repair::AccountSnapshot;
 use mongodb::bson::{Document, doc};
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -42,6 +42,63 @@ pub enum Outcome {
     Skipped,
 }
 
+/// One Kafka message, copied out of the consumer so that no borrowed message is held across a
+/// batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Msg {
+    pub key: String,
+    pub value: Vec<u8>,
+    /// The message's Kafka timestamp.
+    pub seen: Timestamp,
+    pub partition: i32,
+    pub offset: i64,
+}
+
+/// What [`Handler::handle_batch`] did: it handled `msgs[..handled]`, and `outcomes[i]` is what
+/// [`Handler::handle`] would have returned for `msgs[i]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub handled: usize,
+    pub outcomes: Vec<Outcome>,
+}
+
+/// The per-event repairs one batch makes before it stops: a worst-case repair takes about
+/// 101 s, and a batch must stay under `max.poll.interval.ms` (300 s).
+const BATCH_REPAIRS: u32 = 2;
+
+/// One account in a batch: its document as applied in memory, the `rev` it was read at, and
+/// what is pending since its last write.
+struct Held {
+    doc: AccountDoc,
+    rev_read: i64,
+    children: Vec<Child>,
+    /// The messages applied to `doc` since its last write, by index in the batch.
+    since: Vec<usize>,
+    applied: u64,
+    duplicates: u64,
+}
+
+impl Held {
+    fn new(doc: AccountDoc) -> Held {
+        Held {
+            rev_read: doc.rev,
+            doc,
+            children: Vec::new(),
+            since: Vec::new(),
+            applied: 0,
+            duplicates: 0,
+        }
+    }
+}
+
+/// Whether handling a message read the ledger: what the batch's repair limit counts.
+fn is_repair(o: Outcome) -> bool {
+    matches!(
+        o,
+        Outcome::Repaired { .. } | Outcome::Dropped | Outcome::Failed { reads: 1.. }
+    )
+}
+
 /// What the handler has done since it was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -64,6 +121,10 @@ pub struct Handler {
     /// A test hook: after a repair stores the account diverged, before it changes a posting.
     #[doc(hidden)]
     pub pause_after_mark: Option<Pause>,
+    /// A test hook: in a batch, after the children are written and before the first account
+    /// is committed.
+    #[doc(hidden)]
+    pub pause_before_accounts: Option<Pause>,
 }
 
 /// The hook of [`Handler::pause_after_read`].
@@ -107,6 +168,7 @@ impl Handler {
             counts: Counts::default(),
             pause_after_read: None,
             pause_after_mark: None,
+            pause_before_accounts: None,
         })
     }
 
@@ -524,6 +586,178 @@ impl Handler {
             p.resume.notified().await;
         }
         r
+    }
+
+    /// Handle a prefix of `msgs` (see [`Batch`]) with the decisions of [`Handler::handle`],
+    /// writing each account at most once: the accounts are loaded in one `find`, the messages
+    /// applied in memory, the children written (checked) in one command per collection, then
+    /// each changed account committed, fenced by `rev`, in ascending id.
+    ///
+    /// A repair, a malformed event, an unreadable body or a key that is not an account id goes
+    /// through `handle`, after that account's pending children and document are written; the
+    /// account then reloads at its next message. The call stops after the message that makes
+    /// its second repair. An account whose commit conflicts is redone through `handle`, from
+    /// its last write, and those outcomes replace the batch's.
+    pub async fn handle_batch(&mut self, msgs: &[Msg], now: Timestamp) -> Result<Batch, Error> {
+        let mut held = self.load(msgs).await?;
+        let mut outcomes = Vec::with_capacity(msgs.len());
+        let mut repairs = 0;
+        let mut handled = msgs.len();
+        for (i, m) in msgs.iter().enumerate() {
+            let Ok(account) = m.key.parse::<i64>() else {
+                // nothing of any account to flush
+                outcomes.push(self.handle(&m.key, &m.value, m.seen, now).await?);
+                continue;
+            };
+            let h = match held.entry(account) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let doc = self
+                        .store
+                        .account(account)
+                        .await?
+                        .unwrap_or_else(|| AccountDoc::new(account));
+                    v.insert(Held::new(doc))
+                }
+            };
+            if let Some(o) = self.step(h, i, m, now).await? {
+                outcomes.push(o);
+                continue;
+            }
+            // an exception: this account only is flushed, then handled per event and dropped
+            let mut h = held.remove(&account).expect("held");
+            self.store.put_children(&h.children).await?;
+            repairs += self.write(&mut h, msgs, &mut outcomes, now).await?;
+            if repairs >= BATCH_REPAIRS {
+                handled = i;
+                break;
+            }
+            let o = self.handle(&m.key, &m.value, m.seen, now).await?;
+            repairs += u32::from(is_repair(o));
+            outcomes.push(o);
+            if repairs >= BATCH_REPAIRS {
+                handled = i + 1;
+                break;
+            }
+        }
+        let children: Vec<Child> = held
+            .values_mut()
+            .flat_map(|h| std::mem::take(&mut h.children))
+            .collect();
+        self.store.put_children(&children).await?;
+        if let Some(p) = &self.pause_before_accounts {
+            p.reached.notify_one();
+            p.resume.notified().await;
+        }
+        for h in held.values_mut() {
+            self.write(h, msgs, &mut outcomes, now).await?;
+        }
+        Ok(Batch { handled, outcomes })
+    }
+
+    /// The batch's accounts, in one `find`; an account not stored yet is new, at `rev` 0.
+    async fn load(&self, msgs: &[Msg]) -> Result<BTreeMap<i64, Held>, Error> {
+        let ids: BTreeSet<i64> = msgs.iter().filter_map(|m| m.key.parse().ok()).collect();
+        let ids: Vec<i64> = ids.into_iter().collect();
+        let mut held: BTreeMap<i64, Held> = self
+            .store
+            .accounts(&ids)
+            .await?
+            .into_iter()
+            .map(|d| (d.id, Held::new(d)))
+            .collect();
+        for id in ids {
+            held.entry(id)
+                .or_insert_with(|| Held::new(AccountDoc::new(id)));
+        }
+        Ok(held)
+    }
+
+    /// Message `i` decided and applied in memory, as `pass` does; `None` for an exception,
+    /// which changes nothing.
+    async fn step(
+        &mut self,
+        h: &mut Held,
+        i: usize,
+        m: &Msg,
+        now: Timestamp,
+    ) -> Result<Option<Outcome>, Error> {
+        let e = match Event::parse(&m.value) {
+            Ok(e) if e.account_id == h.doc.id => e,
+            _ => return Ok(None),
+        };
+        let o = match h.doc.progress.decide(&e) {
+            Decision::Diverged(Why::StillDiverged) => {
+                if h.doc.progress.diverged.is_some_and(|d| d.due(now)) {
+                    return Ok(None);
+                }
+                h.doc.progress.saw(e.version);
+                Outcome::Failed { reads: 0 }
+            }
+            Decision::Duplicate => {
+                h.doc.progress.touch(e.version, m.seen);
+                h.duplicates += 1;
+                Outcome::Duplicate
+            }
+            Decision::DuplicateLearnHash => {
+                h.doc.progress.learn(&e, m.seen);
+                h.duplicates += 1;
+                Outcome::Duplicate
+            }
+            // a body the store cannot read changes nothing before it is found
+            Decision::Apply => match self.apply(&mut h.doc, &e, &m.value, m.seen).await? {
+                Ok(child) => {
+                    h.children.extend(child);
+                    h.applied += 1;
+                    Outcome::Applied
+                }
+                Err(_) => return Ok(None),
+            },
+            Decision::Diverged(_) => return Ok(None),
+        };
+        h.since.push(i);
+        Ok(Some(o))
+    }
+
+    /// Commit the held account if it changed; its children are already written. On success
+    /// its counts are added. On `Conflict` its messages since its last write are redone
+    /// through `handle`, in order, their outcomes replacing the batch's. The repairs the redo
+    /// made.
+    async fn write(
+        &mut self,
+        h: &mut Held,
+        msgs: &[Msg],
+        outcomes: &mut [Outcome],
+        now: Timestamp,
+    ) -> Result<u32, Error> {
+        if h.since.is_empty() {
+            return Ok(0);
+        }
+        match self.store.commit(&h.doc, h.rev_read).await {
+            Ok(()) => {
+                h.rev_read += 1;
+                h.doc.rev = h.rev_read;
+                h.since.clear();
+                self.counts.applied += std::mem::take(&mut h.applied);
+                self.counts.duplicates += std::mem::take(&mut h.duplicates);
+                Ok(0)
+            }
+            Err(Error::Conflict) => {
+                tracing::warn!(
+                    account = h.doc.id,
+                    "the account moved during the batch: its messages go through one at a time"
+                );
+                let mut repairs = 0;
+                for j in std::mem::take(&mut h.since) {
+                    let m = &msgs[j];
+                    let o = self.handle(&m.key, &m.value, m.seen, now).await?;
+                    repairs += u32::from(is_repair(o));
+                    outcomes[j] = o;
+                }
+                Ok(repairs)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Repair, with no trigger, every diverged account whose repair is due at `now`. A repair

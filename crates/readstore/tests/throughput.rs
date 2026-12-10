@@ -3,10 +3,10 @@
 //! `READSTORE_BENCH_ACCOUNTS` (1000), `READSTORE_BENCH_VERSIONS` (700), `READSTORE_BENCH_BATCH`
 //! (5000, `batch` path only), `READSTORE_BENCH_SEEN_STEP_SECS` (0: every event seen in the same
 //! moment, so nothing prunes) and `READSTORE_BENCH_PATH` (`event`: `Handler::handle` per event;
-//! `batch`: `Handler::handle_batch`, not built yet) shape the run.
+//! `batch`: `Handler::handle_batch` on `READSTORE_BENCH_BATCH` messages at a time) shape the run.
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
-use readstore::handler::Handler;
+use readstore::handler::{Handler, Msg};
 use readstore::store::ReadStore;
 use serde_json::json;
 use std::sync::Arc;
@@ -63,14 +63,12 @@ async fn handle_and_store_rate() {
     let batch = env("READSTORE_BENCH_BATCH", 5000) as usize;
     let step = SignedDuration::from_secs(env("READSTORE_BENCH_SEEN_STEP_SECS", 0) as i64);
     let path = std::env::var("READSTORE_BENCH_PATH").unwrap_or_else(|_| "event".into());
-    match path.as_str() {
-        "event" => {}
-        "batch" => {
-            let _ = batch;
-            panic!("READSTORE_BENCH_PATH=batch: not built yet (Handler::handle_batch)")
-        }
+    let batched = match path.as_str() {
+        "event" => false,
+        "batch" => true,
         other => panic!("READSTORE_BENCH_PATH must be event or batch, not {other}"),
-    }
+    };
+    assert!(batch >= 1, "READSTORE_BENCH_BATCH must be at least 1");
 
     let mongo = Mongo::default().with_tag("7.0").start().await.unwrap();
     let port = mongo.get_host_port_ipv4(27017).await.unwrap();
@@ -99,20 +97,43 @@ async fn handle_and_store_rate() {
     let total = (accounts * versions) as usize;
     let started = Instant::now();
     let mut window = Instant::now();
+    // the batch path's messages not handled yet, and the next offset
+    let mut pending: Vec<Msg> = Vec::new();
+    let mut offset = 0;
     println!("versions,events,window_ev_per_s,overall_ev_per_s");
     for v in 1..=versions {
         let seen = t0 + step * v as i32;
         let booked = first
             .checked_add(SignedDuration::from_hours(24 * (v / 10)))
             .unwrap();
+        let window_ends = v as usize % WINDOW == 0 || v == versions;
         for id in 1..=accounts {
             let bytes = event(id, v, booked, txn);
-            handler
-                .handle(&id.to_string(), &bytes, seen, seen)
-                .await
-                .unwrap();
+            if !batched {
+                handler
+                    .handle(&id.to_string(), &bytes, seen, seen)
+                    .await
+                    .unwrap();
+                continue;
+            }
+            pending.push(Msg {
+                key: id.to_string(),
+                value: bytes,
+                seen,
+                partition: 0,
+                offset,
+            });
+            offset += 1;
+            // full batches as they fill; at a window's end, the rest too
+            let last = id == accounts && window_ends;
+            while pending.len() >= batch || (last && !pending.is_empty()) {
+                let n = pending.len().min(batch);
+                let b = handler.handle_batch(&pending[..n], seen).await.unwrap();
+                assert!(b.handled > 0, "a batch handled nothing");
+                pending.drain(..b.handled);
+            }
         }
-        if v as usize % WINDOW == 0 || v == versions {
+        if window_ends {
             let in_window = if v as usize % WINDOW == 0 {
                 WINDOW
             } else {

@@ -306,6 +306,22 @@ impl ReadStore {
         Ok(self.accounts.find_one(doc! { "_id": id }).await?)
     }
 
+    /// The stored accounts among `ids`, in one `find`.
+    pub async fn accounts(&self, ids: &[i64]) -> Result<Vec<AccountDoc>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cursor = self
+            .accounts
+            .find(doc! { "_id": { "$in": ids.to_vec() } })
+            .await?;
+        let mut out = Vec::new();
+        while cursor.advance().await? {
+            out.push(cursor.deserialize_current()?);
+        }
+        Ok(out)
+    }
+
     /// Write `doc` with `rev = rev_read + 1` if the stored account still has `rev_read` (0: not
     /// stored yet). `Conflict` if another writer moved it.
     pub async fn commit(&self, doc: &AccountDoc, rev_read: i64) -> Result<(), Error> {
