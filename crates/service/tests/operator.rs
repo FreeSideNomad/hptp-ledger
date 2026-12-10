@@ -243,14 +243,16 @@ async fn a_roll_on_a_held_account_answers_busy() {
 async fn a_roll_on_a_lost_connection_answers_500() {
     let db = support::start().await;
     let app = ops(&db.url, v2()).await;
-    db.client
+    let killed = db
+        .client
         .execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-             WHERE application_name = 'hptp-ledger operator'",
+             WHERE application_name = 'operator'",
             &[],
         )
         .await
         .unwrap();
+    assert!(killed >= 1, "no operator connection to kill");
     let (status, _) = call(&app, "POST", "/accounts/1/roll", Some(TOKEN)).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }

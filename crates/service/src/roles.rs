@@ -68,9 +68,13 @@ pub async fn worker(
     let live = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
     for n in 1..=cfg.workers {
+        let counted = Arc::new(workers::Counted::new(handler.clone(), n));
+        let cell = counted.cell();
         tasks.spawn(workers::supervise(
             cfg.database_url.clone(),
-            Arc::new(workers::Counted::new(handler.clone(), n)),
+            counted,
+            n,
+            cell,
             cfg.lease.worker_config(),
             stopped.clone(),
             live.clone(),

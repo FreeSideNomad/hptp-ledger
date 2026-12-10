@@ -53,5 +53,6 @@ parquet = { version = "59", default-features = false, features = ["arrow", "zstd
 rand_chacha = "0.9"
 toml = "0.8"
 metrics = "0.24"
+libc = "0.2"
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
 hdrhistogram = "7.5"

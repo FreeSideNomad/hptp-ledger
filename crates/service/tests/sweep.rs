@@ -264,14 +264,16 @@ async fn a_lost_connection_ends_the_pass() {
     let pass =
         tokio::spawn(async move { sweep::pass(&mut sweeper, &v2(), SIM, PAGE, &running()).await });
     eventually(|| support::event(&db.client, "day_closed", |_| true)).await;
-    db.client
+    let killed = db
+        .client
         .execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-             WHERE application_name = 'hptp-ledger sweep'",
+             WHERE application_name = 'sweep'",
             &[],
         )
         .await
         .unwrap();
+    assert!(killed >= 1, "no sweep connection to kill");
     let ended = tokio::time::timeout(Duration::from_secs(3), pass).await;
     assert!(matches!(ended, Ok(Ok(Err(_)))), "{ended:?}");
     let due: i64 = db

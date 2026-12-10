@@ -114,12 +114,73 @@ async fn metrics_count_requests_workers_and_rolls() {
         "{text}"
     );
 
+    // the outer stages per worker (`read` once per handled command, read after `run_once`
+    // returns, so a moment after the count), the inner stages per process (no `worker` label)
+    let text = eventually(|| async {
+        let t = scrape(&http, &metrics).await;
+        let read = sum(&t, "hptp_worker_stage_seconds_count", "stage=\"read\"");
+        (read >= 10.0).then_some(t)
+    })
+    .await;
+    let read = |w: &str| {
+        sum(
+            &text,
+            "hptp_worker_stage_seconds_count",
+            &format!("{{worker=\"{w}\",stage=\"read\"}}"),
+        )
+    };
+    assert!(read("1") + read("2") >= 10.0, "{text}");
+    assert!(
+        text.contains("# TYPE hptp_worker_stage_seconds histogram"),
+        "{text}"
+    );
+    for stage in [
+        "begin",
+        "lock_command",
+        "outcome_lookup",
+        "lock_account",
+        "clock",
+        "decide",
+        "write",
+        "commit",
+    ] {
+        let n = sum(
+            &text,
+            "hptp_worker_stage_seconds_count",
+            &format!("{{stage=\"{stage}\"}}"),
+        );
+        let want = if stage == "lock_account" { 9.0 } else { 10.0 };
+        assert!(n >= want, "{stage}: {n}\n{text}");
+    }
+    let host = service::db::host();
+    let names: Vec<String> = db
+        .client
+        .query(
+            "SELECT DISTINCT application_name FROM pg_stat_activity
+             WHERE application_name LIKE 'worker-%' ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        names,
+        [format!("worker-{host}-1"), format!("worker-{host}-2")],
+        "{names:?}"
+    );
+
     // the first command after midnight rolls the day
     at(&db.client, "2027-01-02T01:00").await;
     assert_eq!(deposit("2027-01-02").await.unwrap().status(), 202);
     eventually(|| event(&db.client, "day_closed", |e| e["account_id"] == id)).await;
     let t = scrape(&http, &metrics).await;
     assert!(sum(&t, "hptp_rolls_total", "by=\"command\"") >= 1.0, "{t}");
+    assert!(
+        sum(&t, "hptp_worker_stage_seconds_count", "{stage=\"roll\"}") >= 1.0,
+        "{t}"
+    );
 
     // the next midnight, with no command: the sweep rolls it
     at(&db.client, "2027-01-03T01:00").await;

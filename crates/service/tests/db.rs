@@ -83,7 +83,7 @@ async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
     let pg = support::start().await;
     assert_eq!(db::IDLE_IN_TRANSACTION_TIMEOUT, "20s");
     // the setting, and the server default on the submissions connection
-    assert_eq!(setting(&db::worker(&pg.url).await.unwrap()).await, "20s");
+    assert_eq!(setting(&db::worker(&pg.url, 1).await.unwrap()).await, "20s");
     assert_eq!(setting(&db::sweep(&pg.url).await.unwrap()).await, "20s");
     assert_eq!(setting(&db::operator(&pg.url).await.unwrap()).await, "20s");
     assert_eq!(setting(&db::api(&pg.url).await.unwrap()).await, "0");
@@ -111,7 +111,7 @@ async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
             let url = url.clone();
             tokio::spawn(async move {
                 let c = match role {
-                    "worker" => db::worker(&url).await.unwrap(),
+                    "worker" => db::worker(&url, 1).await.unwrap(),
                     "sweep" => db::sweep(&url).await.unwrap(),
                     _ => db::operator(&url).await.unwrap(),
                 };
@@ -119,7 +119,11 @@ async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
                 c.query("SELECT id FROM account WHERE id = $1 FOR UPDATE", &[&id])
                     .await
                     .unwrap();
-                let name = format!("hptp-ledger {role}");
+                let name = match role {
+                    "worker" => db::worker_name(1),
+                    "sweep" => db::SWEEP_NAME.to_string(),
+                    _ => db::OPERATOR_NAME.to_string(),
+                };
                 let watcher = ledger::db::connect(&url).await.unwrap();
                 let started = Instant::now();
                 loop {

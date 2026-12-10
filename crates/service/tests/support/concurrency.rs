@@ -254,7 +254,7 @@ pub async fn unlock_command(c: &Client, txn_id: Uuid) {
     assert!(released, "the test held {txn_id}'s command lock");
 }
 
-/// The pid of the backend named `application` that waits on an advisory lock `holder` holds
+/// The pid of the backend whose name matches `application` (a `LIKE` pattern) that waits on an advisory lock `holder` holds
 /// (`pg_locks`: `locktype = 'advisory'`, not granted), within 30 s.
 pub async fn waits_on_advisory(c: &Client, application: &str, holder: i32) -> i32 {
     within(
@@ -264,7 +264,7 @@ pub async fn waits_on_advisory(c: &Client, application: &str, holder: i32) -> i3
             c.query_opt(
                 "SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
                  WHERE l.locktype = 'advisory' AND NOT l.granted
-                   AND a.application_name = $1 AND $2 = ANY(pg_blocking_pids(l.pid))
+                   AND a.application_name LIKE $1 AND $2 = ANY(pg_blocking_pids(l.pid))
                  LIMIT 1",
                 &[&application, &holder],
             )

@@ -26,6 +26,8 @@ axum.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 telemetry.workspace = true
+stages.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 rust_decimal.workspace = true

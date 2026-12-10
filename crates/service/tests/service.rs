@@ -48,12 +48,13 @@ async fn start(url: &str) -> Running {
     }
 }
 
-/// Kill the connections named `name`; how many there were.
+/// Kill the connections whose names match one of `names` (`LIKE` patterns); how many there
+/// were.
 async fn kill(c: &tokio_postgres::Client, names: &[&str]) -> i64 {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     c.query_one(
         "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
-         WHERE application_name = ANY($1)",
+         WHERE application_name LIKE ANY($1)",
         &[&names],
     )
     .await
@@ -105,10 +106,7 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
     // the workers' and the sweep's connections are killed (between commands): they reconnect
     // and go on
     eventually(|| async { (queued(&db.client).await == 0).then_some(()) }).await;
-    assert_eq!(
-        kill(&db.client, &["hptp-ledger worker", "hptp-ledger sweep"]).await,
-        3
-    );
+    assert_eq!(kill(&db.client, &["worker-%", "sweep"]).await, 3);
     assert_eq!(deposit("20.00").await.unwrap().status(), 202);
     eventually(|| event(&db.client, "deposited", |e| e["amount"] == "20.00")).await;
 
@@ -163,9 +161,12 @@ async fn losing_an_api_connection_ends_the_process() {
     at(&db.client, "2027-01-01T09:00").await;
     let http = reqwest::Client::new();
     for (name, lost) in [
-        ("hptp-ledger api", "the API's database connection was lost"),
         (
-            "hptp-ledger operator",
+            service::db::api_name(1),
+            "the API's database connection was lost",
+        ),
+        (
+            service::db::OPERATOR_NAME.to_string(),
             "the operator database connection was lost",
         ),
     ] {
@@ -180,7 +181,7 @@ async fn losing_an_api_connection_ends_the_process() {
             (r.status() == 200).then_some(())
         })
         .await;
-        assert_eq!(kill(&db.client, &[name]).await, 1);
+        assert_eq!(kill(&db.client, &[name.as_str()]).await, 1);
         let done = tokio::time::timeout(Duration::from_secs(10), service).await;
         assert_eq!(done.unwrap().unwrap(), Err(lost.to_string()));
     }

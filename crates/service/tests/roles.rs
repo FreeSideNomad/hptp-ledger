@@ -233,7 +233,7 @@ async fn worker_health_counts_connections() {
     let killed: i64 = admin
         .query_one(
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
-             WHERE application_name = 'hptp-ledger worker'",
+             WHERE application_name LIKE 'worker-%'",
             &[],
         )
         .await
@@ -420,10 +420,12 @@ fn spawn_workers<H: Handler + 'static>(
     let (stop, stopped) = watch::channel(false);
     let live = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
-    for _ in 0..n {
+    for i in 1..=n {
         tasks.spawn(service::workers::supervise(
             db.url.clone(),
             handler.clone(),
+            i,
+            service::workers::Cell::default(),
             cfg.clone(),
             stopped.clone(),
             live.clone(),
@@ -505,7 +507,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<T>>,
 {
-    let a = waits_on_advisory(c, "hptp-ledger worker", h.advisory_pid).await;
+    let a = waits_on_advisory(c, "worker-%", h.advisory_pid).await;
     tokio::time::sleep(ADVISORY_HOLD).await;
     let releasing = Instant::now();
     unlock_command(&h.advisory, h.d1.0).await;
@@ -677,7 +679,7 @@ async fn a_worker_process_killed_mid_command() {
     let c = &db.client;
 
     let mut first = worker_process(&db, 1);
-    let k = waits_on_advisory(c, "hptp-ledger worker", h.advisory_pid).await;
+    let k = waits_on_advisory(c, "worker-%", h.advisory_pid).await;
     // when the lease ends, in the database's clock (seconds since the epoch)
     let lease_end: f64 = c
         .query_one(
@@ -880,7 +882,7 @@ async fn two_api_replicas() {
 
     // parked before the processes start: Y's deposit, run by a worker with the broken product
     let (q, _) = deposit(c, y, Decimal::new(1000, 2), today).await;
-    let mut w = service::db::worker(&db.url).await.unwrap();
+    let mut w = service::db::worker(&db.url, 1).await.unwrap();
     let ran = worker::run_once(
         &mut w,
         &intake::db::queue(),
@@ -951,7 +953,7 @@ async fn two_api_replicas() {
     let advisory_pid = backend_pid(&advisory).await;
     lock_command(&advisory, q).await;
     let first = tokio::spawn(cancel(http.clone(), oa.clone(), id));
-    let pa = waits_on_advisory(c, "hptp-ledger operator", advisory_pid).await;
+    let pa = waits_on_advisory(c, "operator", advisory_pid).await;
     let second = tokio::spawn(cancel(http.clone(), ob.clone(), id));
     within(
         Duration::from_secs(30),
@@ -959,7 +961,7 @@ async fn two_api_replicas() {
         || async move {
             c.query_opt(
                 "SELECT pid FROM pg_stat_activity
-                 WHERE application_name = 'hptp-ledger operator' AND $1 = ANY(pg_blocking_pids(pid))",
+                 WHERE application_name = 'operator' AND $1 = ANY(pg_blocking_pids(pid))",
                 &[&pa],
             )
             .await

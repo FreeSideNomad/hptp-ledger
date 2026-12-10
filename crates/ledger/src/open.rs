@@ -1,6 +1,7 @@
 //! Transits and account opening.
 use crate::clock::{self, Clock};
 use crate::events::AccountEvents;
+use crate::laps::Laps;
 use crate::store::{self, AccountUpdate, Stamps};
 use crate::{LedgerError, dayend};
 use jiff::civil::Date;
@@ -38,7 +39,10 @@ pub struct Opened {
 }
 
 /// Open an account in a transit, idempotently by `txn_id`. Its first day is the clock's date in
-/// the transit's time zone. `stamps` go on every event it writes.
+/// the transit's time zone. `stamps` go on every event it writes. Its steps are timed as the
+/// worker's inner stages: `begin`, `lock_command`, `outcome_lookup`, `clock` (the transit's
+/// time zone and the clock), `decide` (the new account's id and the engine), `write`, `commit`;
+/// there is no account to lock, no history and no roll.
 pub async fn open_account(
     c: &mut Client,
     rt: &AccountTypeRuntime,
@@ -46,10 +50,15 @@ pub async fn open_account(
     cmd: &OpenAccount,
     stamps: Stamps,
 ) -> Result<Opened, LedgerError> {
+    let mut laps = Laps::start();
     let tx = c.transaction().await?;
+    laps.lap("begin");
     store::lock_command(&tx, cmd.txn_id).await?;
+    laps.lap("lock_command");
     let command = serde_json::to_value(cmd)?;
-    if let Some((stored, outcome)) = store::outcome(&tx, cmd.txn_id).await? {
+    let stored = store::outcome(&tx, cmd.txn_id).await?;
+    laps.lap("outcome_lookup");
+    if let Some((stored, outcome)) = stored {
         if stored != command {
             return Err(LedgerError::Conflict(format!(
                 "{} was a different command",
@@ -63,6 +72,7 @@ pub async fn open_account(
         .ok_or_else(|| LedgerError::NotFound(format!("transit {}", cmd.transit_id)))?;
     let now = clock::now(&tx, clock).await?;
     let opened_on = clock::date_in(now, &time_zone)?;
+    laps.lap("clock");
     let account_id: i64 = tx
         .query_one("SELECT nextval('account_id_seq')", &[])
         .await?
@@ -81,6 +91,7 @@ pub async fn open_account(
     let mut ev = AccountEvents::new(account_id, cmd.transit_id, 0, None, now);
     ev.account_opened(&product.name, product.version, opened_on, cmd.txn_id);
     ev.postings(product, opened_on, None, &postings)?;
+    laps.lap("decide");
     tx.execute(
         "INSERT INTO account (id, transit_id, product, product_version, opened_on, open_day, engine_state, version)
          VALUES ($1, $2, $3, $4, $5::text::date, $5::text::date, $6, 0)",
@@ -109,6 +120,8 @@ pub async fn open_account(
         opened_on,
     };
     store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&opened)?).await?;
+    laps.lap("write");
     tx.commit().await?;
+    laps.lap("commit");
     Ok(opened)
 }

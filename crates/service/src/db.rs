@@ -66,14 +66,52 @@ pub async fn connect_as(url: &str, name: &str) -> Result<Client, Error> {
     Ok(ledger::db::connect_with(&settings(url, name)?).await?)
 }
 
+/// This host's name in `application_name`s: `HOSTNAME` (a container's), else the system's
+/// host name; `unknown` if neither is known.
+pub fn host() -> String {
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; on success it holds a NUL-terminated name
+    // (or fills the buffer, which the search below handles).
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        if let Ok(h) = std::str::from_utf8(&buf[..len]) {
+            if !h.is_empty() {
+                return h.to_string();
+            }
+        }
+    }
+    "unknown".into()
+}
+
+/// The `application_name` of worker `n` (1 for the first) on this host: `worker-<host>-<n>`.
+pub fn worker_name(n: usize) -> String {
+    format!("worker-{}-{n}", host())
+}
+
+/// The `application_name` of the api's connection `i` (1 for the first): `api-<host>-<i>`.
+pub fn api_name(i: usize) -> String {
+    format!("api-{}-{i}", host())
+}
+
+/// The sweep's `application_name`.
+pub const SWEEP_NAME: &str = "sweep";
+/// The operator connection's `application_name`.
+pub const OPERATOR_NAME: &str = "operator";
+
 /// The connection submissions share.
 pub async fn api(url: &str) -> Result<Client, Error> {
-    connect_as(url, "hptp-ledger api").await
+    connect_as(url, &api_name(1)).await
 }
 
 /// The operator endpoints' connection.
 pub async fn operator(url: &str) -> Result<Client, Error> {
-    let c = connect_as(url, "hptp-ledger operator").await?;
+    let c = connect_as(url, OPERATOR_NAME).await?;
     c.batch_execute(&format!(
         "SET statement_timeout = '{OPERATOR_STATEMENT_TIMEOUT}'; \
          SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
@@ -84,7 +122,7 @@ pub async fn operator(url: &str) -> Result<Client, Error> {
 
 /// The sweep's connection.
 pub async fn sweep(url: &str) -> Result<Client, Error> {
-    let c = connect_as(url, "hptp-ledger sweep").await?;
+    let c = connect_as(url, SWEEP_NAME).await?;
     c.batch_execute(&format!(
         "SET lock_timeout = '{SWEEP_LOCK_TIMEOUT}'; SET statement_timeout = '{SWEEP_STATEMENT_TIMEOUT}'; \
          SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
@@ -93,10 +131,10 @@ pub async fn sweep(url: &str) -> Result<Client, Error> {
     Ok(c)
 }
 
-/// An intake worker's connection; `reliable_command::worker::run` sets its
-/// `statement_timeout`. It sets the idle-in-transaction timeout here.
-pub async fn worker(url: &str) -> Result<Client, Error> {
-    let c = connect_as(url, "hptp-ledger worker").await?;
+/// Intake worker `n`'s connection (named [`worker_name`]); the worker's loop
+/// (`workers::run`) sets its `statement_timeout`. It sets the idle-in-transaction timeout here.
+pub async fn worker(url: &str, n: usize) -> Result<Client, Error> {
+    let c = connect_as(url, &worker_name(n)).await?;
     c.batch_execute(&format!(
         "SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
     ))

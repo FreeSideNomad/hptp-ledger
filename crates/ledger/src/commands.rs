@@ -3,6 +3,7 @@ use crate::LedgerError;
 use crate::clock::{self, Clock};
 use crate::dayend::{self, Announcer, Rolled};
 use crate::events::AccountEvents;
+use crate::laps::Laps;
 use crate::store::{self, AccountRow, AccountUpdate, Stamps};
 use jiff::civil::Date;
 use rust_decimal::Decimal;
@@ -187,7 +188,9 @@ pub async fn cancel(
 }
 
 /// Post a deposit or withdrawal, idempotently by `txn_id`. `stamps` go on every event it
-/// writes.
+/// writes. Its steps are timed as the worker's inner stages (`begin`, `lock_command`,
+/// `outcome_lookup`, `lock_account`, `clock`, `history` when back-valued, `decide`, `roll` when
+/// it rolls days, `write`, `commit`); a command decided before stops after `outcome_lookup`.
 pub async fn post(
     c: &mut Client,
     rt: &AccountTypeRuntime,
@@ -195,10 +198,15 @@ pub async fn post(
     cmd: &Posting,
     stamps: Stamps,
 ) -> Result<Outcome, LedgerError> {
+    let mut laps = Laps::start();
     let tx = c.transaction().await?;
+    laps.lap("begin");
     store::lock_command(&tx, cmd.txn_id).await?;
+    laps.lap("lock_command");
     let command = canonical(cmd);
-    if let Some((stored, outcome)) = store::outcome(&tx, cmd.txn_id).await? {
+    let stored = store::outcome(&tx, cmd.txn_id).await?;
+    laps.lap("outcome_lookup");
+    if let Some((stored, outcome)) = stored {
         if stored != command {
             return Err(LedgerError::Conflict(format!(
                 "{} was a different command",
@@ -210,11 +218,15 @@ pub async fn post(
     let row = store::lock_account(&tx, cmd.account_id)
         .await?
         .ok_or_else(|| LedgerError::NotFound(format!("account {}", cmd.account_id)))?;
+    laps.lap("lock_account");
     let now = clock::now(&tx, clock).await?;
     let business = clock::business_date(clock::date_in(now, &row.time_zone)?, row.open_day);
+    laps.lap("clock");
     let value_date = cmd.value_date;
     let history = if value_date < business && value_date >= row.opened_on {
-        store::history(&tx, row.id, value_date).await?
+        let h = store::history(&tx, row.id, value_date).await?;
+        laps.lap("history");
+        h
     } else {
         Vec::new()
     };
@@ -227,8 +239,12 @@ pub async fn post(
         row.last_hash.clone(),
         now,
     );
+    laps.lap("decide");
     let rolled_days = d.rolled.days.len();
-    dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
+    if rolled_days > 0 {
+        dayend::book(&tx, rt, &mut ev, row.id, &d.rolled.days).await?;
+        laps.lap("roll");
+    }
     if let Some(a) = d.announce {
         let reason = d.rolled.reason.as_deref().unwrap_or("unknown");
         ev.day_end_failed(business, a.day, a.since, reason);
@@ -272,7 +288,9 @@ pub async fn post(
     if !matches!(outcome, Outcome::UnderRepair { .. }) {
         store::record_outcome(&tx, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
     }
+    laps.lap("write");
     tx.commit().await?;
+    laps.lap("commit");
     dayend::count_rolled_days(rolled_days, dayend::RolledBy::Command);
     Ok(outcome)
 }
