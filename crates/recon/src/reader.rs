@@ -1,5 +1,6 @@
 //! The one task that reads the ledger (contract 3, "Load"): one read at a time, repairs first,
 //! while the runner keeps reading Kafka.
+use crate::profile::{self, Depth};
 use jiff::civil::Date;
 use ledger::LedgerError;
 use ledger::repair::AccountSnapshot;
@@ -9,6 +10,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 use tokio_postgres::Client;
 use transaction_rules::AccountType;
+
+/// The `application_name` of the reader's connection, recon's only one to the ledger (the
+/// profiling spec's list).
+pub const APPLICATION_NAME: &str = "recon-reader";
+
+/// The settings of the reader's connection to `url`, named [`APPLICATION_NAME`].
+pub fn connection(url: &str) -> Result<tokio_postgres::Config, tokio_postgres::Error> {
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config.application_name(APPLICATION_NAME);
+    Ok(config)
+}
 
 /// Why an account is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,8 +58,13 @@ pub struct Answer {
     pub result: Result<Option<AccountSnapshot>, String>,
 }
 
-/// Start the reader on `repair_url` (the read-only role).
-pub fn spawn(repair_url: String) -> (UnboundedSender<Read>, UnboundedReceiver<Answer>) {
+/// Start the reader on `repair_url` (the read-only role). `depth` counts the reads sent and
+/// not yet taken: the runner raises it for each it sends, the reader lowers it for each it
+/// takes.
+pub fn spawn(
+    repair_url: String,
+    depth: Depth,
+) -> (UnboundedSender<Read>, UnboundedReceiver<Answer>) {
     let (tx, mut rx) = unbounded_channel::<Read>();
     let (atx, arx) = unbounded_channel();
     tokio::spawn(async move {
@@ -78,7 +95,10 @@ pub fn spawn(repair_url: String) -> (UnboundedSender<Read>, UnboundedReceiver<An
                 }
                 continue;
             };
+            depth.down();
+            let started = std::time::Instant::now();
             let result = read_once(&repair_url, &mut client, &read).await;
+            profile::stage("ledger_read", started.elapsed());
             if atx.send(Answer { read, result }).is_err() {
                 return;
             }
@@ -110,7 +130,11 @@ async fn read_once(
     let mut pause = Duration::from_millis(100);
     loop {
         if client.as_ref().is_none_or(|c| c.is_closed()) {
-            match ledger::db::connect(url).await {
+            let connected = match connection(url) {
+                Ok(config) => ledger::db::connect_with(&config).await,
+                Err(e) => Err(e),
+            };
+            match connected {
                 Ok(c) => *client = Some(c),
                 Err(e) => {
                     tracing::warn!("ledger connection: {e}");

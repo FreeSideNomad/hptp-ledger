@@ -73,6 +73,7 @@ impl Store {
     ) -> Result<Vec<String>, ReconError> {
         let mut differ = Vec::new();
         for (path, text) in objects {
+            let started = std::time::Instant::now();
             let location = Path::from(path.as_str());
             let opts = PutOptions {
                 mode: PutMode::Create,
@@ -100,6 +101,7 @@ impl Store {
                 }
                 Err(e) => return Err(store_err(e)),
             }
+            crate::profile::stage("write", started.elapsed());
         }
         Ok(differ)
     }

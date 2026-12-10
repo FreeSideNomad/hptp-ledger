@@ -2,6 +2,7 @@
 //! days confirmed against every partition's mark, and the state and outputs to S3.
 use crate::check::{Checker, Ours, Source};
 use crate::error::ReconError;
+use crate::profile::{self, Depth, Pending};
 use crate::reader::{self, Answer, Purpose, Read};
 use crate::state::{LedgerRead, Recon, Resumed};
 use crate::store::{Checkpoint, Store};
@@ -14,7 +15,7 @@ use rdkafka::message::Message;
 use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use transaction_rules::AccountType;
@@ -59,6 +60,8 @@ struct DayRead {
     /// read was sent.
     requested: Option<BTreeMap<i64, i64>>,
     reads: BTreeMap<i64, LedgerRead>,
+    /// When the day became ready (its `day` stage starts here).
+    ready_at: Instant,
 }
 
 pub struct Runner {
@@ -88,6 +91,10 @@ pub struct Runner {
     pub repairs: u64,
     pub handled: u64,
     pub written: Vec<String>,
+    /// The reads sent to the reader and not yet taken.
+    depth: Depth,
+    /// The events and days the next settle makes durable.
+    pending: Pending,
 }
 
 fn kafka_err(e: impl std::fmt::Display) -> ReconError {
@@ -141,7 +148,8 @@ impl Runner {
                 .map_err(kafka_err)?;
         }
         kafka.assign(&tpl).map_err(kafka_err)?;
-        let (to_reader, from_reader) = reader::spawn(config.repair_url.clone());
+        let depth = Depth::default();
+        let (to_reader, from_reader) = reader::spawn(config.repair_url.clone(), depth.clone());
         let mut runner = Runner {
             store,
             now: Box::new(now),
@@ -161,6 +169,8 @@ impl Runner {
             repairs: 0,
             handled: 0,
             written: Vec::new(),
+            depth,
+            pending: Pending::default(),
             config,
         };
         if quiet {
@@ -223,6 +233,8 @@ impl Runner {
             Ok(Err(KafkaError::PartitionEOF(_))) => return Ok(()),
             Ok(Err(e)) => return Err(kafka_err(e)),
         };
+        let received_us = stages::now_us();
+        let stamps = crate::stamps::stamps(&m);
         let key = String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned();
         let seen = m
             .timestamp()
@@ -232,7 +244,11 @@ impl Runner {
         let (partition, offset) = (m.partition(), m.offset());
         let value = m.payload().unwrap_or_default().to_vec();
         drop(m);
+        let started = Instant::now();
         self.recon.handle(&key, &value, seen);
+        profile::stage("handle", started.elapsed());
+        metrics::counter!("hptp_recon_events_total").increment(1);
+        self.pending.event(stamps, received_us);
         self.handled += 1;
         self.offsets.insert(partition, offset + 1);
         Ok(())
@@ -267,6 +283,7 @@ impl Runner {
                         marks,
                         requested: None,
                         reads: BTreeMap::new(),
+                        ready_at: Instant::now(),
                     },
                 );
             }
@@ -296,6 +313,7 @@ impl Runner {
                     let text = String::from_utf8(report.to_bytes()).expect("JSON is UTF-8");
                     self.outbox.push((report.path(), text));
                     self.checker.reported(Ours::of(&report, counted), now);
+                    self.pending.day(day.ready_at);
                 }
             }
         }
@@ -305,6 +323,7 @@ impl Runner {
                 self.send(id, d, Purpose::Late { transit: t, day: d }, None, 1);
             }
         }
+        metrics::gauge!("hptp_recon_days_waiting").set(self.days.len() as f64);
         Ok(())
     }
 
@@ -322,14 +341,21 @@ impl Runner {
             .into_iter()
             .cloned()
             .collect();
-        let _ = self.to_reader.send(Read {
-            account_id,
-            from,
-            products,
-            purpose,
-            not_before,
-            reads,
-        });
+        self.depth.up();
+        if self
+            .to_reader
+            .send(Read {
+                account_id,
+                from,
+                products,
+                purpose,
+                not_before,
+                reads,
+            })
+            .is_err()
+        {
+            self.depth.down();
+        }
     }
 
     fn answer(&mut self, a: Answer) {
@@ -413,7 +439,10 @@ impl Runner {
             let Some(source) = self.config.sources.iter().find(|s| s.name() == name) else {
                 continue;
             };
-            match source.day(t, d, &counted).await {
+            let started = Instant::now();
+            let answer = source.day(t, d, &counted).await;
+            profile::stage("check", started.elapsed());
+            match answer {
                 Ok(Some(answer)) => self.checker.answered(t, d, &name, answer),
                 Ok(None) => {}
                 Err(e) => {
@@ -434,6 +463,7 @@ impl Runner {
     /// (Task 7), then save the checkpoint with the outbox, then write the outbox once and empty
     /// it. An audit is written once: after a crash it is written again with the same bytes.
     pub async fn settle(&mut self) -> Result<(), ReconError> {
+        let started = Instant::now();
         self.check().await;
         if let Some(archive) = &self.config.archive {
             let now = (self.now)();
@@ -443,7 +473,9 @@ impl Runner {
                 now,
                 self.config.audit_after,
             ) {
+                let audit = Instant::now();
                 crate::audit::day(archive.as_ref(), &self.store, d).await?;
+                profile::stage("audit", audit.elapsed());
                 self.audited = Some(d);
             }
         }
@@ -454,10 +486,19 @@ impl Runner {
             audited: self.audited,
             checks: self.checker.save(),
         };
+        let saving = Instant::now();
         self.store.save(&cp).await?;
+        profile::stage("checkpoint", saving.elapsed());
         self.store.write_once(&self.outbox).await?;
         self.written
             .extend(self.outbox.drain(..).map(|(path, _)| path));
+        profile::stage("settle", started.elapsed());
+        // the events' effects are durable now: their legs, and the days' stage
+        self.pending.durable(stages::now_us());
+        match self.marks() {
+            Ok(marks) => profile::set_lag(&marks, &self.offsets),
+            Err(e) => tracing::warn!("recon lag: {e}"),
+        }
         Ok(())
     }
 

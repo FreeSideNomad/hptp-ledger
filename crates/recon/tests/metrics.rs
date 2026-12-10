@@ -30,8 +30,26 @@ async fn reports_and_checks_are_counted_when_put_and_not_when_replayed() {
     let text = handle.render();
     assert_eq!(counter(&text, "hptp_recon_reports_total"), 1, "{text}");
     assert_eq!(counter(&text, "hptp_recon_checks_total"), 2, "{text}");
+    // recon's stage family renders as a histogram, `write` once per object
+    assert!(
+        text.contains("hptp_recon_stage_seconds_bucket{stage=\"write\","),
+        "{text}"
+    );
+    assert!(
+        text.contains("hptp_recon_stage_seconds_count{stage=\"write\"} 5"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("hptp_recon_stage_seconds{"),
+        "a summary: {text}"
+    );
     store.write_once(&objects).await.unwrap();
     let text = handle.render();
     assert_eq!(counter(&text, "hptp_recon_reports_total"), 1, "{text}");
     assert_eq!(counter(&text, "hptp_recon_checks_total"), 2, "{text}");
+    // every stage recorded is in the closed list
+    for stage in text.split("stage=\"").skip(1) {
+        let stage = stage.split('"').next().unwrap();
+        assert!(stages::STAGES.contains(&stage), "{stage} is not in STAGES");
+    }
 }
