@@ -396,6 +396,10 @@ async fn a_repair_in_the_middle_of_a_batch_ends_where_the_per_event_path_does() 
     }
     // y's four events, one write
     assert_eq!(rev(&env.store, y).await, Some(1));
+    // x: 2 held, the repair's mark and commit (2), then one write for its two later messages.
+    // A held document kept stale across the exception would conflict at the end, and its redo
+    // commits once per message: 6.
+    assert_eq!(rev(&env.store, x).await, Some(5));
 }
 
 #[tokio::test]
@@ -561,6 +565,75 @@ async fn a_conflict_that_changes_content_redoes_only_that_account() {
 }
 
 #[tokio::test]
+async fn a_conflict_in_an_exceptions_flush_redoes_before_the_exception() {
+    let mut env = start().await;
+    at(&env.client, "2027-01-04T10:00").await;
+    let x = open_account(&mut env).await;
+    for _ in 0..6 {
+        post(&mut env, x, Kind::Deposit, dec!(10), "2027-01-04").await;
+    }
+    let ex = outbox(&env.client, x).await;
+    assert_eq!(ex.len(), 7);
+    hand(&mut env.handler, x, &ex[..2]).await;
+
+    // two applies in memory, then a version far beyond them: an exception for x, whose flush
+    // is the commit that conflicts
+    let xs = x.to_string();
+    let msgs = [
+        msg(&xs, &ex[2], 0),
+        msg(&xs, &ex[3], 1),
+        msg(&xs, &ex[6], 2),
+    ];
+    let p = pause();
+    let mut hb = handler_for(&env, env.store.clone()).await;
+    hb.pause_before_flush = Some(p.clone());
+    let task = {
+        let msgs = msgs.clone();
+        tokio::spawn(async move {
+            let b = hb.handle_batch(&msgs, t0()).await;
+            (hb, b)
+        })
+    };
+    p.reached.notified().await;
+    // another writer: version 5 is a gap for the stored x, so it is repaired, and x's rev and
+    // content both move
+    let mut other = handler_for(&env, env.store.clone()).await;
+    assert_eq!(
+        other.handle(&xs, &ex[4], t0(), t0()).await.unwrap(),
+        Outcome::Repaired { reads: 1 }
+    );
+    let interfering = rev(&env.store, x).await.unwrap();
+    p.resume.notify_one();
+    let (hb, batch) = task.await.unwrap();
+    let batch = batch.unwrap();
+
+    // the repaired x is at the ledger's end, so all three are duplicates; the redo of the two
+    // applies came before the exception was handled
+    assert_eq!(batch.handled, 3);
+    assert_eq!(batch.outcomes, [Outcome::Duplicate; 3]);
+    assert_eq!(
+        hb.counts(),
+        Counts {
+            applied: 0,
+            duplicates: 3,
+            repairs: 0
+        }
+    );
+    assert_eq!(rev(&env.store, x).await, Some(interfering + 3));
+
+    let reference = store_named(&env.mongo_uri, "reference").await;
+    let mut hr = handler_for(&env, reference.clone()).await;
+    hand(&mut hr, x, &ex[..2]).await;
+    hand(&mut hr, x, &ex[4..5]).await;
+    let outcomes = per_event(&mut hr, &msgs).await;
+    assert_eq!(outcomes, batch.outcomes);
+    assert_eq!(
+        held(&env.store, x, true).await,
+        held(&reference, x, true).await
+    );
+}
+
+#[tokio::test]
 async fn a_failing_child_writes_no_account() {
     let mut env = start().await;
     at(&env.client, "2027-01-04T10:00").await;
@@ -616,6 +689,7 @@ async fn a_crash_between_children_and_accounts_replays_to_a_clean_runs_state() {
     assert!(!env.store.postings(x).await.unwrap().is_empty());
     assert_eq!(env.store.rejections(y).await.unwrap().len(), 1);
     assert_eq!(env.store.account(x).await.unwrap(), None);
+    assert_eq!(env.store.account(y).await.unwrap(), None);
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 
