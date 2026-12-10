@@ -1,6 +1,9 @@
 //! `GET /debug/pprof/profile?seconds=N`: a CPU profile of the whole process for N seconds
 //! (1 to [`MAX_SECONDS`]), as a flame graph (SVG). Behind the `pprof` cargo feature, and served
-//! only when `PPROF=1` (read once, by `install_on`, into the `enabled` flag of [`router`]).
+//! Diagnostic-only and opt-in: pprof-rs unwinds the stack inside the SIGPROF handler, which has a
+//! known deadlock risk. The guard is built with the blocklist pprof-rs's README recommends
+//! (libc, libgcc, pthread, vdso), which lowers it; do not enable `PPROF=1` on a production path.
+//! Served only when `PPROF=1` (read once, by `install_on`, into the `enabled` flag of [`router`]).
 use axum::Router;
 use axum::extract::Query;
 use axum::http::{StatusCode, header};
@@ -14,6 +17,11 @@ pub const MAX_SECONDS: u64 = 120;
 pub const DEFAULT_SECONDS: u64 = 10;
 /// Samples per second: a prime-ish rate avoids locking step with periodic work.
 pub const FREQUENCY_HZ: i32 = 99;
+
+/// `PPROF` as the binaries read it: only `1` enables the endpoint.
+pub fn pprof_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
 
 /// The router for the profile route: with `enabled` false it has no routes, so every path is a 404.
 pub fn router(enabled: bool) -> Router {
@@ -31,28 +39,33 @@ async fn profile(Query(q): Query<HashMap<String, String>>) -> Response {
         .unwrap_or(DEFAULT_SECONDS)
         .clamp(1, MAX_SECONDS);
     // The guard samples with signals and the wait is a plain sleep: keep both off the runtime.
-    let svg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let svg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, (StatusCode, String)> {
         let guard = pprof::ProfilerGuardBuilder::default()
             .frequency(FREQUENCY_HZ)
             .blocklist(&["libc", "libgcc", "pthread", "vdso"])
             .build()
-            .map_err(|e| format!("start profiler: {e}"))?;
+            // Only one profiler may run at a time: a failure here is a conflict.
+            .map_err(|e| (StatusCode::CONFLICT, format!("start profiler: {e}")))?;
         std::thread::sleep(std::time::Duration::from_secs(seconds));
-        let report = guard
-            .report()
-            .build()
-            .map_err(|e| format!("build report: {e}"))?;
+        let report = guard.report().build().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("build report: {e}"),
+            )
+        })?;
         let mut svg = Vec::new();
-        report
-            .flamegraph(&mut svg)
-            .map_err(|e| format!("render flame graph: {e}"))?;
+        report.flamegraph(&mut svg).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("render flame graph: {e}"),
+            )
+        })?;
         Ok(svg)
     })
     .await;
     match svg {
         Ok(Ok(svg)) => ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response(),
-        // Only one profiler may run at a time: a second request is a conflict.
-        Ok(Err(e)) => (StatusCode::CONFLICT, e).into_response(),
+        Ok(Err(e)) => e.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("profile task: {e}"),
@@ -72,6 +85,14 @@ mod tests {
         app.oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn only_one_enables() {
+        assert!(pprof_enabled(Some("1")));
+        for v in [None, Some(""), Some("0"), Some("true"), Some("11")] {
+            assert!(!pprof_enabled(v), "{v:?}");
+        }
     }
 
     #[tokio::test]

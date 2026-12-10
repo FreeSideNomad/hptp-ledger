@@ -2,7 +2,8 @@
 //! Installed from a binary's `main` only, so in-process users of a library (tests, the harness)
 //! run without a recorder and the counters do nothing. `ledger` and `intake` use the `metrics`
 //! facade alone; the consumer configs (archiver, gl, readstore, recon) call `addr_from`, so they
-//! depend on this crate.
+//! depend on this crate. With the `pprof` feature, `GET /debug/pprof/profile` (a CPU flame graph)
+//! is also served when `PPROF=1`: diagnostic-only and opt-in (see [`pprof`]).
 #[cfg(feature = "pprof")]
 pub mod pprof;
 
@@ -75,11 +76,12 @@ pub fn install_on(
         }
     });
     let app = Router::new().route("/metrics", get(move || async move { handle.render() }));
-    // `PPROF=1` is read once, here; with the feature off the route does not exist.
+    // Diagnostic-only and opt-in: `PPROF=1` is read once, here; with the feature off the route
+    // does not exist.
     #[cfg(feature = "pprof")]
-    let app = app.merge(pprof::router(
-        std::env::var("PPROF").is_ok_and(|v| v == "1"),
-    ));
+    let app = app.merge(pprof::router(pprof::pprof_enabled(
+        std::env::var("PPROF").ok().as_deref(),
+    )));
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("metrics: {e}");
