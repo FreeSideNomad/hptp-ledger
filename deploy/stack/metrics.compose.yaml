@@ -5,7 +5,7 @@
 #       --profile metrics up -d        (deploy/stack/metrics-up does this and the checks)
 #
 # What it relies on in compose.yaml (plan 10's, checked against it as built):
-#   services   api, worker, sweep (plan 11's ledger roles), archiver, gl, readstore, recon, connect,
+#   services   api, api-extra, worker, sweep (plan 11's ledger roles), archiver, gl, readstore, recon, connect,
 #              postgres, kafka-1, kafka-2, kafka-3
 #   Kafka      each broker's internal listener is kafka-N:9092
 #   PostgreSQL the superuser is $POSTGRES_USER (default postgres), the ledger's database is
@@ -20,6 +20,8 @@ x-metrics-env: &metrics-env
 services:
   # the ledger's long-running roles (`migrate` exits before a scrape could matter)
   api:
+    environment: *metrics-env
+  api-extra:
     environment: *metrics-env
   worker:
     environment: *metrics-env
@@ -51,6 +53,7 @@ services:
     environment:
       COMPOSE_FILE: ${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/compose.yaml:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}/deploy/stack/metrics.compose.yaml
       COMPOSE_PROFILES: metrics
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-hptp-stack}
 
   # The image ships the Prometheus JMX agent's switch (ENABLE_JMX_EXPORTER) but not the agent:
   # connect.Dockerfile adds the jar, and the switch loads it on 9404 with this rule file.
@@ -76,7 +79,7 @@ services:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     restart: unless-stopped
 
   # Only stat_database, stat_user_tables and replication_slots are collected (every other

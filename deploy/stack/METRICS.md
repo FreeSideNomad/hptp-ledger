@@ -19,10 +19,11 @@ creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker comp
 psql`; a volume initialised under the override already has it, from `metrics-role.sh`, an initdb
 script the override mounts into postgres), waits for Prometheus on `127.0.0.1:9090` and for its active targets, and prints them (job, instance, health). Settings, all optional:
 `METRICS_PG_PASSWORD` (default `hptp_metrics`), `METRICS_PG_DB` (the ledger's database, default
-`ledger`), `POSTGRES_USER` (default `postgres`). The default role password is public in this
+`ledger`), `POSTGRES_USER` (default `postgres`), `PROMETHEUS_PORT` (Prometheus's host port, default
+9090), `COMPOSE_PROJECT_NAME` (default `hptp-stack`: a profiling run's own stack, with its own ports). The default role password is public in this
 repository: set `METRICS_PG_PASSWORD` if PostgreSQL is ever reachable beyond the compose network.
 `metrics-up` exits non-zero if, within about 30 s, fewer than 10 active targets report or any is not up
-(it names those). It judges `GET /api/v1/targets?state=active` (`metrics-targets-ok`, tested by
+(it names those), or the `ledger` job does not have exactly `WORKER_CONTAINERS + 1 + API_EXTRA + 1` targets. It judges `GET /api/v1/targets?state=active` (`metrics-targets-ok`, tested by
 `sh scripts/tests/metrics-targets.sh`), not the `up` series, which still shows an earlier stack's
 workers at 0 while the kept Prometheus volume's lookback lasts. `METRICS_UP_FLAGS`
 replaces `--build`; `METRICS_WITH_LOAD=1` adds the `load` profile (it needs `HPTP_REPO_DIR`).
@@ -71,9 +72,10 @@ and `pg_replication_slots_slot_confirmed_flush_lsn`, labels `slot_name`, `slot_t
        curl -s localhost:9090/api/v1/query --data-urlencode 'query=up' | jq '.data.result[] | {job: .metric.job, up: .value[1]}'
 
    Eight jobs, each 1: `ledger`, `archiver`, `gl`, `readstore`, `recon`, `postgres`, `kafka`, `connect`.
-   The `ledger` job has one target per container of the ledger's roles (plan 11): `api:9100`,
-   `sweep:9100`, and each `worker` container by its address (`dns_sd_configs` on the service
-   name), so with `WORKER_CONTAINERS=N` it has N + 2 targets, each its own `instance`.
+   The `ledger` job has one target per container of the ledger's roles (plan 11): `sweep:9100`, and
+   the `api`, each `api-extra` and each `worker` container by its address (`dns_sd_configs` on the
+   service names), so with `WORKER_CONTAINERS=N` and `API_EXTRA=M` it has N + M + 2 targets, each its
+   own `instance`.
    If `connect` is the one at 0 or `debezium_metrics_*` is empty, run
    `docker compose exec connect curl -s localhost:9404/metrics | grep debezium_metrics` and adjust
    the pattern in `connect-jmx.yml` to the bean names shown (the rule was written from Debezium's

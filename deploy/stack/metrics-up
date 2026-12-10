@@ -5,12 +5,21 @@
 # (the UI) and the Makefile's settings.
 #   METRICS_UP_FLAGS   flags for `up -d` (default --build; `make metrics` passes the Makefile's
 #                      UP_FLAGS: --no-build when ../transaction-rules-0.2 is absent)
+#   COMPOSE_PROJECT_NAME  the compose project (default hptp-stack): every compose call below acts
+#                      on it; PROMETHEUS_PORT (default 9090) is Prometheus's host port
+#   API_EXTRA, WORKER_CONTAINERS  (environment, else .env, else 0 and 1): the `ledger` job's
+#                      expected targets are WORKER_CONTAINERS + 1 + API_EXTRA + 1
 #   METRICS_WITH_LOAD  1: the `load` profile too (needs HPTP_REPO_DIR, as `make up` sets it)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 export METRICS_PG_PASSWORD="${METRICS_PG_PASSWORD:-hptp_metrics}"
 export METRICS_PG_DB="${METRICS_PG_DB:-ledger}"
+prom="127.0.0.1:${PROMETHEUS_PORT:-9090}"
+dotenv() { grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+api_extra="${API_EXTRA:-$(dotenv API_EXTRA)}"
+worker_containers="${WORKER_CONTAINERS:-$(dotenv WORKER_CONTAINERS)}"
+expect_ledger=$(( ${worker_containers:-1} + 1 + ${api_extra:-0} + 1 ))
 dc=(docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics)
 if [ "${METRICS_WITH_LOAD:-0}" = 1 ]; then
   [ -n "${HPTP_REPO_DIR:-}" ] || { echo "METRICS_WITH_LOAD=1 needs HPTP_REPO_DIR (the clone): use make metrics" >&2; exit 1; }
@@ -40,28 +49,28 @@ done
 "${dc[@]}" restart postgres_exporter >/dev/null
 
 for _ in $(seq 60); do
-  curl -fs http://127.0.0.1:9090/-/ready >/dev/null && break
+  curl -fs http://$prom/-/ready >/dev/null && break
   sleep 1
 done
-curl -fs http://127.0.0.1:9090/-/ready >/dev/null || { echo "Prometheus is not ready on 127.0.0.1:9090" >&2; exit 1; }
+curl -fs http://$prom/-/ready >/dev/null || { echo "Prometheus is not ready on $prom" >&2; exit 1; }
 
 # Readiness is Prometheus's current active targets (metrics-targets-ok), not the `up` series: a
 # prometheus-data volume kept from an earlier stack still holds that stack's dns_sd workers
 # (container IPs), whose last `up` is 0 for the 5-minute lookback. Retry about 30 s until at
-# least 10 targets are active and every one is up (eight jobs; the ledger's has api, sweep and at
-# least one worker container).
+# least 10 targets are active, every one is up, and the ledger job has exactly its expected count
+# (eight jobs; the ledger's has api, each api-extra, sweep and each worker container).
 echo "active targets (every one should be up):"
-targets() { curl -s 'http://127.0.0.1:9090/api/v1/targets?state=active'; }
+targets() { curl -s "http://$prom/api/v1/targets?state=active"; }
 if command -v jq >/dev/null; then
   ok=
   for _ in $(seq 15); do
-    if targets | ./metrics-targets-ok >/dev/null 2>&1; then ok=1; break; fi
+    if targets | EXPECT_LEDGER=$expect_ledger ./metrics-targets-ok >/dev/null 2>&1; then ok=1; break; fi
     sleep 2
   done
   # print the table (and, on timeout, the targets not up) from one last read
-  targets | ./metrics-targets-ok || [ -n "$ok" ] || exit 1
+  targets | EXPECT_LEDGER=$expect_ledger ./metrics-targets-ok || [ -n "$ok" ] || exit 1
 else
   sleep 3 # a few scrapes
-  curl -s http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=up' # no jq: printed, not judged
+  curl -s http://$prom/api/v1/query --data-urlencode 'query=up' # no jq: printed, not judged
 fi
-echo "Prometheus on http://127.0.0.1:9090"
+echo "Prometheus on http://$prom"

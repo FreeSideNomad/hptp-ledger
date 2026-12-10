@@ -24,7 +24,7 @@ COMPOSE = env PRODUCT_PATH="$(STACK_PRODUCT_PATH)" HPTP_REPO_DIR="$(CURDIR)" \
 # and the Docker socket mounted, runs written to the clone's runs/
 # and, while the `metrics` profile runs (make metrics), told to name its override and profile in
 # its own compose calls, so a fault's restart keeps the metrics on
-METRICS_ON = $$(docker ps -q -f label=com.docker.compose.project=hptp-stack \
+METRICS_ON = $$(docker ps -q -f label=com.docker.compose.project=$${COMPOSE_PROJECT_NAME:-hptp-stack} \
 	-f label=com.docker.compose.service=prometheus 2>/dev/null)
 METRICS_RUN_ENV = $$([ -n "$(METRICS_ON)" ] && printf "%s " \
 	-e COMPOSE_FILE=$(CURDIR)/deploy/stack/compose.yaml:$(CURDIR)/deploy/stack/metrics.compose.yaml \
@@ -51,6 +51,9 @@ help:
 	@echo "                pulled image"
 	@echo "make metrics    deploy/stack/metrics-up: the stack (and load) with the metrics"
 	@echo "                profile; prints Prometheus's address (http://127.0.0.1:9090)"
+	@echo "                (Prometheus on 127.0.0.1:PROMETHEUS_PORT, default 9090)"
+	@echo "                COMPOSE_PROJECT_NAME (default hptp-stack) names the compose project of"
+	@echo "                every target: a second stack needs its own project and ports"
 	@echo "make down       docker compose --profile load down -v: the stack and load removed"
 	@echo "                (always stop with make down: a plain compose down leaves load running)"
 	@echo "make preflight  hptp-load preflight in the image: the Kafka broker and topic settings"

@@ -268,6 +268,8 @@ pub fn parse_ps(text: &str) -> Result<Vec<Container>, String> {
 struct LedgerSettings {
     product: String,
     shape: WorkerShape,
+    /// The `api-extra` service's replicas (`API_EXTRA`): the api's replicas beyond the first.
+    api_extra: u32,
 }
 
 pub struct Deployed {
@@ -275,6 +277,9 @@ pub struct Deployed {
     reach: Reach,
     settings: BTreeMap<String, String>,
     runner: Arc<dyn Runner>,
+    /// The compose project this harness acts on (`COMPOSE_PROJECT_NAME`, which compose sets in
+    /// `load`): passed on every compose call. `None`: compose's default, the file's `name`.
+    project: Option<String>,
     ledger: Mutex<LedgerSettings>,
     /// Each consumer's Docker restart count when the run began.
     baseline: Mutex<BTreeMap<String, i64>>,
@@ -324,17 +329,33 @@ impl Deployed {
             workers: number("WORKERS", WORKERS)?,
             containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
         };
+        let api_extra = number("API_EXTRA", 0)?;
         Ok(Deployed {
             dir,
             reach,
             settings,
             runner,
+            project: std::env::var("COMPOSE_PROJECT_NAME")
+                .ok()
+                .filter(|p| !p.is_empty()),
             ledger: Mutex::new(LedgerSettings {
                 product: DEFAULT_PRODUCT.into(),
                 shape,
+                api_extra,
             }),
             baseline: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Acts on compose project `project` (default: `COMPOSE_PROJECT_NAME` from the environment).
+    pub fn with_project(mut self, project: Option<String>) -> Deployed {
+        self.project = project.filter(|p| !p.is_empty());
+        self
+    }
+
+    /// The `api-extra` replicas as the next compose call sets them.
+    pub fn api_extra(&self) -> u32 {
+        self.ledger_settings().api_extra
     }
 
     fn setting(&self, name: &str) -> Result<&str, String> {
@@ -379,7 +400,11 @@ impl Deployed {
                 "WORKER_CONTAINERS".into(),
                 Some(s.shape.containers.to_string()),
             ),
+            ("API_EXTRA".into(), Some(s.api_extra.to_string())),
         ];
+        if let Some(p) = &self.project {
+            env.push(("COMPOSE_PROJECT_NAME".into(), Some(p.clone())));
+        }
         if !honoured {
             // not this stack's (a user's shell, another project): none of it applies
             env.push(("COMPOSE_FILE".into(), None));
@@ -493,6 +518,37 @@ impl Deployed {
         self.check_shape(shape.workers, shape.containers).await
     }
 
+    /// Runs `n` extra api replicas: `docker compose up -d --no-deps api-extra` with `API_EXTRA`
+    /// set to `n` (the service's `deploy.replicas`), then waits until they are healthy and
+    /// counts them ([`Deployed::check_api_extra`]). The first api (the one with the host's
+    /// ports) is not touched.
+    pub async fn apply_api_replicas(&self, n: u32) -> Result<(), String> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .api_extra = n;
+        self.compose(&["up", "-d", "--no-deps", "api-extra"])
+            .await?;
+        self.wait_services_healthy(&["api-extra"]).await?;
+        self.check_api_extra(n).await
+    }
+
+    /// The running `api-extra` containers are `n`; otherwise an error naming the count.
+    pub async fn check_api_extra(&self, n: u32) -> Result<(), String> {
+        let running = self
+            .containers(&["api-extra"])
+            .await?
+            .into_iter()
+            .filter(|c| c.service == "api-extra" && c.state == "running")
+            .count();
+        if running != n as usize {
+            return Err(format!(
+                "the stack runs {running} api-extra container(s), not {n}"
+            ));
+        }
+        Ok(())
+    }
+
     /// The running `worker` containers are `worker_containers`, each with `WORKERS` set to
     /// `workers`; otherwise an error naming the difference.
     pub async fn check_shape(&self, workers: u32, worker_containers: u32) -> Result<(), String> {
@@ -526,6 +582,7 @@ impl Deployed {
     /// (`worker` with exactly its shape's count), within [`HEALTH_LIMIT`].
     async fn wait_services_healthy(&self, services: &[&str]) -> Result<(), String> {
         let want = self.worker_containers() as usize;
+        let want_extra = self.api_extra() as usize;
         let start = Instant::now();
         loop {
             let listed = self.containers(services).await?;
@@ -537,6 +594,8 @@ impl Deployed {
                     .collect();
                 let count_ok = if *s == "worker" {
                     running.len() == want
+                } else if *s == "api-extra" {
+                    running.len() == want_extra
                 } else {
                     !running.is_empty()
                 };

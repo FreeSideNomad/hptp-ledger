@@ -317,3 +317,71 @@ async fn the_stack_is_ready_once_api_and_sweep_are_healthy() {
         "{health:?}"
     );
 }
+
+/// The project the harness runs in (`COMPOSE_PROJECT_NAME`, which compose sets in `load`) goes
+/// on every compose call, so a profiling stack's faults and resets never reach `hptp-stack`.
+#[tokio::test]
+async fn every_compose_call_carries_the_compose_project() {
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
+    let d = dir
+        .deployed(&fake)
+        .with_project(Some("hptp-prof".to_string()));
+    d.apply_shape(shape(4, 1)).await.unwrap();
+    d.apply_api_replicas(0).await.unwrap();
+    d.faults().restart_ledger(None, true).await.unwrap();
+    let compose = fake.compose_calls();
+    assert!(compose.len() >= 4, "{compose:?}");
+    for (args, env) in compose {
+        assert_eq!(
+            get(&env, "COMPOSE_PROJECT_NAME"),
+            Some("hptp-prof"),
+            "{args:?}"
+        );
+    }
+    // unset: nothing is passed (compose's own default, the file's `name`, applies)
+    let d = dir.deployed(&fake).with_project(None);
+    d.apply_shape(shape(4, 1)).await.unwrap();
+    let last = fake.compose_calls().pop().unwrap();
+    assert!(!last.1.iter().any(|(k, _)| k == "COMPOSE_PROJECT_NAME"));
+}
+
+#[tokio::test]
+async fn applying_the_api_replicas_starts_only_api_extra() {
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("api-extra", "x1", &e),
+        ("api-extra", "x2", &e),
+    ]);
+    let d = dir.deployed(&fake);
+    assert_eq!(d.api_extra(), 0);
+    d.apply_api_replicas(2).await.unwrap();
+    assert_eq!(d.api_extra(), 2);
+    let compose = fake.compose_calls();
+    let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
+    assert_eq!(ups.len(), 1, "{compose:?}");
+    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "api-extra"]);
+    assert_eq!(get(&ups[0].1, "API_EXTRA"), Some("2"));
+    // every compose call after it keeps the count
+    for (args, env) in &compose {
+        assert_eq!(get(env, "API_EXTRA"), Some("2"), "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn too_few_api_extra_containers_are_not_ready() {
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[("api-extra", "x1", &e)]);
+    let d = dir.deployed(&fake);
+    // 2 asked, 1 runs: the wait would run out its limit, so check the count instead
+    let err = d.check_api_extra(2).await.unwrap_err();
+    assert!(
+        err.contains("1 api-extra") && err.contains("not 2"),
+        "{err}"
+    );
+    d.check_api_extra(1).await.unwrap();
+}

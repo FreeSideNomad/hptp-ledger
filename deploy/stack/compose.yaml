@@ -74,6 +74,14 @@ x-ledger-env: &ledger-env
   OPERATOR_TOKEN: ${OPERATOR_TOKEN}
   CLOCK: simulated
   SWEEP_INTERVAL_SECS: "1"
+  # the profiling knobs (spec: P3, P1b), as the service's config reads them: the api's database
+  # connections, the statement cache (on or off), and the api-extra replicas the stack runs
+  API_DB_CONNECTIONS: ${API_DB_CONNECTIONS:-1}
+  PREPARED_STATEMENTS: ${PREPARED_STATEMENTS:-off}
+  API_EXTRA: ${API_EXTRA:-0}
+  # flame graphs (a build with the `pprof` feature, run with PPROF=1): passed through from the
+  # environment when set there, and unset in the containers otherwise
+  PPROF:
 
 # `api`'s, `worker`'s and `sweep`'s /health (each role's HEALTH_ADDR, or api's intake port, is
 # 8080 in its container); a worker answers 200 once all its connections are open
@@ -118,6 +126,10 @@ services:
       - wal_level=logical
       - -c
       - max_connections=300
+      # the image preloads pg_stat_statements (init/init.sh creates the extension); a profiling
+      # run turns auto_explain on with ALTER SYSTEM (it logs nothing until it is configured)
+      - -c
+      - shared_preload_libraries=pg_stat_statements,auto_explain
       - -c
       - shared_buffers=1GB
       - -c
@@ -245,6 +257,22 @@ services:
     ports:
       - "127.0.0.1:${LEDGER_PORT}:8080"
       - "127.0.0.1:${OPERATOR_PORT}:8081"
+    healthcheck: *ledger-health
+
+  # The api's extra replicas (profiling runs): API_EXTRA containers of the same image and command
+  # as `api`, without its host ports (Prometheus finds them through dns_sd on `api-extra`). The
+  # count is set only here (never `--scale`); change it with `up -d --no-deps api-extra`.
+  # 0 by default: no container.
+  api-extra:
+    <<: *platform
+    command: ["api"]
+    restart: unless-stopped
+    deploy:
+      replicas: ${API_EXTRA:-0}
+    depends_on:
+      <<: *after-migrate
+    stop_grace_period: 10s
+    environment: *ledger-env
     healthcheck: *ledger-health
 
   # The intake workers: WORKER_CONTAINERS containers of WORKERS workers each. The replica count
@@ -421,6 +449,9 @@ services:
     environment:
       HPTP_REPO_DIR: ${HPTP_REPO_DIR:-}
       HPTP_STACK_NETWORK: "1"
+      # the compose project this stack runs as: the harness's own compose calls (faults, resets,
+      # worker shape, api replicas) act on it and on no other stack on the Docker daemon
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-hptp-stack}
       # the clone's HEAD, recorded with each run beside the image's own commit
       HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
       PROM_URL: http://prometheus:9090

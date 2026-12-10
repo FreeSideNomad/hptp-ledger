@@ -3,6 +3,9 @@
 # stdin, prints one line per target (job, instance, health) and exits 0 when at least
 # MIN_TARGETS (default 10) are reported and every one is `up`; otherwise exits 1, naming the
 # targets that are not up ("down", or "unknown": not scraped yet). Needs jq.
+# EXPECT_LEDGER (default unset: not checked): exactly this many targets in job `ledger` (the api,
+# every `api-extra` replica, sweep and every worker container: WORKER_CONTAINERS + 1 + API_EXTRA
+# + 1), so a missing replica, or one scraped twice, fails.
 #
 # metrics-up calls it until it passes. It reads the active targets, not the `up` series: a
 # `prometheus-data` volume kept from an earlier stack holds that stack's dns_sd worker targets
@@ -17,6 +20,12 @@ total=$(echo "$json" | jq '.data.activeTargets | length')
 not_up=$(echo "$json" | jq -r '.data.activeTargets[] | select(.health != "up") | "\(.labels.job) \(.labels.instance) (\(.health))"')
 n_not_up=0
 [ -z "$not_up" ] || n_not_up=$(printf '%s\n' "$not_up" | wc -l | tr -d ' ')
+ledger=$(echo "$json" | jq '[.data.activeTargets[] | select(.labels.job == "ledger")] | length')
+if [ -n "${EXPECT_LEDGER:-}" ] && [ "$ledger" -ne "$EXPECT_LEDGER" ]; then
+  echo "$ledger ledger target(s), expected $EXPECT_LEDGER" >&2
+  [ -z "$not_up" ] || printf '%s\n' "$not_up" | sed 's/^/  not up: /' >&2
+  exit 1
+fi
 if [ "$total" -ge "$min" ] && [ "$n_not_up" -eq 0 ]; then
   exit 0
 fi

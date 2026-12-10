@@ -40,7 +40,7 @@ redpanda kafka-1:9644 up'
 
 run_case() {
     name=$1
-    OUT=$(printf '%s\n' "$2" | fixture | "$judge" 2>&1)
+    OUT=$(printf '%s\n' "$2" | fixture | EXPECT_LEDGER=${3:-} "$judge" 2>&1)
     RC=$?
     printf -- '--- %s: rc %s\n' "$name" "$RC"
 }
@@ -70,6 +70,18 @@ check "says how many" 'printf "%s\n" "$OUT" | grep -q "9 reported"'
 run_case "one target not scraped yet" "$(printf '%s\n' "$healthy" | sed 's/^load load:9464 up$/load load:9464 unknown/')"
 check "not ok" '[ "$RC" -ne 0 ]'
 check "names it" 'printf "%s\n" "$OUT" | grep -q "not up: load load:9464 (unknown)"'
+
+# EXPECT_LEDGER: the expected count of job `ledger` targets (WORKER_CONTAINERS + 1 + API_EXTRA + 1)
+run_case "ledger count as expected" "$healthy" 3
+check "exits 0" '[ "$RC" -eq 0 ]'
+
+run_case "too few ledger targets" "$healthy" 4
+check "exits 1" '[ "$RC" -eq 1 ]'
+check "says how many" 'printf "%s\n" "$OUT" | grep -q "3 ledger target(s), expected 4"'
+
+run_case "too many ledger targets (an api scraped twice)" "$(printf '%s\nledger api:9100 up\n' "$healthy")" 3
+check "exits 1" '[ "$RC" -eq 1 ]'
+check "says how many" 'printf "%s\n" "$OUT" | grep -q "4 ledger target(s), expected 3"'
 
 run_case "no targets" ""
 check "not ok" '[ "$RC" -ne 0 ]'
