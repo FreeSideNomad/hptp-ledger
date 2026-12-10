@@ -4,7 +4,7 @@ mod support;
 use ledger::commands::Kind;
 use mongodb::bson::{Bson, Document, doc};
 use readstore::body::{REPORTABLE_POSITIONS, balance_affecting};
-use readstore::handler::Outcome;
+use readstore::handler::{Child, Outcome};
 use readstore::store::{self, Error};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -339,4 +339,164 @@ fn a_tiny_position_reads_back_the_same() {
             d.to_string()
         );
     }
+}
+
+fn posting(account: i64, sequence: i64) -> store::PostingRow {
+    store::PostingRow {
+        account_id: account,
+        transit_id: TRANSIT,
+        event_type: "posted".into(),
+        item: None,
+        month: None,
+        posting_type: "deposit".into(),
+        booking_date: day("2027-01-04"),
+        value_date: day("2027-01-04"),
+        amount: dec!(10.50),
+        adjustment: false,
+        sequence,
+        parent_sequence: None,
+        txn_id: None,
+        version: Some(sequence),
+        event_id: Some(format!("p{account}-{sequence}")),
+        recorded_at: None,
+    }
+}
+
+fn rejection(account: i64, id: &str) -> Document {
+    doc! {
+        "_id": id,
+        "account_id": account,
+        "transit_id": TRANSIT,
+        "version": 2_i64,
+        "booking_date": "2027-01-04",
+        "booked": store::booked(day("2027-01-04")).unwrap(),
+        "reason": "insufficient funds",
+    }
+}
+
+fn history(account: i64, id: &str) -> Document {
+    doc! {
+        "_id": id,
+        "account_id": account,
+        "transit_id": TRANSIT,
+        "version": 3_i64,
+        "day": "2027-01-04",
+        "booking_date": "2027-01-04",
+        "booked": store::booked(day("2027-01-04")).unwrap(),
+        "positions": { "balance": store::to_decimal128(dec!(1)).unwrap() },
+    }
+}
+
+async fn database(uri: &str) -> mongodb::Database {
+    mongodb::Client::with_uri_str(uri)
+        .await
+        .unwrap()
+        .database("readstore")
+}
+
+/// The server's count of `update` commands (not statements) run so far.
+async fn update_commands(db: &mongodb::Database) -> i64 {
+    let s = db.run_command(doc! { "serverStatus": 1 }).await.unwrap();
+    let n = s
+        .get_document("metrics")
+        .unwrap()
+        .get_document("commands")
+        .unwrap()
+        .get_document("update")
+        .unwrap()
+        .get("total")
+        .unwrap()
+        .clone();
+    match n {
+        Bson::Int32(n) => n as i64,
+        Bson::Int64(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn put_children_writes_every_collection_and_is_idempotent() {
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
+    let env = start().await;
+    let children = vec![
+        Child::Posting(posting(7, 1)),
+        Child::Rejection(rejection(7, "r1")),
+        Child::Posting(posting(7, 2)),
+        Child::History(history(7, "h1")),
+    ];
+    env.store.put_children(&children).await.unwrap();
+    env.store.put_children(&children).await.unwrap();
+
+    let postings = env.store.postings(7).await.unwrap();
+    assert_eq!(
+        postings
+            .iter()
+            .map(|p| p.get_i64("sequence").unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        postings[0].get("amount"),
+        Some(&Bson::Decimal128(
+            store::to_decimal128(dec!(10.50)).unwrap()
+        ))
+    );
+    assert_eq!(env.store.rejections(7).await.unwrap().len(), 1);
+    assert_eq!(env.store.history(7).await.unwrap().len(), 1);
+    // the same children again: the same documents, and the counter counts statements
+    let text = metrics.render();
+    assert_eq!(write_counter(&text, "postings"), 4);
+    assert_eq!(write_counter(&text, "rejections"), 2);
+    assert_eq!(write_counter(&text, "position_history"), 2);
+    // nothing to write is not a command
+    env.store.put_children(&[]).await.unwrap();
+}
+
+#[tokio::test]
+async fn put_children_splits_at_a_thousand_statements() {
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
+    let env = start().await;
+    let db = database(&env.mongo_uri).await;
+    let children: Vec<Child> = (1..=2500).map(|s| Child::Posting(posting(9, s))).collect();
+    let before = update_commands(&db).await;
+    env.store.put_children(&children).await.unwrap();
+    assert_eq!(update_commands(&db).await - before, 3);
+    assert_eq!(env.store.postings(9).await.unwrap().len(), 2500);
+    assert_eq!(write_counter(&metrics.render(), "postings"), 2500);
+}
+
+#[tokio::test]
+async fn a_failing_statement_is_an_error_and_stops_the_later_collections() {
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
+    let env = start().await;
+    let db = database(&env.mongo_uri).await;
+    fail_postings(&db).await;
+    let children = vec![
+        Child::Posting(posting(5, 1)),
+        Child::Rejection(rejection(5, "r1")),
+        Child::History(history(5, "h1")),
+    ];
+    let err = env.store.put_children(&children).await.unwrap_err();
+    let Error::Data(text) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(text.contains("postings"), "{text}");
+    assert!(
+        text.contains("121") || text.contains("validation"),
+        "{text}"
+    );
+    assert!(env.store.postings(5).await.unwrap().is_empty());
+    assert!(env.store.rejections(5).await.unwrap().is_empty());
+    assert!(env.store.history(5).await.unwrap().is_empty());
+    let text = metrics.render();
+    assert_eq!(write_counter(&text, "postings"), 0);
+
+    // a validator that is lifted lets the same children through
+    allow_postings(&db).await;
+    env.store.put_children(&children).await.unwrap();
+    assert_eq!(env.store.postings(5).await.unwrap().len(), 1);
+    assert_eq!(env.store.rejections(5).await.unwrap().len(), 1);
 }

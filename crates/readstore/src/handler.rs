@@ -1,6 +1,7 @@
 //! Handling one message: decide with the completeness library, apply to the store, repair a
 //! diverged account from the ledger.
 use crate::body::{self, Body, BodyError, REPORTABLE_POSITIONS};
+pub use crate::store::Child;
 use crate::store::{self, AccountDoc, Error, PositionsAsOf, PostingRow, ReadStore};
 use completeness::{Decision, Diverged, Event, REPAIR_PAUSE, REPAIR_READS, Resume, Why, resume};
 use jiff::Timestamp;
@@ -183,7 +184,10 @@ impl Handler {
                 Ok(Outcome::Duplicate)
             }
             Decision::Apply => match self.apply(&mut doc, &e, value, seen).await? {
-                Ok(()) => {
+                Ok(child) => {
+                    if let Some(c) = &child {
+                        self.store.put_child(c).await?;
+                    }
                     self.store.commit(&doc, rev).await?;
                     self.counts.applied += 1;
                     Ok(Outcome::Applied)
@@ -205,83 +209,78 @@ impl Handler {
         }
     }
 
-    /// Write the event's child, if any, and apply it to `doc`. A body the store cannot read
-    /// writes nothing.
+    /// Apply the event to `doc` and return the child write it causes, if any; the caller
+    /// writes it. A body the store cannot read causes none.
     async fn apply(
         &mut self,
         doc: &mut AccountDoc,
         e: &Event,
         value: &[u8],
         seen: Timestamp,
-    ) -> Result<Result<(), BodyError>, Error> {
+    ) -> Result<Result<Option<Child>, BodyError>, Error> {
         let b = match body::parse(&e.event_type, value) {
             Ok(b) => b,
             Err(bad) => return Ok(Err(bad)),
         };
+        let mut child = None;
         match b {
             Body::Opened(o) => doc.opened_txn_id = Some(o.txn_id.to_string()),
             Body::Posting(p) => {
                 if body::balance_affecting(&e.event_type, p.item.as_deref()) {
-                    self.store
-                        .put_posting(&PostingRow {
-                            account_id: e.account_id,
-                            transit_id: e.transit_id,
-                            event_type: e.event_type.clone(),
-                            item: p.item,
-                            month: p.month,
-                            posting_type: p.posting_type,
-                            booking_date: e.booking_date,
-                            value_date: p.value_date,
-                            amount: p.amount,
-                            adjustment: p.adjustment,
-                            sequence: p.sequence,
-                            parent_sequence: p.parent_sequence,
-                            txn_id: p.txn_id.map(|t| t.to_string()),
-                            version: Some(e.version),
-                            event_id: Some(p.event_id),
-                            recorded_at: Some(e.recorded_at),
-                        })
-                        .await?;
+                    child = Some(Child::Posting(PostingRow {
+                        account_id: e.account_id,
+                        transit_id: e.transit_id,
+                        event_type: e.event_type.clone(),
+                        item: p.item,
+                        month: p.month,
+                        posting_type: p.posting_type,
+                        booking_date: e.booking_date,
+                        value_date: p.value_date,
+                        amount: p.amount,
+                        adjustment: p.adjustment,
+                        sequence: p.sequence,
+                        parent_sequence: p.parent_sequence,
+                        txn_id: p.txn_id.map(|t| t.to_string()),
+                        version: Some(e.version),
+                        event_id: Some(p.event_id),
+                        recorded_at: Some(e.recorded_at),
+                    }));
                 }
             }
             Body::Rejected(r) => {
-                self.store
-                    .put_rejection(doc! {
-                        "_id": r.event_id,
-                        "account_id": e.account_id,
-                        "transit_id": e.transit_id,
-                        "version": e.version,
-                        "booking_date": e.booking_date.to_string(),
-                        "booked": store::booked(e.booking_date)?,
-                        "txn_id": r.txn_id.to_string(),
-                        "posting_type": r.posting_type,
-                        "amount": store::to_decimal128(r.amount)?,
-                        "value_date": r.value_date.to_string(),
-                        "reason": r.reason,
-                        "rule": r.rule,
-                        "recorded_at": e.recorded_at.to_string(),
-                    })
-                    .await?;
+                child = Some(Child::Rejection(doc! {
+                    "_id": r.event_id,
+                    "account_id": e.account_id,
+                    "transit_id": e.transit_id,
+                    "version": e.version,
+                    "booking_date": e.booking_date.to_string(),
+                    "booked": store::booked(e.booking_date)?,
+                    "txn_id": r.txn_id.to_string(),
+                    "posting_type": r.posting_type,
+                    "amount": store::to_decimal128(r.amount)?,
+                    "value_date": r.value_date.to_string(),
+                    "reason": r.reason,
+                    "rule": r.rule,
+                    "recorded_at": e.recorded_at.to_string(),
+                }));
             }
             Body::DayClosed(c) => {
                 let now = reportable(&c.positions);
                 let positions = store::positions_doc(now.iter().map(|(k, v)| (k.as_str(), *v)))?;
                 let before = doc.closed_positions.as_ref().map(decimals).transpose()?;
                 if before.as_ref() != Some(&now) {
-                    self.store
-                        .put_history(doc! {
-                            "_id": c.event_id,
-                            "account_id": e.account_id,
-                            "transit_id": e.transit_id,
-                            "version": e.version,
-                            "day": c.day.to_string(),
-                            "booking_date": e.booking_date.to_string(),
-                            "booked": store::booked(e.booking_date)?,
-                            "late": c.late,
-                            "positions": positions.clone(),
-                            "recorded_at": e.recorded_at.to_string(),
-                        })
-                        .await?;
+                    child = Some(Child::History(doc! {
+                        "_id": c.event_id,
+                        "account_id": e.account_id,
+                        "transit_id": e.transit_id,
+                        "version": e.version,
+                        "day": c.day.to_string(),
+                        "booking_date": e.booking_date.to_string(),
+                        "booked": store::booked(e.booking_date)?,
+                        "late": c.late,
+                        "positions": positions.clone(),
+                        "recorded_at": e.recorded_at.to_string(),
+                    }));
                 }
                 doc.positions = positions.clone();
                 doc.closed_positions = Some(positions);
@@ -294,7 +293,7 @@ impl Handler {
         }
         doc.progress.apply(e, seen);
         doc.updated_at = Some(e.recorded_at.to_string());
-        Ok(Ok(()))
+        Ok(Ok(child))
     }
 
     /// Repair the account from the ledger (contract 3, through `completeness::resume`).
@@ -395,11 +394,18 @@ impl Handler {
 
         match (decision, trigger) {
             (Some(Decision::Apply), Some((e, value))) => {
-                if let Err(bad) = self.apply(&mut new, e, value, seen).await? {
-                    tracing::error!(account = id, version = e.version, %bad, "the trigger cannot be read");
-                    new.progress.fail_repair(now, e.version);
-                    self.store.commit(&new, rev).await?;
-                    return Ok(Outcome::Failed { reads });
+                match self.apply(&mut new, e, value, seen).await? {
+                    Ok(child) => {
+                        if let Some(c) = &child {
+                            self.store.put_child(c).await?;
+                        }
+                    }
+                    Err(bad) => {
+                        tracing::error!(account = id, version = e.version, %bad, "the trigger cannot be read");
+                        new.progress.fail_repair(now, e.version);
+                        self.store.commit(&new, rev).await?;
+                        return Ok(Outcome::Failed { reads });
+                    }
                 }
                 self.counts.applied += 1;
             }

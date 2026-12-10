@@ -256,3 +256,22 @@ pub async fn produce(brokers: &str, topic: &str, key: &str, value: &[u8]) {
         .map_err(|(e, _)| e)
         .unwrap();
 }
+
+/// Install a validator that every ordinary posting breaks: stored amounts are decimal128, so
+/// each upsert into `postings` fails with write error 121. The collection must exist.
+pub async fn fail_postings(db: &mongodb::Database) {
+    db.run_command(mongodb::bson::doc! {
+        "collMod": "postings",
+        "validator": { "amount": { "$type": "string" } },
+        "validationAction": "error",
+    })
+    .await
+    .unwrap();
+}
+
+/// Remove the validator `fail_postings` installed.
+pub async fn allow_postings(db: &mongodb::Database) {
+    db.run_command(mongodb::bson::doc! { "collMod": "postings", "validator": {} })
+        .await
+        .unwrap();
+}
