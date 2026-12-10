@@ -125,8 +125,8 @@ pub struct Handler {
     /// is committed.
     #[doc(hidden)]
     pub pause_before_accounts: Option<Pause>,
-    /// A test hook: in a batch, after an exception's account has its children written and
-    /// before its document is committed.
+    /// A test hook: in a batch, at every exception that reaches the flush, after the
+    /// account's children are written and before its document is committed.
     #[doc(hidden)]
     pub pause_before_flush: Option<Pause>,
 }
@@ -604,7 +604,7 @@ impl Handler {
     /// its second repair. An account whose commit conflicts is redone through `handle`, from
     /// its last write, and those outcomes replace the batch's.
     ///
-    /// A conflict redo at the end of the batch discards the repairs it makes, so it may add
+    /// A conflict redo at the end of the batch does not count the repairs it makes, so it may add
     /// repairs beyond the two that stop the call. That happens only when another writer moved
     /// the account, as on a rebalance.
     pub async fn handle_batch(&mut self, msgs: &[Msg], now: Timestamp) -> Result<Batch, Error> {
