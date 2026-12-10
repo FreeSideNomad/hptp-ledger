@@ -3,6 +3,7 @@
 use crate::clock::{self, Clock};
 use crate::dayend::Announcer;
 use crate::events::AccountEvents;
+use crate::prepared::Prepared;
 use crate::store::{self, AccountUpdate, Stamps};
 use crate::{LedgerError, dayend};
 use jiff::civil::Date;
@@ -28,11 +29,13 @@ pub async fn catch_up(
     clock: Clock,
     account_id: i64,
 ) -> Result<CatchUp, LedgerError> {
+    // the sweep's path, not a hot one: no statement cache
+    let p = Prepared::off();
     let tx = c.transaction().await?;
-    let row = store::lock_account(&tx, account_id)
+    let row = store::lock_account(&tx, &p, account_id)
         .await?
         .ok_or_else(|| LedgerError::NotFound(format!("account {account_id}")))?;
-    let now = clock::now(&tx, clock).await?;
+    let now = clock::now(&tx, &p, clock).await?;
     let today = clock::date_in(now, &row.time_zone)?;
     let (rolled, state) = {
         let (mut acc, pending) = dayend::load(rt, &row)?;
@@ -56,7 +59,7 @@ pub async fn catch_up(
         row.last_hash.clone(),
         now,
     );
-    dayend::book(&tx, rt, &mut ev, row.id, &rolled.days).await?;
+    dayend::book(&tx, &p, rt, &mut ev, row.id, &rolled.days).await?;
     let (announced, publish) = dayend::announcement(
         Announcer::Sweep,
         row.day_end_failed,
@@ -82,8 +85,8 @@ pub async fn catch_up(
         failed_through: publish.map(|a| a.day).or(row.failed_through),
         last_hash: ev.last_hash(),
     };
-    store::update_account(&tx, row.id, &update).await?;
-    store::insert_outbox(&tx, &ev.rows, Stamps::NONE).await?;
+    store::update_account(&tx, &p, row.id, &update).await?;
+    store::insert_outbox(&tx, &p, &ev.rows, Stamps::NONE).await?;
     tx.commit().await?;
     dayend::count_rolled_days(rolled.days.len(), dayend::RolledBy::CatchUp);
     Ok(CatchUp {

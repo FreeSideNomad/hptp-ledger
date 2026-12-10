@@ -52,7 +52,7 @@ async fn pass_inner(
     page: i64,
     stop: &watch::Receiver<bool>,
 ) -> Result<Pass, LedgerError> {
-    let now = clock::now(&*c, clock).await?;
+    let now = clock::now(&*c, &ledger::prepared::Prepared::off(), clock).await?;
     let transits = c
         .query("SELECT id, time_zone FROM transit ORDER BY id", &[])
         .await?;

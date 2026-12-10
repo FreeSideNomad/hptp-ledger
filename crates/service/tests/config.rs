@@ -295,3 +295,72 @@ fn every_role_but_migrate_reads_the_metrics_addr() {
     }
     MigrateConfig::from_env(bad()).unwrap();
 }
+
+#[test]
+fn api_db_connections_is_1_to_64_default_1() {
+    assert_eq!(ApiConfig::from_env(env(&[])).unwrap().api_db_connections, 1);
+    assert_eq!(Config::from_env(env(&[])).unwrap().api_db_connections, 1);
+    for n in ["1", "8", "16", "64"] {
+        let pairs = [("API_DB_CONNECTIONS", n)];
+        let want: usize = n.parse().unwrap();
+        assert_eq!(
+            ApiConfig::from_env(env(&pairs)).unwrap().api_db_connections,
+            want
+        );
+        assert_eq!(
+            Config::from_env(env(&pairs)).unwrap().api_db_connections,
+            want
+        );
+    }
+    for bad in ["0", "65", "-1", "many", ""] {
+        let pairs = [("API_DB_CONNECTIONS", bad)];
+        let e = ApiConfig::from_env(env(&pairs)).unwrap_err();
+        assert!(e.contains("API_DB_CONNECTIONS"), "{bad:?}: {e}");
+        let e = Config::from_env(env(&pairs)).unwrap_err();
+        assert!(e.contains("API_DB_CONNECTIONS"), "{bad:?}: {e}");
+    }
+    // the api's setting only
+    WorkerConfig::from_env(env(&[("API_DB_CONNECTIONS", "0")])).unwrap();
+}
+
+#[test]
+fn prepared_statements_is_on_or_off_default_off() {
+    assert!(!ApiConfig::from_env(env(&[])).unwrap().prepared_statements);
+    assert!(
+        !WorkerConfig::from_env(env(&[]))
+            .unwrap()
+            .prepared_statements
+    );
+    assert!(!Config::from_env(env(&[])).unwrap().prepared_statements);
+    for (v, want) in [("on", true), ("off", false)] {
+        let pairs = [("PREPARED_STATEMENTS", v)];
+        assert_eq!(
+            ApiConfig::from_env(env(&pairs))
+                .unwrap()
+                .prepared_statements,
+            want
+        );
+        assert_eq!(
+            WorkerConfig::from_env(env(&pairs))
+                .unwrap()
+                .prepared_statements,
+            want
+        );
+        assert_eq!(
+            Config::from_env(env(&pairs)).unwrap().prepared_statements,
+            want
+        );
+    }
+    for bad in ["ON", "true", "1", "yes", ""] {
+        let pairs = [("PREPARED_STATEMENTS", bad)];
+        for e in [
+            ApiConfig::from_env(env(&pairs)).unwrap_err(),
+            WorkerConfig::from_env(env(&pairs)).unwrap_err(),
+            Config::from_env(env(&pairs)).unwrap_err(),
+        ] {
+            assert!(e.contains("PREPARED_STATEMENTS"), "{bad:?}: {e}");
+        }
+    }
+    // the sweep and migrate run no hot path
+    SweepConfig::from_env(env(&[("PREPARED_STATEMENTS", "maybe")])).unwrap();
+}

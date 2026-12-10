@@ -12,6 +12,7 @@ use intake::submit;
 use ledger::clock;
 use ledger::commands::{Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::prepared::Prepared;
 use ledger::store::Stamps;
 use metrics::set_default_local_recorder;
 use rust_decimal_macros::dec;
@@ -123,7 +124,9 @@ async fn the_clock_and_a_workers_post_record_no_api_stage() {
         .account_id;
     let (recorder, handle) = telemetry::recorder(&[]);
     let _guard = set_default_local_recorder(&recorder);
-    clock::now(&db.client, SIM).await.unwrap();
+    clock::now(&db.client, &ledger::prepared::Prepared::off(), SIM)
+        .await
+        .unwrap();
     let Command::Post(p) = deposit(id) else {
         unreachable!()
     };
@@ -143,7 +146,9 @@ async fn the_clock_statement_is_split_from_its_row_reader() {
     let row = db.client.query_one(clock::sql(SIM), &[]).await.unwrap();
     assert_eq!(
         clock::from_row(&row).unwrap(),
-        clock::now(&db.client, SIM).await.unwrap()
+        clock::now(&db.client, &ledger::prepared::Prepared::off(), SIM)
+            .await
+            .unwrap()
     );
     let row = db
         .client
@@ -151,6 +156,54 @@ async fn the_clock_statement_is_split_from_its_row_reader() {
         .await
         .unwrap();
     let wall = clock::from_row(&row).unwrap();
-    let now = clock::now(&db.client, clock::Clock::Wall).await.unwrap();
+    let now = clock::now(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        clock::Clock::Wall,
+    )
+    .await
+    .unwrap();
     assert!((now.as_second() - wall.as_second()).abs() < 5);
+}
+
+/// `PREPARED_STATEMENTS=on`: the first submission on a connection prepares its statements; a
+/// second one of the same kind prepares none and executes the cached statements. Off, every
+/// submission prepares each statement (`a_submission_records_its_prepares_executes_and_send`).
+#[tokio::test]
+async fn with_the_cache_on_a_second_submission_records_no_prepare() {
+    let mut db = support::start().await;
+    at(&db.client, "2027-01-01T09:00").await;
+    let open_cmd = OpenAccount {
+        txn_id: Uuid::now_v7(),
+        transit_id: 1,
+    };
+    let id = open::open_account(&mut db.client, &v2(), SIM, &open_cmd, Stamps::NONE)
+        .await
+        .unwrap()
+        .account_id;
+    let api = ledger::db::connect(&db.url).await.unwrap();
+    let p = Prepared::new(true);
+    for (round, prepares) in [(1, 3.0), (2, 0.0), (3, 0.0)] {
+        let (recorder, handle) = telemetry::recorder(&[]);
+        let _guard = set_default_local_recorder(&recorder);
+        submit::submit_with(&api, &p, SIM, &deposit(id))
+            .await
+            .unwrap();
+        let text = handle.render();
+        assert_eq!(count(&text, "prepare"), prepares, "round {round}: {text}");
+        assert_eq!(count(&text, "execute"), 3.0, "round {round}: {text}");
+        assert_eq!(count(&text, "send"), 1.0, "round {round}: {text}");
+    }
+    // off: every submission prepares again, on the same connection
+    let off = Prepared::new(false);
+    for round in 1..=2 {
+        let (recorder, handle) = telemetry::recorder(&[]);
+        let _guard = set_default_local_recorder(&recorder);
+        submit::submit_with(&api, &off, SIM, &deposit(id))
+            .await
+            .unwrap();
+        let text = handle.render();
+        assert_eq!(count(&text, "prepare"), 3.0, "off round {round}: {text}");
+        assert_eq!(count(&text, "execute"), 3.0, "off round {round}: {text}");
+    }
 }

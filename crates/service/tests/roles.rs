@@ -6,7 +6,7 @@ use intake::command::Command;
 use intake::handler::LedgerHandler;
 use ledger::commands::{self, CANCELLED_BY_OPERATOR, Kind, Outcome, Posting};
 use ledger::store::Stamps;
-use reliable_command::worker::{self, Handler};
+use reliable_command::worker;
 use rust_decimal::Decimal;
 use serde_json::json;
 use service::config::Lease;
@@ -411,7 +411,7 @@ async fn in_order(c: &Client, accounts: &[(i64, Vec<Uuid>)]) {
 }
 
 /// `n` in-process workers running `handler` with `cfg`, each on its own connection.
-fn spawn_workers<H: Handler + 'static>(
+fn spawn_workers<H: service::workers::HandleOn + 'static>(
     db: &Db,
     n: usize,
     handler: Arc<H>,
@@ -427,6 +427,7 @@ fn spawn_workers<H: Handler + 'static>(
             i,
             service::workers::Cell::default(),
             cfg.clone(),
+            false,
             stopped.clone(),
             live.clone(),
         ));

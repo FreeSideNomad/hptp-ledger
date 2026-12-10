@@ -9,26 +9,38 @@ async fn the_simulated_clock_is_unset_until_set_and_never_moves_back() {
     let db = support::start().await;
     let c = &db.client;
     assert!(matches!(
-        clock::now(c, Clock::Simulated).await,
+        clock::now(c, &ledger::prepared::Prepared::off(), Clock::Simulated).await,
         Err(LedgerError::Clock(_))
     ));
     let t: jiff::Timestamp = "2027-01-01T17:00:00Z".parse().unwrap();
     clock::set(c, t).await.unwrap();
-    assert_eq!(clock::now(c, Clock::Simulated).await.unwrap(), t);
+    assert_eq!(
+        clock::now(c, &ledger::prepared::Prepared::off(), Clock::Simulated)
+            .await
+            .unwrap(),
+        t
+    );
     clock::set(c, t).await.unwrap();
     let earlier: jiff::Timestamp = "2027-01-01T16:59:59Z".parse().unwrap();
     assert!(matches!(
         clock::set(c, earlier).await,
         Err(LedgerError::Clock(_))
     ));
-    assert_eq!(clock::now(c, Clock::Simulated).await.unwrap(), t);
+    assert_eq!(
+        clock::now(c, &ledger::prepared::Prepared::off(), Clock::Simulated)
+            .await
+            .unwrap(),
+        t
+    );
 }
 
 #[tokio::test]
 async fn the_wall_clock_comes_from_the_database() {
     let db = support::start().await;
     let before = jiff::Timestamp::now();
-    let now = clock::now(&db.client, Clock::Wall).await.unwrap();
+    let now = clock::now(&db.client, &ledger::prepared::Prepared::off(), Clock::Wall)
+        .await
+        .unwrap();
     let after = jiff::Timestamp::now();
     let slack = jiff::SignedDuration::from_secs(5);
     assert!(now >= before - slack && now <= after + slack);

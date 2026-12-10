@@ -1,6 +1,7 @@
 //! SQL on the ledger's tables. Dates cross the wire as ISO text.
 use crate::LedgerError;
 use crate::events::OutboxRow;
+use crate::prepared::Prepared;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
@@ -49,10 +50,12 @@ fn date(s: String) -> Date {
 /// Lock the account row (`FOR UPDATE`) and read it, or `None` if there is no such account.
 pub async fn lock_account(
     c: &impl GenericClient,
+    p: &Prepared,
     id: i64,
 ) -> Result<Option<AccountRow>, LedgerError> {
-    let row = c
+    let row = p
         .query_opt(
+            c,
             "SELECT a.transit_id, t.time_zone, a.product, a.opened_on::text, a.open_day::text,
                     a.engine_state, a.pending, a.version, a.day_end_failed::text, a.failure_announced,
                     a.last_hash, a.failed_through::text
@@ -81,10 +84,12 @@ pub async fn lock_account(
 
 pub async fn update_account(
     c: &impl GenericClient,
+    p: &Prepared,
     id: i64,
     u: &AccountUpdate,
 ) -> Result<(), LedgerError> {
-    c.execute(
+    p.execute(
+        c,
         "UPDATE account SET open_day = $2::text::date, engine_state = $3, pending = $4, version = $5,
                 day_end_failed = $6::text::date, failure_announced = $7, last_hash = $8,
                 failed_through = $9::text::date
@@ -108,10 +113,12 @@ pub async fn update_account(
 /// The transit's time zone, if the transit exists.
 pub async fn transit_time_zone(
     c: &impl GenericClient,
+    p: &Prepared,
     transit_id: i32,
 ) -> Result<Option<String>, LedgerError> {
-    let row = c
+    let row = p
         .query_opt(
+            c,
             "SELECT time_zone FROM transit WHERE id = $1",
             &[&transit_id],
         )
@@ -122,6 +129,7 @@ pub async fn transit_time_zone(
 /// Ledger entries for `postings`, all booked on `booking_date`.
 pub async fn insert_ledger(
     c: &impl GenericClient,
+    p: &Prepared,
     account_id: i64,
     booking_date: Date,
     txn_id: Option<Uuid>,
@@ -140,7 +148,8 @@ pub async fn insert_ledger(
         .map(|t| t.parent.map(|p| p as i64))
         .collect();
     let adj: Vec<bool> = postings.iter().map(|t| t.adjustment).collect();
-    c.execute(
+    p.execute(
+        c,
         "INSERT INTO ledger_entry (account_id, sequence, booking_date, value_date, txn_type, amount,
                                    system_generated, parent_sequence, adjustment, txn_id)
          SELECT $1, s, $2::text::date, v::date, t, am, sg, p, adj, $3
@@ -156,11 +165,13 @@ pub async fn insert_ledger(
 /// order: the history `post_back_valued` needs.
 pub async fn history(
     c: &impl GenericClient,
+    p: &Prepared,
     account_id: i64,
     from: Date,
 ) -> Result<Vec<Transaction>, LedgerError> {
-    let rows = c
+    let rows = p
         .query(
+            c,
             "SELECT sequence, value_date::text, txn_type, amount, system_generated, parent_sequence, adjustment
              FROM ledger_entry WHERE account_id = $1 AND value_date >= $2::text::date
              ORDER BY sequence",
@@ -204,6 +215,7 @@ impl Stamps {
 /// may appear once.
 pub async fn insert_outbox(
     c: &impl GenericClient,
+    p: &Prepared,
     rows: &[OutboxRow],
     stamps: Stamps,
 ) -> Result<(), LedgerError> {
@@ -216,8 +228,9 @@ pub async fn insert_outbox(
     let pay: Vec<&str> = rows.iter().map(|r| r.payload.as_str()).collect();
     let accepted = stamps.accepted_at.map(|t| t.to_string());
     let handled = stamps.handled_at.map(|t| t.to_string());
-    let written: Vec<i64> = c
+    let written: Vec<i64> = p
         .query(
+            c,
             "INSERT INTO outbox (event_id, account_id, transit_id, payload, accepted_at, handled_at)
              SELECT e, a, t, p, $5::text::timestamptz, $6::text::timestamptz
              FROM unnest($1::text[], $2::bigint[], $3::integer[], $4::text[]) AS u(e, a, t, p)
@@ -228,15 +241,20 @@ pub async fn insert_outbox(
         .iter()
         .map(|r| r.get(0))
         .collect();
-    c.execute("DELETE FROM outbox WHERE id = ANY($1)", &[&written])
+    p.execute(c, "DELETE FROM outbox WHERE id = ANY($1)", &[&written])
         .await?;
     Ok(())
 }
 
 /// Serialise commands with the same `txn_id` until the transaction ends, so a concurrent retry
 /// waits and then finds the first one's outcome.
-pub async fn lock_command(c: &impl GenericClient, txn_id: Uuid) -> Result<(), LedgerError> {
-    c.execute(
+pub async fn lock_command(
+    c: &impl GenericClient,
+    p: &Prepared,
+    txn_id: Uuid,
+) -> Result<(), LedgerError> {
+    p.execute(
+        c,
         "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
         &[&txn_id.to_string()],
     )
@@ -247,10 +265,12 @@ pub async fn lock_command(c: &impl GenericClient, txn_id: Uuid) -> Result<(), Le
 /// The command and outcome stored for `txn_id`, if it was decided.
 pub async fn outcome(
     c: &impl GenericClient,
+    p: &Prepared,
     txn_id: Uuid,
 ) -> Result<Option<(Value, Value)>, LedgerError> {
-    let row = c
+    let row = p
         .query_opt(
+            c,
             "SELECT command, outcome FROM command_outcome WHERE txn_id = $1",
             &[&txn_id],
         )
@@ -260,11 +280,13 @@ pub async fn outcome(
 
 pub async fn record_outcome(
     c: &impl GenericClient,
+    p: &Prepared,
     txn_id: Uuid,
     command: &Value,
     outcome: &Value,
 ) -> Result<(), LedgerError> {
-    c.execute(
+    p.execute(
+        c,
         "INSERT INTO command_outcome (txn_id, command, outcome) VALUES ($1, $2, $3)",
         &[&txn_id, command, outcome],
     )

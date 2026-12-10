@@ -25,8 +25,16 @@ async fn an_account_row_reads_back_with_its_transits_time_zone_and_updates() {
     let mut db = support::start().await;
     let id = bare_account(&db.client).await;
     let tx = db.client.transaction().await.unwrap();
-    assert!(store::lock_account(&tx, id + 1).await.unwrap().is_none());
-    let row = store::lock_account(&tx, id).await.unwrap().unwrap();
+    assert!(
+        store::lock_account(&tx, &ledger::prepared::Prepared::off(), id + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let row = store::lock_account(&tx, &ledger::prepared::Prepared::off(), id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (row.transit_id, row.time_zone.as_str()),
         (1, "America/Toronto")
@@ -49,8 +57,13 @@ async fn an_account_row_reads_back_with_its_transits_time_zone_and_updates() {
         failed_through: Some(d(2027, 1, 3)),
         last_hash: Some("cd".repeat(32)),
     };
-    store::update_account(&tx, id, &update).await.unwrap();
-    let row = store::lock_account(&tx, id).await.unwrap().unwrap();
+    store::update_account(&tx, &ledger::prepared::Prepared::off(), id, &update)
+        .await
+        .unwrap();
+    let row = store::lock_account(&tx, &ledger::prepared::Prepared::off(), id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (row.open_day, row.version, row.day_end_failed),
         (d(2027, 1, 2), 3, Some(d(2027, 1, 2)))
@@ -81,23 +94,56 @@ async fn history_returns_postings_from_a_value_date_in_sequence_order() {
         p(3, d(2027, 1, 3), dec!(0.5), None),
         p(2, d(2027, 1, 2), dec!(-0.0000000001), Some(1)),
     ];
-    store::insert_ledger(&db.client, id, d(2027, 1, 1), None, &day1)
-        .await
-        .unwrap();
+    store::insert_ledger(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        id,
+        d(2027, 1, 1),
+        None,
+        &day1,
+    )
+    .await
+    .unwrap();
     let txn = Uuid::now_v7();
-    store::insert_ledger(&db.client, id, d(2027, 1, 3), Some(txn), &day3)
-        .await
-        .unwrap();
-    store::insert_ledger(&db.client, id, d(2027, 1, 3), None, &[])
-        .await
-        .unwrap();
-    let h = store::history(&db.client, id, d(2027, 1, 2)).await.unwrap();
+    store::insert_ledger(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        id,
+        d(2027, 1, 3),
+        Some(txn),
+        &day3,
+    )
+    .await
+    .unwrap();
+    store::insert_ledger(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        id,
+        d(2027, 1, 3),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let h = store::history(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        id,
+        d(2027, 1, 2),
+    )
+    .await
+    .unwrap();
     assert_eq!(h, vec![day3[1].clone(), day3[0].clone()]);
     assert_eq!(
-        store::history(&db.client, id, d(2027, 1, 1))
-            .await
-            .unwrap()
-            .len(),
+        store::history(
+            &db.client,
+            &ledger::prepared::Prepared::off(),
+            id,
+            d(2027, 1, 1)
+        )
+        .await
+        .unwrap()
+        .len(),
         3
     );
     let booked: Vec<(String, Option<Uuid>)> = db
@@ -123,9 +169,14 @@ async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     let db = support::start().await;
     let mut ev = AccountEvents::new(9, 1, 0, None, "2027-01-01T17:00:00Z".parse().unwrap());
     ev.day_end_failed(d(2027, 1, 2), d(2027, 1, 1), d(2027, 1, 1), "x");
-    store::insert_outbox(&db.client, &ev.rows, Stamps::NONE)
-        .await
-        .unwrap();
+    store::insert_outbox(
+        &db.client,
+        &ledger::prepared::Prepared::off(),
+        &ev.rows,
+        Stamps::NONE,
+    )
+    .await
+    .unwrap();
     let left: i64 = db
         .client
         .query_one("SELECT count(*) FROM outbox", &[])
@@ -145,9 +196,14 @@ async fn outbox_rows_are_written_and_removed_in_the_same_transaction() {
     // one write holds an event id once
     let twice = [ev.rows.clone(), ev.rows.clone()].concat();
     assert!(
-        store::insert_outbox(&db.client, &twice, Stamps::NONE)
-            .await
-            .is_err()
+        store::insert_outbox(
+            &db.client,
+            &ledger::prepared::Prepared::off(),
+            &twice,
+            Stamps::NONE
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -186,9 +242,15 @@ async fn the_outbox_publication_publishes_inserts_only() {
 async fn an_outcome_is_recorded_once_with_its_command() {
     let db = support::start().await;
     let txn = Uuid::now_v7();
-    assert!(store::outcome(&db.client, txn).await.unwrap().is_none());
+    assert!(
+        store::outcome(&db.client, &ledger::prepared::Prepared::off(), txn)
+            .await
+            .unwrap()
+            .is_none()
+    );
     store::record_outcome(
         &db.client,
+        &ledger::prepared::Prepared::off(),
         txn,
         &json!({"a": 1}),
         &json!({"status": "accepted"}),
@@ -196,20 +258,35 @@ async fn an_outcome_is_recorded_once_with_its_command() {
     .await
     .unwrap();
     assert_eq!(
-        store::outcome(&db.client, txn).await.unwrap(),
+        store::outcome(&db.client, &ledger::prepared::Prepared::off(), txn)
+            .await
+            .unwrap(),
         Some((json!({"a": 1}), json!({"status": "accepted"})))
     );
     assert!(
-        store::record_outcome(&db.client, txn, &json!({}), &json!({}))
-            .await
-            .is_err()
+        store::record_outcome(
+            &db.client,
+            &ledger::prepared::Prepared::off(),
+            txn,
+            &json!({}),
+            &json!({})
+        )
+        .await
+        .is_err()
     );
 }
 
 #[tokio::test]
 async fn the_transit_time_zone_is_read() {
     let db = support::start().await;
-    let t = store::transit_time_zone(&db.client, 1).await.unwrap();
+    let t = store::transit_time_zone(&db.client, &ledger::prepared::Prepared::off(), 1)
+        .await
+        .unwrap();
     assert_eq!(t, Some("America/Toronto".to_string()));
-    assert_eq!(store::transit_time_zone(&db.client, 2).await.unwrap(), None);
+    assert_eq!(
+        store::transit_time_zone(&db.client, &ledger::prepared::Prepared::off(), 2)
+            .await
+            .unwrap(),
+        None
+    );
 }

@@ -64,6 +64,9 @@ fn identify(body: &Value) -> (String, Uuid) {
     (cmd.fifo_group(), cmd.txn_id())
 }
 
+/// Runs without a statement cache (`handle`), as before `PREPARED_STATEMENTS`.
+impl service::workers::HandleOn for Recorder {}
+
 impl Handler for Recorder {
     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {
         let (group, txn_id) = identify(body);
@@ -177,6 +180,9 @@ impl Pause {
         self.answer.lock().unwrap().clone()
     }
 }
+
+/// Runs without a statement cache (`handle`), as before `PREPARED_STATEMENTS`.
+impl service::workers::HandleOn for Pause {}
 
 impl Handler for Pause {
     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {

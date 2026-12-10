@@ -275,7 +275,13 @@ pub async fn freshness(stack: &dyn Stack) -> Result<Vec<String>, String> {
         .await
         .map_err(|e| format!("the ledger's database: {e}"))?;
     let mut reasons = Vec::new();
-    match ledger::clock::now(&c, ledger::clock::Clock::Simulated).await {
+    match ledger::clock::now(
+        &c,
+        &ledger::prepared::Prepared::off(),
+        ledger::clock::Clock::Simulated,
+    )
+    .await
+    {
         Ok(at) => reasons.push(format!("the ledger's clock is set (to {at})")),
         // unset: the one clock error a fresh stack gives
         Err(ledger::LedgerError::Clock(_)) => {}

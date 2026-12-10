@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 use service::sweep::{self, PAGE};
 use std::sync::Arc;
 use support::{SIM, at, broken_v2, d, running, v2};
-use tokio::sync::Mutex;
 use tower::ServiceExt;
 use transaction_rules::AccountTypeRuntime;
 use uuid::Uuid;
@@ -21,11 +20,12 @@ use uuid::Uuid;
 const TOKEN: &str = "operator-token-0123456789";
 
 async fn ops(url: &str, rt: AccountTypeRuntime) -> axum::Router {
-    let api = Api {
-        db: Arc::new(service::db::api(url).await.unwrap()),
-        operator: Arc::new(Mutex::new(service::db::operator(url).await.unwrap())),
-        handler: Arc::new(LedgerHandler { rt, clock: SIM }),
-    };
+    let api = Api::new(
+        vec![service::db::api(url).await.unwrap()],
+        false,
+        service::db::operator(url).await.unwrap(),
+        Arc::new(LedgerHandler { rt, clock: SIM }),
+    );
     service::operator::router(api, TOKEN.into())
 }
 

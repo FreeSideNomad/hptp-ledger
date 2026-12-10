@@ -3,6 +3,7 @@ use crate::metrics as names;
 use crate::{db, shutdown};
 use intake::handler::LedgerHandler;
 use ledger::commands::Outcome;
+use ledger::prepared::Prepared;
 use metrics::{Counter, Histogram};
 use reliable_command::worker::{self, Config, Failure, Handler};
 use serde_json::Value;
@@ -33,18 +34,76 @@ impl Drop for Holding {
 }
 
 /// A handler that can say more than `Ok`: the posting's outcome, so a rejection is told from an
-/// acceptance.
+/// acceptance. It runs through `p`, the connection's statement cache.
 pub trait Run: Handler {
     fn run(
         &self,
         c: &mut Client,
+        p: &Prepared,
         body: &Value,
     ) -> impl Future<Output = (Result<(), Failure>, Option<Outcome>)> + Send;
 }
 
 impl Run for LedgerHandler {
-    async fn run(&self, c: &mut Client, body: &Value) -> (Result<(), Failure>, Option<Outcome>) {
-        self.handle_detailed(c, body).await
+    async fn run(
+        &self,
+        c: &mut Client,
+        p: &Prepared,
+        body: &Value,
+    ) -> (Result<(), Failure>, Option<Outcome>) {
+        self.handle_detailed_with(c, p, body).await
+    }
+}
+
+/// A handler a worker runs on its connection's statement cache (`PREPARED_STATEMENTS`): the
+/// worker makes one [`Prepared`] per connection and passes it next to the client. The default
+/// ignores it and calls [`Handler::handle`], as before the cache.
+pub trait HandleOn: Handler {
+    fn handle_on(
+        &self,
+        c: &mut Client,
+        p: &Prepared,
+        body: &Value,
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        let _ = p;
+        self.handle(c, body)
+    }
+}
+
+impl HandleOn for LedgerHandler {
+    async fn handle_on(&self, c: &mut Client, p: &Prepared, body: &Value) -> Result<(), Failure> {
+        self.handle_detailed_with(c, p, body).await.0
+    }
+}
+
+impl<H: Run> HandleOn for Counted<H> {
+    async fn handle_on(&self, c: &mut Client, p: &Prepared, body: &Value) -> Result<(), Failure> {
+        self.observe_from(body, self.inner.run(c, p, body)).await
+    }
+}
+
+/// `handler` on one connection: its `handle` is the handler's `handle_on` with the connection's
+/// statement cache.
+struct OnPrepared<'a, H> {
+    handler: &'a H,
+    prepared: &'a Prepared,
+}
+
+impl<H: HandleOn> Handler for OnPrepared<'_, H> {
+    fn handle(
+        &self,
+        c: &mut Client,
+        body: &Value,
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        self.handler.handle_on(c, self.prepared, body)
+    }
+
+    fn cancelled(
+        &self,
+        tx: &Transaction<'_>,
+        body: &Value,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.handler.cancelled(tx, body)
     }
 }
 
@@ -166,7 +225,7 @@ impl<H: Run> Counted<H> {
 
 impl<H: Run> Handler for Counted<H> {
     async fn handle(&self, c: &mut Client, body: &Value) -> Result<(), Failure> {
-        self.observe_from(body, self.inner.run(c, body)).await
+        self.handle_on(c, &Prepared::off(), body).await
     }
 
     async fn cancelled(&self, tx: &Transaction<'_>, body: &Value) -> Result<(), String> {
@@ -284,9 +343,11 @@ pub async fn run_loop<R: RunOnce>(
 }
 
 /// `reliable_command::worker::run`, timed: set the connection's `statement_timeout`, then
-/// [`run_loop`] on `worker::run_once`. On a database error it returns the error.
-pub async fn run<H: Handler>(
+/// [`run_loop`] on `worker::run_once`, with `handler` running on `prepared`, the connection's
+/// statement cache. On a database error it returns the error.
+pub async fn run<H: HandleOn>(
     c: &mut Client,
+    prepared: &Prepared,
     queue: &reliable_command::queue::Queue,
     handler: &H,
     cfg: &Config,
@@ -304,10 +365,11 @@ pub async fn run<H: Handler>(
         outer.reconnect_from = outer.reconnect_from.or(Some(set));
         return Err(e);
     }
+    let handler = OnPrepared { handler, prepared };
     let mut once = OnConnection {
         c,
         queue,
-        handler,
+        handler: &handler,
         cfg,
     };
     run_loop(&mut once, outer, cfg.idle, stop).await
@@ -317,13 +379,16 @@ pub async fn run<H: Handler>(
 /// or at once while connecting. [`run`] returns on a database error; then this reconnects and
 /// runs it again. `live` counts this worker while it holds a connection and runs on it.
 /// `cell` is the one `handler` sets (a [`Counted`]'s); a handler that sets none makes every
-/// read count as `tsq_unread`.
-pub async fn supervise<H: Handler + Send + Sync + 'static>(
+/// read count as `tsq_unread`. Each connection gets a new statement cache, on when
+/// `prepared_statements` is (`PREPARED_STATEMENTS`).
+#[allow(clippy::too_many_arguments)]
+pub async fn supervise<H: HandleOn + Send + Sync + 'static>(
     url: String,
     handler: Arc<H>,
     n: usize,
     cell: Cell,
     cfg: Config,
+    prepared_statements: bool,
     stop: watch::Receiver<bool>,
     live: Arc<AtomicUsize>,
 ) {
@@ -337,7 +402,18 @@ pub async fn supervise<H: Handler + Send + Sync + 'static>(
         match connected {
             Ok(mut c) => {
                 let _live = Holding::new(&live);
-                match run(&mut c, &queue, &*handler, &cfg, stop.clone(), &mut outer).await {
+                let prepared = Prepared::new(prepared_statements);
+                let ran = run(
+                    &mut c,
+                    &prepared,
+                    &queue,
+                    &*handler,
+                    &cfg,
+                    stop.clone(),
+                    &mut outer,
+                )
+                .await;
+                match ran {
                     Ok(()) => return,
                     Err(e) => tracing::warn!("worker: {e}; reconnecting"),
                 }

@@ -12,19 +12,19 @@ use reliable_command::worker;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::{SIM, at, queued, v2};
-use tokio::sync::Mutex;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn api(url: &str) -> Api {
-    Api {
-        db: Arc::new(ledger::db::connect(url).await.unwrap()),
-        operator: Arc::new(Mutex::new(ledger::db::connect(url).await.unwrap())),
-        handler: Arc::new(LedgerHandler {
+    Api::new(
+        vec![ledger::db::connect(url).await.unwrap()],
+        false,
+        ledger::db::connect(url).await.unwrap(),
+        Arc::new(LedgerHandler {
             rt: v2(),
             clock: SIM,
         }),
-    }
+    )
 }
 
 /// The command API.
@@ -337,4 +337,40 @@ async fn an_amount_of_29_significant_digits_is_refused_naming_the_cap() {
         json.to_string().contains("at most 28 significant digits"),
         "{json}"
     );
+}
+
+/// `API_DB_CONNECTIONS`: submissions are handed to the connections round-robin, so 30 over 3
+/// connections are 10 each, from any number of threads.
+#[test]
+fn the_round_robin_spreads_submissions_evenly() {
+    use intake::http::round_robin;
+    use std::sync::atomic::AtomicUsize;
+    let next = AtomicUsize::new(0);
+    let mut counts = [0usize; 3];
+    for _ in 0..30 {
+        counts[round_robin(&next, 3)] += 1;
+    }
+    assert_eq!(counts, [10, 10, 10]);
+    // one connection: always the first (API_DB_CONNECTIONS=1, today's behaviour)
+    let one = AtomicUsize::new(0);
+    assert!((0..10).all(|_| round_robin(&one, 1) == 0));
+    // concurrent callers
+    let next = Arc::new(AtomicUsize::new(0));
+    let picks: Vec<usize> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let next = next.clone();
+                s.spawn(move || (0..5).map(|_| round_robin(&next, 3)).collect::<Vec<_>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    let mut counts = [0usize; 3];
+    for i in picks {
+        counts[i] += 1;
+    }
+    assert_eq!(counts, [10, 10, 10]);
 }

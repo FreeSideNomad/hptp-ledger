@@ -6,6 +6,7 @@ use ledger::LedgerError;
 use ledger::clock::Clock;
 use ledger::commands::{self, Outcome};
 use ledger::open;
+use ledger::prepared::Prepared;
 use ledger::store::Stamps;
 use reliable_command::worker::{Failure, Handler};
 use serde_json::Value;
@@ -47,11 +48,23 @@ impl LedgerHandler {
         cmd: &Command,
         stamps: Stamps,
     ) -> Result<Option<Outcome>, LedgerError> {
+        self.execute_with(c, &Prepared::off(), cmd, stamps).await
+    }
+
+    /// [`LedgerHandler::execute`] through `prep`, `c`'s statement cache
+    /// (`PREPARED_STATEMENTS`).
+    pub async fn execute_with(
+        &self,
+        c: &mut Client,
+        prep: &Prepared,
+        cmd: &Command,
+        stamps: Stamps,
+    ) -> Result<Option<Outcome>, LedgerError> {
         match cmd {
-            Command::Open(o) => open::open_account(c, &self.rt, self.clock, o, stamps)
+            Command::Open(o) => open::open_account_with(c, prep, &self.rt, self.clock, o, stamps)
                 .await
                 .map(|_| None),
-            Command::Post(p) => commands::post(c, &self.rt, self.clock, p, stamps)
+            Command::Post(p) => commands::post_with(c, prep, &self.rt, self.clock, p, stamps)
                 .await
                 .map(Some),
         }
@@ -84,6 +97,16 @@ impl LedgerHandler {
         c: &mut Client,
         body: &Value,
     ) -> (Result<(), Failure>, Option<Outcome>) {
+        self.handle_detailed_with(c, &Prepared::off(), body).await
+    }
+
+    /// [`LedgerHandler::handle_detailed`] through `prep`, `c`'s statement cache.
+    pub async fn handle_detailed_with(
+        &self,
+        c: &mut Client,
+        prep: &Prepared,
+        body: &Value,
+    ) -> (Result<(), Failure>, Option<Outcome>) {
         let handled_at = Timestamp::now();
         let cmd: Command = match serde_json::from_value(body.clone()) {
             Ok(cmd) => cmd,
@@ -94,7 +117,9 @@ impl LedgerHandler {
                 );
             }
         };
-        let result = self.execute(c, &cmd, stamps_of(body, handled_at)).await;
+        let result = self
+            .execute_with(c, prep, &cmd, stamps_of(body, handled_at))
+            .await;
         (classify(&result), result.ok().flatten())
     }
 }

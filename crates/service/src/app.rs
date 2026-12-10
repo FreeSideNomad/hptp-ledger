@@ -14,19 +14,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_postgres::Client;
 
 /// How often the API's connections are checked.
 pub const WATCH_EVERY: Duration = Duration::from_secs(1);
 
-/// Completes, with what was lost, once either API connection is closed. The operator
+/// Completes, with what was lost, once any API connection is closed. The operator
 /// connection is checked only while no operator request holds it.
 async fn lost(api: &Api) -> String {
     loop {
         tokio::time::sleep(WATCH_EVERY).await;
-        if api.db.is_closed() {
+        if api.dbs.iter().any(Client::is_closed) {
             return "the API's database connection was lost".into();
         }
         if api.operator.try_lock().is_ok_and(|c| c.is_closed()) {
@@ -41,23 +41,41 @@ pub(crate) fn handler(product_path: &Path, clock: Clock) -> Result<Arc<LedgerHan
     Ok(Arc::new(LedgerHandler { rt, clock }))
 }
 
-/// The APIs' setup, once the schema is right: the handler, and the operator connection beside
-/// `c`, the connection submissions share.
+/// How the api's submissions reach the database: `API_DB_CONNECTIONS` and
+/// `PREPARED_STATEMENTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Submissions {
+    pub connections: usize,
+    pub prepared_statements: bool,
+}
+
+/// The APIs' setup, once the schema is right: the handler, the operator connection, and the
+/// connections for submissions: `first` (`api-<host>-1`) and, with more than one, the rest.
 pub(crate) async fn open_api(
     url: &str,
-    c: Client,
+    first: Client,
+    submissions: Submissions,
     product_path: &Path,
     clock: Clock,
 ) -> Result<Api, String> {
     let handler = handler(product_path, clock)?;
+    let mut dbs = vec![first];
+    for i in 2..=submissions.connections {
+        dbs.push(
+            db::api_at(url, i)
+                .await
+                .map_err(|e| format!("database: {e}"))?,
+        );
+    }
     let operator = db::operator(url)
         .await
         .map_err(|e| format!("database: {e}"))?;
-    Ok(Api {
-        db: Arc::new(c),
-        operator: Arc::new(Mutex::new(operator)),
+    Ok(Api::new(
+        dbs,
+        submissions.prepared_statements,
+        operator,
         handler,
-    })
+    ))
 }
 
 /// The command API, with `/health` (200 while the process serves: one that loses an API
@@ -152,7 +170,11 @@ pub async fn serve(
         intake::db::migrate(&mut c)
             .await
             .map_err(|e| format!("schema: {e}"))?;
-        open_api(&url, c, &config.product_path, config.clock).await
+        let submissions = Submissions {
+            connections: config.api_db_connections,
+            prepared_statements: config.prepared_statements,
+        };
+        open_api(&url, c, submissions, &config.product_path, config.clock).await
     };
     let api = tokio::select! {
         api = setup => api?,
@@ -171,6 +193,7 @@ pub async fn serve(
             n,
             cell,
             config.lease.worker_config(),
+            config.prepared_statements,
             stopped.clone(),
             live.clone(),
         ));

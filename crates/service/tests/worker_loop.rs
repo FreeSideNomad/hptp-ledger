@@ -23,7 +23,12 @@ impl Handler for Fake {
 }
 
 impl Run for Fake {
-    async fn run(&self, _: &mut Client, _: &Value) -> (Result<(), Failure>, Option<Outcome>) {
+    async fn run(
+        &self,
+        _: &mut Client,
+        _: &ledger::prepared::Prepared,
+        _: &Value,
+    ) -> (Result<(), Failure>, Option<Outcome>) {
         unreachable!("the fake run_once calls observe")
     }
 }

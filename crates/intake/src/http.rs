@@ -14,12 +14,14 @@ use axum::{Json, Router};
 use jiff::civil::Date;
 use ledger::commands::{Kind, Posting};
 use ledger::open::OpenAccount;
+use ledger::prepared::Prepared;
 use reliable_command::tsq::{self, CancelError};
 use rust_decimal::Decimal;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -27,12 +29,55 @@ use uuid::Uuid;
 /// What the routes share.
 #[derive(Clone)]
 pub struct Api {
-    /// For submissions: one connection, which tokio-postgres pipelines concurrent queries on.
-    pub db: Arc<Client>,
+    /// For submissions: `API_DB_CONNECTIONS` connections (1 by default), each of which
+    /// tokio-postgres pipelines concurrent queries on, handed out round-robin by [`Api::next`].
+    pub dbs: Arc<[Client]>,
+    /// Each of `dbs`'s statement cache (`PREPARED_STATEMENTS`), by the same index.
+    pub prepared: Arc<[Prepared]>,
+    /// The round-robin's counter.
+    next: Arc<AtomicUsize>,
     /// For the operator endpoints, which need transactions: one connection, one at a time.
     pub operator: Arc<Mutex<Client>>,
     /// Records what a cancel means.
     pub handler: Arc<LedgerHandler>,
+}
+
+impl Api {
+    /// The routes' state: `dbs` for submissions (at least one), each with a new statement
+    /// cache that is on when `prepared_statements` is; `operator` for the operator endpoints.
+    pub fn new(
+        dbs: Vec<Client>,
+        prepared_statements: bool,
+        operator: Client,
+        handler: Arc<LedgerHandler>,
+    ) -> Api {
+        assert!(
+            !dbs.is_empty(),
+            "the api needs a connection for submissions"
+        );
+        let prepared = dbs
+            .iter()
+            .map(|_| Prepared::new(prepared_statements))
+            .collect();
+        Api {
+            dbs: dbs.into(),
+            prepared,
+            next: Arc::default(),
+            operator: Arc::new(Mutex::new(operator)),
+            handler,
+        }
+    }
+
+    /// The connection for the next submission, with its statement cache: each in turn.
+    pub fn next(&self) -> (&Client, &Prepared) {
+        let i = round_robin(&self.next, self.dbs.len());
+        (&self.dbs[i], &self.prepared[i])
+    }
+}
+
+/// The next of `n` in turn: 0, 1, .., n - 1, 0, ..; `next` counts the calls.
+pub fn round_robin(next: &AtomicUsize, n: usize) -> usize {
+    next.fetch_add(1, Ordering::Relaxed) % n
 }
 
 /// The command API, for clients: open an account, deposit, withdraw.
@@ -148,7 +193,8 @@ fn internal(e: impl std::fmt::Display) -> Response {
 }
 
 async fn submit(api: &Api, cmd: Command) -> Response {
-    match submit::submit(&*api.db, api.handler.clock, &cmd).await {
+    let (db, prepared) = api.next();
+    match submit::submit_with(db, prepared, api.handler.clock, &cmd).await {
         Ok(_) => (
             StatusCode::ACCEPTED,
             Json(json!({ "txn_id": cmd.txn_id() })),

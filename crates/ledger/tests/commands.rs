@@ -5,23 +5,27 @@ use ledger::LedgerError;
 use ledger::commands::{self, Kind, Outcome, Posting};
 use ledger::dayend::StoredPending;
 use ledger::open::{self, OpenAccount};
+use ledger::prepared::Prepared;
 use ledger::store::Stamps;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use support::{SIM, at, broken_v2, d, event_types, events, partly_fixed_v2, v2};
+use support::{Db, SIM, at, broken_v2, d, event_types, events, partly_fixed_v2, v2};
 use tokio_postgres::Client;
 use transaction_rules::{
     AccountState, AccountTypeRuntime, ExternalTransaction, OpenParams, Pending,
 };
 use uuid::Uuid;
 
-async fn open_at(c: &mut Client, rt: &AccountTypeRuntime, local: &str) -> i64 {
-    at(c, local).await;
+/// The suite runs with the statement cache on or off (`PREPARED_STATEMENTS`, read by
+/// `support::prepared_on`): every helper goes through `db.prepared`, so the results are the
+/// same in both modes.
+async fn open_at(db: &mut Db, rt: &AccountTypeRuntime, local: &str) -> i64 {
+    at(&db.client, local).await;
     let cmd = OpenAccount {
         txn_id: Uuid::now_v7(),
         transit_id: 1,
     };
-    open::open_account(c, rt, SIM, &cmd, Stamps::NONE)
+    open::open_account_with(&mut db.client, &db.prepared, rt, SIM, &cmd, Stamps::NONE)
         .await
         .unwrap()
         .account_id
@@ -38,8 +42,10 @@ fn posting(account_id: i64, kind: Kind, amount: Decimal, value_date: Date) -> Po
     }
 }
 
-async fn post(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) -> Outcome {
-    commands::post(c, rt, SIM, cmd, Stamps::NONE).await.unwrap()
+async fn post(db: &mut Db, rt: &AccountTypeRuntime, cmd: &Posting) -> Outcome {
+    commands::post_with(&mut db.client, &db.prepared, rt, SIM, cmd, Stamps::NONE)
+        .await
+        .unwrap()
 }
 
 async fn state(c: &Client, id: i64) -> (AccountState, Option<Pending>, Option<String>, String) {
@@ -71,10 +77,10 @@ fn ext(kind: &str, amount: Decimal, value_date: Date) -> ExternalTransaction {
 async fn a_deposit_is_booked_with_its_event_and_the_pending_day_end_follows_it() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     at(&db.client, "2027-01-01T10:00").await;
     let cmd = posting(id, Kind::Deposit, dec!(1000.00), d(2027, 1, 1));
-    let outcome = post(&mut db.client, &rt, &cmd).await;
+    let outcome = post(&mut db, &rt, &cmd).await;
     assert_eq!(
         outcome,
         Outcome::Accepted {
@@ -125,9 +131,9 @@ async fn a_deposit_is_booked_with_its_event_and_the_pending_day_end_follows_it()
 async fn the_first_command_after_midnight_closes_the_day_first() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(1000.00), d(2027, 1, 1)),
     )
@@ -136,7 +142,7 @@ async fn the_first_command_after_midnight_closes_the_day_first() {
     let pending = pending.unwrap();
     at(&db.client, "2027-01-02T00:05").await;
     let outcome = post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Withdrawal, dec!(100.00), d(2027, 1, 2)),
     )
@@ -183,23 +189,23 @@ async fn the_first_command_after_midnight_closes_the_day_first() {
 async fn a_back_dated_deposit_sees_stored_and_just_rolled_postings() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(9000.00), d(2027, 1, 1)),
     )
     .await;
     at(&db.client, "2027-01-03T09:00").await; // rolls 1 and 2 January into the ledger
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(1.00), d(2027, 1, 3)),
     )
     .await;
     at(&db.client, "2027-01-05T09:00").await; // rolls 3 and 4 January in memory, then back-dates
     let cmd = posting(id, Kind::Deposit, dec!(2000.00), d(2027, 1, 2));
-    let outcome = post(&mut db.client, &rt, &cmd).await;
+    let outcome = post(&mut db, &rt, &cmd).await;
     assert!(matches!(outcome, Outcome::Accepted { value_date, .. } if value_date == d(2027, 1, 2)));
 
     // the same history through the engine alone
@@ -277,9 +283,9 @@ async fn a_back_dated_deposit_sees_stored_and_just_rolled_postings() {
 async fn rule_breaking_commands_are_rejected_as_events() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-02T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-02T09:00").await;
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(50.00), d(2027, 1, 2)),
     )
@@ -320,7 +326,7 @@ async fn rule_breaking_commands_are_rejected_as_events() {
         ),
     ];
     for (cmd, reason) in &cases {
-        match post(&mut db.client, &rt, cmd).await {
+        match post(&mut db, &rt, cmd).await {
             Outcome::Rejected {
                 reason: r, rule, ..
             } => {
@@ -355,14 +361,14 @@ async fn rule_breaking_commands_are_rejected_as_events() {
 async fn a_deposit_accepted_earlier_keeps_its_window_up_to_ten_days() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     at(&db.client, "2027-01-08T09:00").await;
     let ok = Posting {
         accepted_on: Some(d(2027, 1, 5)),
         ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 1))
     };
     assert!(matches!(
-        post(&mut db.client, &rt, &ok).await,
+        post(&mut db, &rt, &ok).await,
         Outcome::Accepted { .. }
     ));
     at(&db.client, "2027-01-12T09:00").await;
@@ -371,7 +377,7 @@ async fn a_deposit_accepted_earlier_keeps_its_window_up_to_ten_days() {
         ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 1))
     };
     assert!(
-        matches!(post(&mut db.client, &rt, &late).await, Outcome::Rejected { reason, .. } if reason == "invalid_value_date")
+        matches!(post(&mut db, &rt, &late).await, Outcome::Rejected { reason, .. } if reason == "invalid_value_date")
     );
 }
 
@@ -379,23 +385,31 @@ async fn a_deposit_accepted_earlier_keeps_its_window_up_to_ten_days() {
 async fn a_command_sent_again_returns_its_first_outcome() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 1));
-    let first = post(&mut db.client, &rt, &cmd).await;
+    let first = post(&mut db, &rt, &cmd).await;
     at(&db.client, "2027-01-02T09:00").await;
-    assert_eq!(post(&mut db.client, &rt, &cmd).await, first);
+    assert_eq!(post(&mut db, &rt, &cmd).await, first);
     assert_eq!(events(&db.client, id).await.len(), 2);
     let other = Posting {
         amount: dec!(11.00),
         ..cmd
     };
     assert!(matches!(
-        commands::post(&mut db.client, &rt, SIM, &other, Stamps::NONE).await,
+        commands::post_with(&mut db.client, &db.prepared, &rt, SIM, &other, Stamps::NONE).await,
         Err(LedgerError::Conflict(_))
     ));
     let missing = posting(id + 1, Kind::Deposit, dec!(1), d(2027, 1, 1));
     assert!(matches!(
-        commands::post(&mut db.client, &rt, SIM, &missing, Stamps::NONE).await,
+        commands::post_with(
+            &mut db.client,
+            &db.prepared,
+            &rt,
+            SIM,
+            &missing,
+            Stamps::NONE
+        )
+        .await,
         Err(LedgerError::NotFound(_))
     ));
 }
@@ -404,9 +418,9 @@ async fn a_command_sent_again_returns_its_first_outcome() {
 async fn a_transaction_after_which_the_day_end_fails_is_accepted_and_flags_the_account() {
     let mut db = support::start().await;
     let rt = broken_v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     let outcome = post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1)),
     )
@@ -415,7 +429,7 @@ async fn a_transaction_after_which_the_day_end_fails_is_accepted_and_flags_the_a
     let (_, pending, failed, _) = state(&db.client, id).await;
     assert_eq!((pending, failed.as_deref()), (None, Some("2027-01-01")));
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Withdrawal, dec!(100000.00), d(2027, 1, 1)),
     )
@@ -429,9 +443,9 @@ async fn a_transaction_after_which_the_day_end_fails_is_accepted_and_flags_the_a
 async fn a_flagged_account_refuses_commands_after_midnight_until_fixed() {
     let mut db = support::start().await;
     let broken = broken_v2();
-    let id = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &broken, "2027-01-01T09:00").await;
     post(
-        &mut db.client,
+        &mut db,
         &broken,
         &posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1)),
     )
@@ -439,7 +453,7 @@ async fn a_flagged_account_refuses_commands_after_midnight_until_fixed() {
     at(&db.client, "2027-01-02T09:00").await;
     let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 2));
     assert_eq!(
-        post(&mut db.client, &broken, &cmd).await,
+        post(&mut db, &broken, &cmd).await,
         Outcome::UnderRepair { day: d(2027, 1, 1) }
     );
     assert_eq!(events(&db.client, id).await.len(), 2);
@@ -458,7 +472,7 @@ async fn a_flagged_account_refuses_commands_after_midnight_until_fixed() {
 
     let fixed = v2();
     assert!(matches!(
-        post(&mut db.client, &fixed, &cmd).await,
+        post(&mut db, &fixed, &cmd).await,
         Outcome::Accepted { .. }
     ));
     assert_eq!(
@@ -484,9 +498,9 @@ async fn a_flagged_account_refuses_commands_after_midnight_until_fixed() {
 async fn a_command_queued_before_midnight_keeps_its_value_date() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, dec!(1000.00), d(2027, 1, 1)),
     )
@@ -497,7 +511,7 @@ async fn a_command_queued_before_midnight_keeps_its_value_date() {
         ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 1))
     };
     assert_eq!(
-        post(&mut db.client, &rt, &deposit).await,
+        post(&mut db, &rt, &deposit).await,
         Outcome::Accepted {
             booking_date: d(2027, 1, 2),
             value_date: d(2027, 1, 1),
@@ -509,7 +523,7 @@ async fn a_command_queued_before_midnight_keeps_its_value_date() {
         ..posting(id, Kind::Withdrawal, dec!(500.00), d(2027, 1, 1))
     };
     assert!(matches!(
-        post(&mut db.client, &rt, &withdrawal).await,
+        post(&mut db, &rt, &withdrawal).await,
         Outcome::Accepted { value_date, .. } if value_date == d(2027, 1, 1)
     ));
     let ev = events(&db.client, id).await;
@@ -531,7 +545,7 @@ async fn a_command_queued_before_midnight_keeps_its_value_date() {
 async fn the_value_date_windows_include_their_last_day() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     at(&db.client, "2027-01-11T09:00").await;
     let cases = [
         // (value date, accepted on, accepted?)
@@ -545,7 +559,7 @@ async fn the_value_date_windows_include_their_last_day() {
             accepted_on: Some(accepted),
             ..posting(id, Kind::Deposit, dec!(10.00), value_date)
         };
-        let outcome = post(&mut db.client, &rt, &cmd).await;
+        let outcome = post(&mut db, &rt, &cmd).await;
         assert_eq!(
             matches!(outcome, Outcome::Accepted { .. }),
             ok,
@@ -558,12 +572,12 @@ async fn the_value_date_windows_include_their_last_day() {
         ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 1))
     };
     assert!(matches!(
-        post(&mut db.client, &rt, &cmd).await,
+        post(&mut db, &rt, &cmd).await,
         Outcome::Rejected { .. }
     ));
     let trailing_zero = posting(id, Kind::Deposit, dec!(10.000), d(2027, 1, 12));
     assert!(matches!(
-        post(&mut db.client, &rt, &trailing_zero).await,
+        post(&mut db, &rt, &trailing_zero).await,
         Outcome::Accepted { .. }
     ));
 }
@@ -572,20 +586,21 @@ async fn the_value_date_windows_include_their_last_day() {
 async fn a_retry_with_another_scale_or_at_the_same_time_gets_the_first_outcome() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     let first = posting(id, Kind::Deposit, dec!(10.0), d(2027, 1, 1));
-    let outcome = post(&mut db.client, &rt, &first).await;
+    let outcome = post(&mut db, &rt, &first).await;
     let retry = Posting {
         amount: dec!(10.00),
         ..first
     };
-    assert_eq!(post(&mut db.client, &rt, &retry).await, outcome);
+    assert_eq!(post(&mut db, &rt, &retry).await, outcome);
 
     let cmd = posting(id, Kind::Deposit, dec!(20.00), d(2027, 1, 1));
     let mut other = ledger::db::connect(&db.url).await.unwrap();
+    let other_prepared = Prepared::new(support::prepared_on());
     let (a, b) = tokio::join!(
-        commands::post(&mut db.client, &rt, SIM, &cmd, Stamps::NONE),
-        commands::post(&mut other, &rt, SIM, &cmd, Stamps::NONE)
+        commands::post_with(&mut db.client, &db.prepared, &rt, SIM, &cmd, Stamps::NONE),
+        commands::post_with(&mut other, &other_prepared, &rt, SIM, &cmd, Stamps::NONE)
     );
     assert_eq!(a.unwrap(), b.unwrap());
     assert_eq!(
@@ -598,11 +613,11 @@ async fn a_retry_with_another_scale_or_at_the_same_time_gets_the_first_outcome()
 async fn a_command_after_a_fix_books_late_only_once_the_failure_was_announced() {
     let mut db = support::start().await;
     let broken = broken_v2();
-    let quiet = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
-    let announced = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
+    let quiet = open_at(&mut db, &broken, "2027-01-01T09:00").await;
+    let announced = open_at(&mut db, &broken, "2027-01-01T09:00").await;
     for id in [quiet, announced] {
         let cmd = posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1));
-        post(&mut db.client, &broken, &cmd).await;
+        post(&mut db, &broken, &cmd).await;
     }
     // what the sweep does after midnight (Task 9): publish day_end_failed and mark it
     db.client
@@ -617,7 +632,7 @@ async fn a_command_after_a_fix_books_late_only_once_the_failure_was_announced() 
     for id in [quiet, announced] {
         let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 2));
         assert!(matches!(
-            post(&mut db.client, &fixed, &cmd).await,
+            post(&mut db, &fixed, &cmd).await,
             Outcome::Accepted { .. }
         ));
     }
@@ -652,9 +667,9 @@ async fn a_command_after_a_fix_books_late_only_once_the_failure_was_announced() 
 async fn a_partial_fix_by_command_announces_the_next_failed_day() {
     let mut db = support::start().await;
     let broken = broken_v2();
-    let id = open_at(&mut db.client, &broken, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &broken, "2027-01-01T09:00").await;
     let big = posting(id, Kind::Deposit, dec!(950000.00), d(2027, 1, 1));
-    post(&mut db.client, &broken, &big).await;
+    post(&mut db, &broken, &big).await;
     // what the sweep does after midnight (Task 9): publish day_end_failed and mark it
     db.client
         .execute(
@@ -668,7 +683,7 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
     at(&db.client, "2027-01-04T09:00").await;
     let cmd = posting(id, Kind::Deposit, dec!(1.00), d(2027, 1, 4));
     assert_eq!(
-        post(&mut db.client, &partly_fixed_v2(), &cmd).await,
+        post(&mut db, &partly_fixed_v2(), &cmd).await,
         Outcome::UnderRepair { day: d(2027, 1, 2) }
     );
     let ev = events(&db.client, id).await;
@@ -702,7 +717,7 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
 
     // the full fix books 2 and 3 January on the repair day too
     assert!(matches!(
-        post(&mut db.client, &v2(), &cmd).await,
+        post(&mut db, &v2(), &cmd).await,
         Outcome::Accepted { .. }
     ));
     let closed: Vec<_> = events(&db.client, id)
@@ -728,10 +743,10 @@ async fn a_partial_fix_by_command_announces_the_next_failed_day() {
 async fn an_amount_too_large_to_store_is_rejected() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     let huge: Decimal = "10000000000000000000000000000".parse().unwrap(); // 10^28
     let out = post(
-        &mut db.client,
+        &mut db,
         &rt,
         &posting(id, Kind::Deposit, huge, d(2027, 1, 1)),
     )
@@ -746,12 +761,12 @@ async fn an_amount_too_large_to_store_is_rejected() {
 async fn a_value_date_after_the_business_date_is_rejected() {
     let mut db = support::start().await;
     let rt = v2();
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     let cmd = Posting {
         accepted_on: Some(d(2027, 1, 2)),
         ..posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 2))
     };
-    let out = post(&mut db.client, &rt, &cmd).await;
+    let out = post(&mut db, &rt, &cmd).await;
     assert!(
         matches!(&out, Outcome::Rejected { reason, .. } if reason == "invalid_value_date"),
         "{out:?}"
@@ -762,7 +777,7 @@ async fn a_value_date_after_the_business_date_is_rejected() {
 async fn commands_on_one_account_from_eight_connections_all_apply_in_turn() {
     let mut db = support::start().await;
     let rt = std::sync::Arc::new(v2());
-    let id = open_at(&mut db.client, &rt, "2027-01-01T09:00").await;
+    let id = open_at(&mut db, &rt, "2027-01-01T09:00").await;
     at(&db.client, "2027-01-03T09:00").await; // the first of them also rolls two days
     let mut runs = Vec::new();
     for _ in 0..8 {
@@ -770,7 +785,8 @@ async fn commands_on_one_account_from_eight_connections_all_apply_in_turn() {
         let rt = rt.clone();
         let cmd = posting(id, Kind::Deposit, dec!(10.00), d(2027, 1, 3));
         runs.push(tokio::spawn(async move {
-            commands::post(&mut c, &rt, SIM, &cmd, Stamps::NONE).await
+            let p = Prepared::new(support::prepared_on());
+            commands::post_with(&mut c, &p, &rt, SIM, &cmd, Stamps::NONE).await
         }));
     }
     for run in runs {
@@ -813,6 +829,14 @@ fn the_amount_rule_is_shared_with_the_intake() {
 fn post_is_send(c: &mut Client, rt: &AccountTypeRuntime, cmd: &Posting) {
     fn send<T: Send>(_: T) {}
     send(commands::post(c, rt, SIM, cmd, Stamps::NONE));
+    send(commands::post_with(
+        c,
+        &Prepared::new(true),
+        rt,
+        SIM,
+        cmd,
+        Stamps::NONE,
+    ));
     send(open::open_account(
         c,
         rt,

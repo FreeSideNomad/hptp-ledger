@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use ledger::db;
+use ledger::prepared::Prepared;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::postgres::Postgres;
@@ -11,6 +12,8 @@ pub const TIME_ZONE: &str = "America/Toronto";
 
 pub struct Db {
     pub client: Client,
+    /// `client`'s statement cache, on or off by [`prepared_on`].
+    pub prepared: Prepared,
     pub url: String,
     _container: ContainerAsync<Postgres>,
 }
@@ -36,8 +39,20 @@ pub async fn start() -> Db {
         .unwrap();
     Db {
         client,
+        prepared: Prepared::new(prepared_on()),
         url,
         _container: container,
+    }
+}
+
+/// Whether the suites that run commands through [`Db::prepared`] (`tests/commands.rs`) run
+/// with the statement cache: `PREPARED_STATEMENTS=on` in the test's environment; unset or `off`
+/// is today's prepare per query. Anything else fails the test, so a typo never passes silently.
+pub fn prepared_on() -> bool {
+    match std::env::var("PREPARED_STATEMENTS").as_deref() {
+        Err(_) | Ok("off") => false,
+        Ok("on") => true,
+        Ok(other) => panic!("PREPARED_STATEMENTS={other:?}: on or off"),
     }
 }
 

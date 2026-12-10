@@ -1,5 +1,6 @@
 //! The platform clock and business dates.
 use crate::LedgerError;
+use crate::prepared::Prepared;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use tokio_postgres::GenericClient;
@@ -31,9 +32,14 @@ pub fn from_row(row: &tokio_postgres::Row) -> Result<Timestamp, LedgerError> {
     Timestamp::from_microsecond(micros).map_err(|e| LedgerError::Clock(e.to_string()))
 }
 
-/// The platform clock now. Records no api stage: the intake prepares and times [`sql`] itself.
-pub async fn now(c: &impl GenericClient, clock: Clock) -> Result<Timestamp, LedgerError> {
-    from_row(&c.query_one(sql(clock), &[]).await?)
+/// The platform clock now, through `p`. Records no api stage: the intake prepares and times
+/// [`sql`] itself.
+pub async fn now(
+    c: &impl GenericClient,
+    p: &Prepared,
+    clock: Clock,
+) -> Result<Timestamp, LedgerError> {
+    from_row(&p.query_one(c, sql(clock), &[]).await?)
 }
 
 /// Set the simulated instant. It may stay the same or move forward, never backwards.

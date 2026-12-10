@@ -37,7 +37,11 @@ pub async fn api(
     let setup = async {
         schema::wait(&url, cfg.schema_wait).await?;
         let c = db::api(&url).await.map_err(|e| format!("database: {e}"))?;
-        open_api(&url, c, &cfg.product_path, cfg.clock).await
+        let submissions = app::Submissions {
+            connections: cfg.api_db_connections,
+            prepared_statements: cfg.prepared_statements,
+        };
+        open_api(&url, c, submissions, &cfg.product_path, cfg.clock).await
     };
     let api = tokio::select! {
         api = setup => api?,
@@ -76,6 +80,7 @@ pub async fn worker(
             n,
             cell,
             cfg.lease.worker_config(),
+            cfg.prepared_statements,
             stopped.clone(),
             live.clone(),
         ));

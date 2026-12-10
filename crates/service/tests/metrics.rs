@@ -52,6 +52,8 @@ async fn metrics_count_requests_workers_and_rolls() {
         sweep_interval: Duration::from_secs(5),
         lease: service::config::Lease::default(),
         metrics_addr: Some(metrics_addr),
+        api_db_connections: 1,
+        prepared_statements: false,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {

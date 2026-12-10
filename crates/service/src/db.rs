@@ -104,9 +104,24 @@ pub const SWEEP_NAME: &str = "sweep";
 /// The operator connection's `application_name`.
 pub const OPERATOR_NAME: &str = "operator";
 
-/// The connection submissions share.
+/// The api's first connection for submissions (`api-<host>-1`).
 pub async fn api(url: &str) -> Result<Client, Error> {
-    connect_as(url, &api_name(1)).await
+    api_at(url, 1).await
+}
+
+/// The api's connection `i` for submissions (1 for the first), named [`api_name`].
+pub async fn api_at(url: &str, i: usize) -> Result<Client, Error> {
+    connect_as(url, &api_name(i)).await
+}
+
+/// The api's `n` connections for submissions (`API_DB_CONNECTIONS`), named `api-<host>-1` to
+/// `api-<host>-<n>`.
+pub async fn apis(url: &str, n: usize) -> Result<Vec<Client>, Error> {
+    let mut dbs = Vec::with_capacity(n);
+    for i in 1..=n {
+        dbs.push(api_at(url, i).await?);
+    }
+    Ok(dbs)
 }
 
 /// The operator endpoints' connection.

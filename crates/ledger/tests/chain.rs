@@ -127,7 +127,10 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
     let before = last_hash(&db.client, a).await;
 
     let tx = db.client.transaction().await.unwrap();
-    let row = store::lock_account(&tx, a).await.unwrap().unwrap();
+    let row = store::lock_account(&tx, &ledger::prepared::Prepared::off(), a)
+        .await
+        .unwrap()
+        .unwrap();
     let mut ev = AccountEvents::new(
         a,
         TRANSIT,
@@ -143,6 +146,7 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
     );
     store::update_account(
         &tx,
+        &ledger::prepared::Prepared::off(),
         a,
         &store::AccountUpdate {
             open_day: row.open_day,
@@ -157,9 +161,14 @@ async fn a_rolled_back_write_leaves_the_chain_where_it_was() {
     )
     .await
     .unwrap();
-    store::insert_outbox(&tx, &ev.rows, Stamps::NONE)
-        .await
-        .unwrap();
+    store::insert_outbox(
+        &tx,
+        &ledger::prepared::Prepared::off(),
+        &ev.rows,
+        Stamps::NONE,
+    )
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
 
     assert_eq!(last_hash(&db.client, a).await, before);

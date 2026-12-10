@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// The shortest operator token accepted.
 pub const MIN_TOKEN_LEN: usize = 16;
+/// The most `API_DB_CONNECTIONS` accepted.
+pub const MAX_API_DB_CONNECTIONS: usize = 64;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -33,6 +35,12 @@ pub struct Config {
     /// `METRICS_ADDR`, optional (unset or empty: no endpoint): where `GET /metrics` is served,
     /// on its own listener.
     pub metrics_addr: Option<SocketAddr>,
+    /// `API_DB_CONNECTIONS`, default 1, 1 to [`MAX_API_DB_CONNECTIONS`]: the api's connections
+    /// for submissions (an experiment; 1 is today's one connection).
+    pub api_db_connections: usize,
+    /// `PREPARED_STATEMENTS`, `on` or `off` (default): each connection caches its hot statements
+    /// (an experiment; `off` is today's prepare per query).
+    pub prepared_statements: bool,
 }
 
 impl fmt::Debug for Config {
@@ -49,6 +57,8 @@ impl fmt::Debug for Config {
             .field("sweep_interval", &self.sweep_interval)
             .field("lease", &self.lease)
             .field("metrics_addr", &self.metrics_addr)
+            .field("api_db_connections", &self.api_db_connections)
+            .field("prepared_statements", &self.prepared_statements)
             .finish()
     }
 }
@@ -159,6 +169,10 @@ pub struct ApiConfig {
     pub schema_wait: Duration,
     /// `METRICS_ADDR`, optional (unset or empty: no endpoint).
     pub metrics_addr: Option<SocketAddr>,
+    /// `API_DB_CONNECTIONS`, default 1, 1 to [`MAX_API_DB_CONNECTIONS`].
+    pub api_db_connections: usize,
+    /// `PREPARED_STATEMENTS`, `on` or `off` (default).
+    pub prepared_statements: bool,
 }
 
 /// The `worker` role's settings.
@@ -173,6 +187,8 @@ pub struct WorkerConfig {
     pub lease: Lease,
     pub schema_wait: Duration,
     pub metrics_addr: Option<SocketAddr>,
+    /// `PREPARED_STATEMENTS`, `on` or `off` (default).
+    pub prepared_statements: bool,
 }
 
 /// The `sweep` role's settings.
@@ -207,7 +223,9 @@ debug_hiding_secrets!(ApiConfig {
     command_addr,
     operator_addr,
     schema_wait,
-    metrics_addr
+    metrics_addr,
+    api_db_connections,
+    prepared_statements
 });
 debug_hiding_secrets!(WorkerConfig {
     product_path,
@@ -216,7 +234,8 @@ debug_hiding_secrets!(WorkerConfig {
     workers,
     lease,
     schema_wait,
-    metrics_addr
+    metrics_addr,
+    prepared_statements
 });
 debug_hiding_secrets!(SweepConfig {
     product_path,
@@ -284,6 +303,24 @@ fn workers(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
     Ok(workers)
 }
 
+fn api_db_connections(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
+    let n: usize = parse(var, "API_DB_CONNECTIONS", "1")?;
+    if !(1..=MAX_API_DB_CONNECTIONS).contains(&n) {
+        return Err(format!(
+            "API_DB_CONNECTIONS must be 1 to {MAX_API_DB_CONNECTIONS}, not {n}"
+        ));
+    }
+    Ok(n)
+}
+
+fn prepared_statements(var: &impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match var("PREPARED_STATEMENTS").as_deref().unwrap_or("off") {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(format!("PREPARED_STATEMENTS={other:?}: on or off")),
+    }
+}
+
 fn metrics_addr(var: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAddr>, String> {
     telemetry::addr_from(var("METRICS_ADDR"))
 }
@@ -307,6 +344,8 @@ impl ApiConfig {
             operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
             metrics_addr: metrics_addr(&var)?,
+            api_db_connections: api_db_connections(&var)?,
+            prepared_statements: prepared_statements(&var)?,
         })
     }
 }
@@ -322,6 +361,7 @@ impl WorkerConfig {
             health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
             metrics_addr: metrics_addr(&var)?,
+            prepared_statements: prepared_statements(&var)?,
         })
     }
 }
@@ -354,6 +394,8 @@ impl Config {
             command_addr: parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?,
             operator_addr: parse(&var, "OPERATOR_ADDR", "0.0.0.0:8081")?,
             metrics_addr: metrics_addr(&var)?,
+            api_db_connections: api_db_connections(&var)?,
+            prepared_statements: prepared_statements(&var)?,
         })
     }
 }

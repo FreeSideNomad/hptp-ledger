@@ -5,6 +5,7 @@ use jiff::Timestamp;
 use ledger::LedgerError;
 use ledger::clock::{self, Clock};
 use ledger::commands::{self, Posting};
+use ledger::prepared::Prepared;
 use std::time::Instant;
 use tokio_postgres::{GenericClient, Row, types::ToSql};
 
@@ -18,23 +19,30 @@ async fn timed<T>(stage: &'static str, fut: impl Future<Output = T>) -> T {
 
 /// The intake's one way to run a statement: prepare it, then execute it, each timed into
 /// `hptp_api_stage_seconds` as `prepare` and `execute` (the same two round trips as passing the
-/// `&str` to `query`, split). A statement cache replaces the prepare here, and nowhere else.
+/// `&str` to `query`, split). The statement cache `p` replaces the prepare here, and nowhere
+/// else: on a hit nothing is prepared and no `prepare` is recorded. With `p` off every call
+/// prepares, as before.
 async fn query(
     c: &impl GenericClient,
-    sql: &str,
+    p: &Prepared,
+    sql: &'static str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Vec<Row>, tokio_postgres::Error> {
-    let stmt = timed("prepare", c.prepare(sql)).await?;
+    let stmt = match p.cached(sql) {
+        Some(stmt) => stmt,
+        None => timed("prepare", p.prepare(c, sql)).await?,
+    };
     timed("execute", c.query(&stmt, params)).await
 }
 
 /// [`query`] for at most one row.
 async fn query_opt(
     c: &impl GenericClient,
-    sql: &str,
+    p: &Prepared,
+    sql: &'static str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<Option<Row>, tokio_postgres::Error> {
-    Ok(query(c, sql, params).await?.into_iter().next())
+    Ok(query(c, p, sql, params).await?.into_iter().next())
 }
 
 /// Why a command was not queued.
@@ -81,15 +89,31 @@ pub async fn submit(
     clock: Clock,
     cmd: &Command,
 ) -> Result<i64, SubmitError> {
+    submit_with(c, &Prepared::off(), clock, cmd).await
+}
+
+/// [`submit`] through `prep`, `c`'s statement cache (`PREPARED_STATEMENTS`). The queue's `send`
+/// is `reliable_command`'s and stays unprepared (see `ledger::prepared`).
+pub async fn submit_with(
+    c: &impl GenericClient,
+    prep: &Prepared,
+    clock: Clock,
+    cmd: &Command,
+) -> Result<i64, SubmitError> {
     let problems = cmd.problems();
     if !problems.is_empty() {
         return Err(SubmitError::Invalid(problems));
     }
     let (cmd, canonical) = match cmd {
         Command::Open(o) => {
-            query_opt(c, "SELECT 1 FROM transit WHERE id = $1", &[&o.transit_id])
-                .await?
-                .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
+            query_opt(
+                c,
+                prep,
+                "SELECT 1 FROM transit WHERE id = $1",
+                &[&o.transit_id],
+            )
+            .await?
+            .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
             (
                 cmd.clone(),
                 serde_json::to_value(o).expect("a command serialises"),
@@ -98,6 +122,7 @@ pub async fn submit(
         Command::Post(p) => {
             let time_zone: String = query_opt(
                 c,
+                prep,
                 "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
                      WHERE a.id = $1",
                 &[&p.account_id],
@@ -105,7 +130,7 @@ pub async fn submit(
             .await?
             .ok_or(SubmitError::UnknownAccount(p.account_id))?
             .get(0);
-            let clock_row = query_opt(c, clock::sql(clock), &[])
+            let clock_row = query_opt(c, prep, clock::sql(clock), &[])
                 .await?
                 .ok_or_else(|| SubmitError::Clock("the clock returned no row".into()))?;
             let today = clock::date_in(clock::from_row(&clock_row)?, &time_zone)?;
@@ -119,6 +144,7 @@ pub async fn submit(
     };
     let stored = query_opt(
         c,
+        prep,
         "SELECT command FROM command_outcome WHERE txn_id = $1",
         &[&cmd.txn_id()],
     )
