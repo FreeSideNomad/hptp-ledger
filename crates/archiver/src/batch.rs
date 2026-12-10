@@ -14,16 +14,19 @@ pub struct Batch {
     pub last: i64,
     pub date: Date,
     pub rows: Vec<Row>,
+    /// When its first row arrived: the start of the `batch_open` stage.
+    pub opened: Instant,
 }
 
 impl Batch {
-    fn new(row: Row) -> Self {
+    fn new(row: Row, now: Instant) -> Self {
         Batch {
             partition: row.kafka_partition,
             first: row.kafka_offset,
             last: row.kafka_offset,
             date: row.arrival_date(),
             rows: vec![row],
+            opened: now,
         }
     }
 
@@ -67,10 +70,10 @@ impl Batches {
             }
             Some((b, _)) if row.kafka_offset > b.last => {
                 closed = Some(b);
-                self.open.insert(p, (Batch::new(row), now));
+                self.open.insert(p, (Batch::new(row, now), now));
             }
             _ => {
-                self.open.insert(p, (Batch::new(row), now));
+                self.open.insert(p, (Batch::new(row, now), now));
             }
         }
         if self.open[&p].0.rows.len() >= self.max_events {
@@ -195,6 +198,44 @@ mod tests {
         b.push(row(0, 9, DAY), t);
         assert!(b.push(row(0, 2, DAY), t).is_none());
         assert_eq!(offsets(&b.due(t + Duration::from_secs(60))[0]), vec![2]);
+    }
+
+    #[test]
+    fn a_closed_batch_knows_when_its_first_row_arrived() {
+        let t = Instant::now();
+        let mut b = Batches::new(3, Duration::from_secs(60));
+        b.push(row(0, 1, "2027-01-04T23:59:58Z"), t);
+        b.push(
+            row(0, 2, "2027-01-04T23:59:59Z"),
+            t + Duration::from_secs(2),
+        );
+        // closed by the next date's row: opened at the first row, not at the closing one
+        let closed = b
+            .push(
+                row(0, 3, "2027-01-05T00:00:01Z"),
+                t + Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(closed.opened, t);
+        // closed by being full: opened by row 3, at 5 s
+        assert!(
+            b.push(
+                row(0, 4, "2027-01-05T00:00:02Z"),
+                t + Duration::from_secs(6)
+            )
+            .is_none()
+        );
+        let full = b
+            .push(
+                row(0, 5, "2027-01-05T00:00:03Z"),
+                t + Duration::from_secs(7),
+            )
+            .unwrap();
+        assert_eq!(full.opened, t + Duration::from_secs(5));
+        // closed by age
+        b.push(row(1, 1, DAY), t + Duration::from_secs(10));
+        let due = b.due(t + Duration::from_secs(70));
+        assert_eq!(due[0].opened, t + Duration::from_secs(10));
     }
 
     #[test]

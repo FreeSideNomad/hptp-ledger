@@ -195,8 +195,9 @@ pub fn steps(writes: &Writes) -> Vec<Step<'_>> {
     out
 }
 
-/// Execute `writes` in order in one transaction.
+/// Execute `writes` in order in one transaction. Its time is the GL's `store` stage.
 pub async fn commit(c: &mut Client, writes: &Writes) -> Result<(), GlError> {
+    let began = std::time::Instant::now();
     let tx = c.transaction().await?;
     for s in steps(writes) {
         match s {
@@ -242,6 +243,7 @@ pub async fn commit(c: &mut Client, writes: &Writes) -> Result<(), GlError> {
         })
         .sum();
     metrics::counter!("hptp_gl_lines_total").increment(lines as u64);
+    stages::record(stages::GL_STAGE, "store", began.elapsed());
     Ok(())
 }
 

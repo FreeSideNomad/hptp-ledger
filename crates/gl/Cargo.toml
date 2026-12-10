@@ -25,6 +25,7 @@ jiff.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 telemetry.workspace = true
+stages = { workspace = true, features = ["kafka"] }
 tracing-subscriber.workspace = true
 rdkafka.workspace = true
 bytes.workspace = true

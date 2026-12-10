@@ -16,6 +16,10 @@ use std::fmt;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+/// What a consumed message's event keeps until its batch is stored: its stamps and when it
+/// was received (microseconds since the epoch), by partition and offset.
+type Pending = BTreeMap<(i32, i64), (stages::EventStamps, i64)>;
+
 /// The topic, fixed by contract 2.
 pub const TOPIC: &str = "events";
 
@@ -151,6 +155,7 @@ pub async fn run(
     tracing::info!(partitions, ?committed, "archiving");
 
     let mut batches = Batches::new(config.max_events, config.max_age);
+    let mut pending = Pending::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut recommit = tokio::time::interval_at(tokio::time::Instant::now() + RECOMMIT, RECOMMIT);
     loop {
@@ -159,7 +164,9 @@ pub async fn run(
             m = consumer.recv() => {
                 let row = match m {
                     Ok(m) => {
+                        let received_us = stages::kafka::now_us();
                         let (partition, offset) = (m.partition(), m.offset());
+                        pending.insert((partition, offset), (stages::kafka::stamps(&m), received_us));
                         let at = m
                             .timestamp()
                             .to_millis()
@@ -174,13 +181,15 @@ pub async fn run(
                         continue;
                     }
                 };
-                if let Some(b) = batches.push(row, Instant::now()) {
-                    write(consumer, store, b, &mut committed).await?;
+                let now = Instant::now();
+                if let Some(b) = batches.push(row, now) {
+                    write(consumer, store, b, now, &mut committed, &mut pending).await?;
                 }
             }
             _ = tick.tick() => {
-                for b in batches.due(Instant::now()) {
-                    write(consumer, store, b, &mut committed).await?;
+                let now = Instant::now();
+                for b in batches.due(now) {
+                    write(consumer, store, b, now, &mut committed, &mut pending).await?;
                 }
             }
             _ = recommit.tick() => commit(consumer, &committed),
@@ -279,27 +288,53 @@ async fn start(
     Ok(offsets)
 }
 
-/// Write `b` as one file with one `PUT`; only then commit the offset after it.
+/// Record `d` under `stage` in `hptp_archiver_stage_seconds`.
+fn stage(stage: &'static str, d: Duration) {
+    stages::record(stages::ARCHIVER_STAGE, stage, d);
+}
+
+/// Write `b`, which closed at `closed`, as one file with one `PUT`; only then commit the offset
+/// after it. The batch's events are durable once it is committed: their legs are recorded then.
 async fn write(
     consumer: &StreamConsumer,
     store: &dyn ObjectStore,
     b: Batch,
+    closed: Instant,
     committed: &mut BTreeMap<i32, i64>,
+    pending: &mut Pending,
 ) -> Result<(), ArchiveError> {
+    stage("batch_open", closed.saturating_duration_since(b.opened));
     let bytes = file::write(&b.rows).map_err(ArchiveError::File)?;
     let path = b.path();
     let size = bytes.len() as u64;
+    let putting = Instant::now();
     store
         .put(&path, bytes.into())
         .await
         .map_err(ArchiveError::Store)?;
+    stage("put", putting.elapsed());
     // puts made: a batch re-put after an offset-commit failure is counted again, so this errs high
     metrics::counter!("hptp_archiver_objects_total").increment(1);
     metrics::counter!("hptp_archiver_bytes_total").increment(size);
     tracing::debug!(%path, rows = b.rows.len(), "written");
     let next = BTreeMap::from([(b.partition, b.last + 1)]);
+    let committing = Instant::now();
     commit(consumer, &next);
+    stage("commit", committing.elapsed());
     committed.extend(next);
+
+    let durable_us = stages::kafka::now_us();
+    let (from, to) = ((b.partition, i64::MIN), (b.partition, b.last));
+    let keys: Vec<_> = pending.range(from..=to).map(|(k, _)| *k).collect();
+    for k in keys {
+        if let Some((stamps, received_us)) = pending.remove(&k) {
+            // an event that an earlier batch's re-read left behind is dropped with the rest
+            if k.1 >= b.first {
+                stages::record_durable(&stamps, received_us, durable_us);
+            }
+        }
+    }
+    metrics::counter!("hptp_archiver_events_total").increment(b.rows.len() as u64);
     Ok(())
 }
 

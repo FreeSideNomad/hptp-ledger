@@ -15,7 +15,7 @@ use rdkafka::topic_partition_list::Offset;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use transaction_rules::AccountType;
 
 /// Contract 2's topic.
@@ -25,12 +25,23 @@ const GATHER: Duration = Duration::from_millis(100);
 /// How long a metadata or watermark request may take.
 const WATERMARK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The `application_name` of the GL's connections to PostgreSQL (the profiling spec's list).
+pub const APPLICATION_NAME: &str = "gl";
+
+/// The settings of a connection named [`APPLICATION_NAME`] to `url`.
+pub fn connection(url: &str) -> Result<tokio_postgres::Config, tokio_postgres::Error> {
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config.application_name(APPLICATION_NAME);
+    Ok(config)
+}
+
 impl Io<LedgerClient> {
     /// The binary's connections: the GL's database, the ledger as the repair role with the
-    /// deployment's product, and S3 (`AWS_*`, `GL_BUCKET`).
+    /// deployment's product, and S3 (`AWS_*`, `GL_BUCKET`). Both database connections are named
+    /// `gl`.
     pub async fn connect(config: &Config) -> Result<Io<LedgerClient>, GlError> {
-        let gl = ledger::db::connect(&config.database_url).await?;
-        let client = ledger::db::connect(&config.ledger_repair_url).await?;
+        let gl = ledger::db::connect_with(&connection(&config.database_url)?).await?;
+        let client = ledger::db::connect_with(&connection(&config.ledger_repair_url)?).await?;
         let product = ledger::product::load(&config.product_path)?
             .product()
             .clone();
@@ -54,6 +65,19 @@ pub fn posting_types(product: &AccountType) -> Vec<&str> {
         .map(|t| t.name.as_str())
         .filter(|n| ledger::events::posting_event_type(n, false).is_ok())
         .collect()
+}
+
+/// A message gathered into the turn's batch.
+struct Gathered {
+    key: String,
+    value: Vec<u8>,
+    seen: Timestamp,
+    partition: i32,
+    offset: i64,
+    /// The event's stamps, kept until its batch is stored.
+    stamps: stages::EventStamps,
+    /// When the message was received, in microseconds since the epoch.
+    received_us: i64,
 }
 
 /// One turn's work, for logs and tests.
@@ -149,6 +173,11 @@ async fn topic_exists(kafka: &StreamConsumer, stop: &AtomicBool) -> bool {
     false
 }
 
+/// Record `d` under `stage` in `hptp_gl_stage_seconds`.
+fn stage(stage: &'static str, d: Duration) {
+    stages::record(stages::GL_STAGE, stage, d);
+}
+
 impl Gl {
     /// Whether every partition assigned at start has been read to its high watermark then.
     fn barrier(&mut self) -> Result<bool, GlError> {
@@ -195,6 +224,8 @@ impl Gl {
         let mut out = Turn::default();
         self.state.new_turn();
         let mut batch = Vec::new();
+        let began = Instant::now();
+        let mut first: Option<Instant> = None;
         let deadline = tokio::time::Instant::now() + GATHER;
         while batch.len() < self.batch {
             let m = match tokio::time::timeout_at(deadline, self.kafka.recv()).await {
@@ -206,37 +237,67 @@ impl Gl {
                 ))) => continue,
                 Ok(Err(e)) => return Err(e.into()),
             };
+            let received_us = stages::kafka::now_us();
+            if first.is_none() {
+                let at = Instant::now();
+                first = Some(at);
+                stage("wait", at - began);
+            }
             let seen = m
                 .timestamp()
                 .to_millis()
                 .and_then(|ms| Timestamp::from_millisecond(ms).ok())
                 .unwrap_or(now);
-            batch.push((
-                String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned(),
-                m.payload().unwrap_or_default().to_vec(),
+            batch.push(Gathered {
+                key: String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned(),
+                value: m.payload().unwrap_or_default().to_vec(),
                 seen,
-                m.partition(),
-                m.offset(),
-            ));
+                partition: m.partition(),
+                offset: m.offset(),
+                stamps: stages::kafka::stamps(&m),
+                received_us,
+            });
         }
-        for (key, value, seen, partition, offset) in &batch {
+        match first {
+            Some(at) => stage("gather", at.elapsed()),
+            // the gather loop ended with no record yet: all of it was waiting
+            None => stage("wait", began.elapsed()),
+        }
+        let applying = Instant::now();
+        for g in &batch {
             out.outcomes.push(
                 self.state
-                    .handle(&mut io.ledger, key, value, *seen, now)
+                    .handle(&mut io.ledger, &g.key, &g.value, g.seen, now)
                     .await?,
             );
-            self.read_to.insert(*partition, offset + 1);
+            self.read_to.insert(g.partition, g.offset + 1);
         }
-        self.state.commit(&mut io.gl).await?;
         if !batch.is_empty() {
+            stage("apply", applying.elapsed());
+        }
+        // the batch's database statements (`store`, recorded by `store::commit`) are what makes
+        // its events durable here
+        self.state.commit(&mut io.gl).await?;
+        let durable_us = stages::kafka::now_us();
+        for g in &batch {
+            stages::record_durable(&g.stamps, g.received_us, durable_us);
+        }
+        metrics::counter!("hptp_gl_events_total").increment(batch.len() as u64);
+        if !batch.is_empty() {
+            let committing = Instant::now();
             self.kafka.commit_consumer_state(CommitMode::Sync)?;
+            stage("commit", committing.elapsed());
         }
         self.barrier()?;
+        let writing = Instant::now();
         out.written = self.state.write_days(&mut io.gl, &*io.objects).await?;
+        stage("write_days", writing.elapsed());
         out.retries = self.state.repair_due(&mut io.ledger, now).await;
         self.state.commit(&mut io.gl).await?;
+        let writing = Instant::now();
         out.written
             .extend(self.state.write_days(&mut io.gl, &*io.objects).await?);
+        stage("write_days", writing.elapsed());
         Ok(out)
     }
 }

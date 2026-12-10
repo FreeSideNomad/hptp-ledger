@@ -57,6 +57,7 @@ dependencies = [
  "parquet",
  "rdkafka",
  "serde_json",
+ "stages",
  "telemetry",
  "testcontainers",
  "tokio",
@@ -445,6 +446,7 @@ dependencies = [
  "gl",
  "jiff",
  "ledger",
+ "metrics",
  "mongodb",
  "object_store",
  "parquet",
@@ -457,6 +459,7 @@ dependencies = [
  "serde_json",
  "skeleton",
  "stages",
+ "telemetry",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
@@ -1138,6 +1141,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "stages",
  "telemetry",
  "testcontainers",
  "testcontainers-modules",
@@ -3625,6 +3629,7 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "metrics",
+ "rdkafka",
 ]
 
 [[package]]

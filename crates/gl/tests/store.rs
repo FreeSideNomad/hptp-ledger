@@ -423,6 +423,12 @@ async fn writing_a_day_puts_the_manifest_last(pg: &Pg) {
     let text = metrics.render();
     assert_eq!(counter(&text, "hptp_gl_lines_total"), 2, "{text}");
     assert_eq!(counter(&text, "hptp_gl_manifests_total"), 1, "{text}");
+    // `ready`'s commit is the one `store` stage, rendered as a histogram
+    assert!(
+        text.contains("hptp_gl_stage_seconds_bucket{stage=\"store\",le=\"+Inf\"} 1"),
+        "{text}"
+    );
+    assert!(telemetry::unexpected_label_values(&text).is_empty());
 }
 
 /// The value of the unlabelled counter `name` in rendered Prometheus text.

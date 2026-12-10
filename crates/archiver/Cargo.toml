@@ -24,6 +24,7 @@ tokio.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 telemetry.workspace = true
+stages = { workspace = true, features = ["kafka"] }
 tracing-subscriber.workspace = true
 testcontainers = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }

@@ -125,15 +125,15 @@ async fn post(cl: &mut Cluster, account_id: i64, kind: Kind, amount: Decimal, va
         value_date: d(value),
         accepted_on: None,
     };
-    commands::post(
-        &mut cl.client,
-        &runtime(),
-        Clock::Simulated,
-        &cmd,
-        Stamps::NONE,
-    )
-    .await
-    .unwrap();
+    // a command's stamps as the api and a worker set them: accepted, then handled, a moment ago
+    let now = Timestamp::now();
+    let stamps = Stamps {
+        accepted_at: Some(now - SignedDuration::from_millis(40)),
+        handled_at: Some(now - SignedDuration::from_millis(10)),
+    };
+    commands::post(&mut cl.client, &runtime(), Clock::Simulated, &cmd, stamps)
+        .await
+        .unwrap();
 }
 
 /// The ids ascending, as the manifest lists them.
@@ -352,9 +352,13 @@ struct Run {
 
 async fn io(cl: &Cluster, config: &Config, objects: Arc<dyn ObjectStore>) -> Io<LedgerClient> {
     Io {
-        gl: ledger::db::connect(&config.database_url).await.unwrap(),
+        gl: ledger::db::connect_with(&consumer::connection(&config.database_url).unwrap())
+            .await
+            .unwrap(),
         ledger: LedgerClient {
-            client: ledger::db::connect(&cl.repair_url).await.unwrap(),
+            client: ledger::db::connect_with(&consumer::connection(&cl.repair_url).unwrap())
+                .await
+                .unwrap(),
             product: product(2),
         },
         objects,
@@ -454,6 +458,9 @@ async fn the_gl_writes_a_complete_day_that_matches_the_ledger(cl: &mut Cluster) 
         .await
         .unwrap();
     let (_minio, s3) = minio().await;
+    // this thread only: the test's runtime is current-thread, so the GL's loop records here
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
     at(&cl.client, "2027-01-04T10:00").await;
     let a = open_in(cl, T).await;
     let b = open_in(cl, T).await;
@@ -483,6 +490,63 @@ async fn the_gl_writes_a_complete_day_that_matches_the_ledger(cl: &mut Cluster) 
     assert!(totals.contains_key("cash"));
     assert_eq!(m["debit"], m["credit"]);
     assert!(manifest(&*s3, T, d("2027-01-05")).await.is_none());
+
+    // profiling: the stamped postings were consumed, so the five legs, the events counter and
+    // each of the GL's stages have been recorded
+    let text = metrics.render();
+    assert!(
+        counter(&text, "hptp_gl_events_total") >= 1.0,
+        "no hptp_gl_events_total in\n{text}"
+    );
+    for leg in [
+        "queue_wait",
+        "ledger_to_kafka",
+        "kafka_to_consumer",
+        "receive_to_durable",
+        "accept_to_applied",
+    ] {
+        assert!(
+            stage_count(&text, "hptp_event_stage_seconds", leg) >= 1.0,
+            "leg {leg} in\n{text}"
+        );
+    }
+    for stage in ["wait", "gather", "apply", "store", "commit", "write_days"] {
+        assert!(
+            stage_count(&text, "hptp_gl_stage_seconds", stage) >= 1.0,
+            "stage {stage} in\n{text}"
+        );
+        assert!(
+            text.contains(&format!("hptp_gl_stage_seconds_bucket{{stage=\"{stage}\"")),
+            "{stage} is not a histogram in\n{text}"
+        );
+    }
+    assert!(telemetry::unexpected_label_values(&text).is_empty());
+    // both of the GL's connections are named `gl`
+    let named: i64 = cl
+        .client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'gl'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(named >= 1, "no connection named gl");
+}
+
+/// The value of the unlabelled counter `name` in rendered Prometheus text; 0 if it has none.
+fn counter(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// The `_count` of `family`'s histogram for `stage` in rendered Prometheus text.
+fn stage_count(text: &str, family: &str, stage: &str) -> f64 {
+    let prefix = format!("{family}_count{{stage=\"{stage}\"}} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix)?.parse().ok())
+        .unwrap_or(0.0)
 }
 
 /// A gap: two deposits the GL has not read, and their last event handed to it directly. One

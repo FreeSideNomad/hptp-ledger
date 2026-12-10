@@ -11,6 +11,7 @@ use object_store::ObjectStore;
 use rdkafka::ClientConfig;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
+use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -153,12 +154,30 @@ impl Env {
             .create()
             .unwrap();
         let key = (100 + partition).to_string();
+        // the stamps Debezium adds, in the form it renders (an RFC 3339 string, PROVISIONAL until
+        // `cdc/tests/debezium.rs` has run), a command's 2 ms and 1 ms before the message's time
+        let stamp = |before_ms: i64| {
+            Timestamp::from_millisecond(at_ms - before_ms)
+                .unwrap()
+                .to_string()
+        };
+        let (accepted, handled) = (stamp(2), stamp(1));
+        let headers = OwnedHeaders::new()
+            .insert(Header {
+                key: stages::ACCEPTED_AT_HEADER,
+                value: Some(accepted.as_bytes()),
+            })
+            .insert(Header {
+                key: stages::HANDLED_AT_HEADER,
+                value: Some(handled.as_bytes()),
+            });
         producer
             .send(
                 FutureRecord::to(TOPIC)
                     .partition(partition)
                     .key(&key)
                     .payload(value)
+                    .headers(headers)
                     .timestamp(at_ms),
                 Duration::from_secs(10),
             )
@@ -245,6 +264,14 @@ fn counter(text: &str, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no {name} in\n{text}"))
 }
 
+/// The `_count` of `family`'s histogram for `stage` in rendered Prometheus text.
+fn stage_count(text: &str, family: &str, stage: &str) -> usize {
+    let prefix = format!("{family}_count{{stage=\"{stage}\"}} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix)?.parse().ok())
+        .unwrap_or(0)
+}
+
 fn offsets(rows: &[Row]) -> Vec<i64> {
     rows.iter().map(|r| r.kafka_offset).collect()
 }
@@ -274,6 +301,36 @@ async fn every_message_is_archived_once_and_committed_after_its_file() {
     let text = metrics.render();
     assert_eq!(counter(&text, "hptp_archiver_objects_total"), files.len());
     assert_eq!(counter(&text, "hptp_archiver_bytes_total"), stored_bytes);
+    // profiling: every event was stamped, so every event has its five legs; each batch has its
+    // three stages; the events counter counts every event archived
+    assert_eq!(counter(&text, "hptp_archiver_events_total"), 30, "{text}");
+    for leg in [
+        "queue_wait",
+        "ledger_to_kafka",
+        "kafka_to_consumer",
+        "receive_to_durable",
+        "accept_to_applied",
+    ] {
+        assert_eq!(
+            stage_count(&text, "hptp_event_stage_seconds", leg),
+            30,
+            "{leg}\n{text}"
+        );
+    }
+    for stage in ["batch_open", "put", "commit"] {
+        assert_eq!(
+            stage_count(&text, "hptp_archiver_stage_seconds", stage),
+            files.len(),
+            "{stage}\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "hptp_archiver_stage_seconds_bucket{{stage=\"{stage}\""
+            )),
+            "{stage} is not a histogram in\n{text}"
+        );
+    }
+    assert!(telemetry::unexpected_label_values(&text).is_empty());
     let mut archived: BTreeMap<i32, Vec<&Row>> = BTreeMap::new();
     for (path, (_, rows)) in &files {
         let (first, last) = (rows[0].kafka_offset, rows[rows.len() - 1].kafka_offset);

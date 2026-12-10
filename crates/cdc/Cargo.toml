@@ -35,3 +35,5 @@ testcontainers.workspace = true
 testcontainers-modules.workspace = true
 recon.workspace = true
 futures.workspace = true
+telemetry.workspace = true
+metrics.workspace = true
