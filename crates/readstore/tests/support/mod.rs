@@ -333,3 +333,71 @@ pub async fn allow_postings(db: &mongodb::Database) {
         .await
         .unwrap();
 }
+
+/// Write `msgs` (key, value) to `topic` in order, with one producer: each to `partition`, or
+/// to the partition of its key when `None`.
+pub async fn produce_all(
+    brokers: &str,
+    topic: &str,
+    partition: Option<i32>,
+    msgs: &[(String, Vec<u8>)],
+) {
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+    let producer: FutureProducer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    for (key, value) in msgs {
+        let mut record = FutureRecord::to(topic).key(key).payload(value);
+        if let Some(p) = partition {
+            record = record.partition(p);
+        }
+        producer
+            .send(record, std::time::Duration::from_secs(10))
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap();
+    }
+}
+
+/// The offsets `group` has committed for partitions `0..partitions` of `topic`: `None` where
+/// it has committed none.
+pub fn committed(brokers: &str, group: &str, topic: &str, partitions: i32) -> Vec<Option<i64>> {
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::{Offset, TopicPartitionList};
+    let c: BaseConsumer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set("group.id", group)
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap();
+    let mut asked = TopicPartitionList::new();
+    for p in 0..partitions {
+        asked.add_partition(topic, p);
+    }
+    let got = c
+        .committed_offsets(asked, std::time::Duration::from_secs(10))
+        .unwrap();
+    (0..partitions)
+        .map(|p| match got.find_partition(topic, p).unwrap().offset() {
+            Offset::Offset(o) => Some(o),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The end (high watermark) of partitions `0..partitions` of `topic`.
+pub fn ends(brokers: &str, topic: &str, partitions: i32) -> Vec<i64> {
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    let c: BaseConsumer = rdkafka::ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    (0..partitions)
+        .map(|p| {
+            c.fetch_watermarks(topic, p, std::time::Duration::from_secs(10))
+                .unwrap()
+                .1
+        })
+        .collect()
+}

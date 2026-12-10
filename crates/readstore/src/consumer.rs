@@ -1,14 +1,18 @@
-//! The Kafka loop: one message at a time, its offset stored after `handle` returns and
-//! committed by librdkafka every 5 s, on a rebalance, and synchronously on the way out.
+//! The Kafka loop: batches of messages, gathered for up to `GATHER` and handled with
+//! `Handler::handle_batch`. The offsets of the prefix a batch handled are stored, and
+//! committed by librdkafka every 5 s, on a rebalance, and synchronously on the way out; the
+//! rest is kept for the next batch.
 use crate::config::Config;
-use crate::handler::Handler;
+use crate::handler::{Batch, Handler, Msg};
 use crate::store;
 use completeness::REPAIR_RETRY;
 use jiff::Timestamp;
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
-use rdkafka::message::Message;
+use rdkafka::message::{BorrowedMessage, Message};
+use rdkafka::{Offset, TopicPartitionList};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -129,13 +133,102 @@ fn group_state(kafka: &StreamConsumer, group: &str) -> String {
     }
 }
 
+/// How long a gather waits for messages, from its start.
+pub const GATHER: Duration = Duration::from_millis(100);
+
+/// What one gather did.
+enum Gathered {
+    /// At least one message was received.
+    Some,
+    /// The gather timed out with nothing.
+    Nothing,
+    /// `recv` failed: logged, and waited out.
+    Failed,
+}
+
+/// The parts of a Kafka message a batch needs, copied out of it.
+fn copy(m: &BorrowedMessage<'_>) -> Msg {
+    let seen = m
+        .timestamp()
+        .to_millis()
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        .unwrap_or_else(Timestamp::now);
+    Msg {
+        key: String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned(),
+        value: m.payload().unwrap_or_default().to_vec(),
+        seen,
+        partition: m.partition(),
+        offset: m.offset(),
+    }
+}
+
+/// Add to `pending` until it holds `batch` messages or `GATHER` has passed since the start.
+/// `recv` is awaited at least once, with no wait when `pending` is already full, so that
+/// librdkafka is polled between batches however long they take.
+async fn gather(kafka: &StreamConsumer, pending: &mut Vec<Msg>, batch: usize) -> Gathered {
+    let start = tokio::time::Instant::now();
+    let deadline = if pending.len() >= batch {
+        start
+    } else {
+        start + GATHER
+    };
+    let mut got = Gathered::Nothing;
+    loop {
+        match tokio::time::timeout_at(deadline, kafka.recv()).await {
+            Err(_) => return got,
+            Ok(Err(e)) => {
+                // librdkafka reconnects; a topic that does not exist yet is such an error
+                tracing::warn!(error = %e, "Kafka: going on in a second");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return Gathered::Failed;
+            }
+            Ok(Ok(m)) => {
+                pending.push(copy(&m));
+                got = Gathered::Some;
+            }
+        }
+        if pending.len() >= batch {
+            return got;
+        }
+    }
+}
+
+/// Store, for each partition of `handled`, its highest offset + 1, for librdkafka to commit.
+fn store_offsets(kafka: &StreamConsumer, topic: &str, handled: &[Msg]) -> Result<(), KafkaError> {
+    let mut next: BTreeMap<i32, i64> = BTreeMap::new();
+    for m in handled {
+        let o = next.entry(m.partition).or_insert(m.offset + 1);
+        *o = (*o).max(m.offset + 1);
+    }
+    if next.is_empty() {
+        return Ok(());
+    }
+    let mut list = TopicPartitionList::new();
+    for (p, o) in next {
+        list.add_partition_offset(topic, p, Offset::Offset(o))?;
+    }
+    kafka.store_offsets(&list)
+}
+
 /// Read `config.topic` in `config.group_id` until `stop` turns true (or its sender is gone),
-/// handling each message with `handler`. A store error stops it, after the offsets stored so
-/// far are committed.
+/// handling batches of up to `config.batch` messages with `handler`. A store error stops it,
+/// after the offsets stored so far are committed.
 pub async fn run(
     handler: &mut Handler,
     config: &Config,
+    stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    run_with(handler, config, stop, |_, _| false).await
+}
+
+/// [`run`], with a test hook: `after_batch` is called after each batch's offsets are stored,
+/// with the messages handed to `handle_batch` and what it did; true stops the loop.
+#[doc(hidden)]
+pub async fn run_with(
+    handler: &mut Handler,
+    config: &Config,
     mut stop: watch::Receiver<bool>,
+    mut after_batch: impl FnMut(&[Msg], &Batch) -> bool + Send,
 ) -> Result<(), Error> {
     let mut kafka = consumer(config)?;
     if !topic_exists(&kafka, &config.topic, &mut stop).await {
@@ -146,41 +239,30 @@ pub async fn run(
     let mut unassigned = Some(Instant::now());
     let retry_every = Duration::from_secs(REPAIR_RETRY.as_secs() as u64);
     let mut retried = Instant::now();
+    // received and not yet handled: what a batch left over, then the next messages
+    let mut pending: Vec<Msg> = Vec::new();
     let result = loop {
-        if *stop.borrow() {
+        // checked between batches: a stop waits for at most one
+        if *stop.borrow() || stop.has_changed().is_err() {
             break Ok(());
         }
         let mut due = retried.elapsed() >= retry_every;
-        tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() {
-                    break Ok(());
-                }
-                continue;
+        if let Gathered::Nothing = gather(&kafka, &mut pending, config.batch).await {
+            due = true;
+        }
+        if !pending.is_empty() {
+            let msgs = &pending[..pending.len().min(config.batch)];
+            let batch = match handler.handle_batch(msgs, Timestamp::now()).await {
+                Ok(b) => b,
+                Err(e) => break Err(e.into()),
+            };
+            if let Err(e) = store_offsets(&kafka, &config.topic, &msgs[..batch.handled]) {
+                break Err(e.into());
             }
-            r = tokio::time::timeout(Duration::from_secs(1), kafka.recv()) => match r {
-                Err(_) => due = true,
-                Ok(Err(e)) => {
-                    // librdkafka reconnects; a topic that does not exist yet is such an error
-                    tracing::warn!(error = %e, "Kafka: going on in a second");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Ok(Ok(m)) => {
-                    let key = String::from_utf8_lossy(m.key().unwrap_or_default()).into_owned();
-                    let now = Timestamp::now();
-                    let seen = m
-                        .timestamp()
-                        .to_millis()
-                        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-                        .unwrap_or(now);
-                    let value = m.payload().unwrap_or_default();
-                    if let Err(e) = handler.handle(&key, value, seen, now).await {
-                        break Err(e.into());
-                    }
-                    if let Err(e) = kafka.store_offset_from_message(&m) {
-                        break Err(e.into());
-                    }
-                }
+            let stop_now = after_batch(msgs, &batch);
+            pending.drain(..batch.handled);
+            if stop_now {
+                break Ok(());
             }
         }
         if due {
@@ -200,6 +282,8 @@ pub async fn run(
                         drop(kafka);
                         kafka = consumer(config)?;
                         kafka.subscribe(&[&config.topic])?;
+                        // the new consumer reads from the committed offsets again
+                        pending.clear();
                         unassigned = Some(Instant::now());
                     }
                 }
