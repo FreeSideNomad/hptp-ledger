@@ -590,7 +590,7 @@ impl Local {
             .await
             .expect("PostgreSQL's port");
         let admin_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
-        let mut client = ledger::db::connect(&admin_db_url)
+        let mut client = crate::db::connect(&admin_db_url)
             .await
             .expect("the admin connection");
         intake::db::migrate(&mut client)
@@ -750,7 +750,7 @@ impl Local {
     /// Waits until the connector and its task report RUNNING and the slot is active.
     async fn wait_running(&self) -> Result<(), String> {
         let url = format!("{}/connectors/ledger-outbox/status", self.connect_url);
-        let client = ledger::db::connect(&self.admin_db_url)
+        let client = crate::db::connect(&self.admin_db_url)
             .await
             .map_err(|e| e.to_string())?;
         for _ in 0..900 {

@@ -6,10 +6,12 @@
 //! (the published ports), `worker` (`WORKER_CONTAINERS` replicas, `WORKERS` each) and `sweep`.
 //!
 //! The settings are those of `deploy/stack/.env`, each overridden by the environment of the
-//! same name, as compose reads them. The ledger's `PRODUCT_PATH`, `WORKERS` and
-//! `WORKER_CONTAINERS` are this harness's: every compose call passes all three, so a restart
-//! keeps them, and the harness checks the worker containers' count and each one's `WORKERS`
-//! ([`Deployed::check_shape`]) at a run's start and after each restart.
+//! same name, as compose reads them. The ledger's `PRODUCT_PATH`, `WORKERS`,
+//! `WORKER_CONTAINERS`, `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS` are this
+//! harness's: every compose call passes them all, so a restart keeps them, and the harness
+//! checks the worker containers' count and each one's `WORKERS` ([`Deployed::check_shape`]) at
+//! a run's start and after each restart, and the api's settings in every ledger container
+//! ([`Deployed::check_api_settings`]) at a run's start.
 //!
 //! Every `docker` call goes through a [`Runner`], which tests replace with a fake.
 
@@ -270,6 +272,15 @@ struct LedgerSettings {
     shape: WorkerShape,
     /// The `api-extra` service's replicas (`API_EXTRA`): the api's replicas beyond the first.
     api_extra: u32,
+    /// Each api's database connections (`API_DB_CONNECTIONS`).
+    api_db_connections: u32,
+    /// The service's statement cache (`PREPARED_STATEMENTS`, `on` or `off`).
+    prepared_statements: bool,
+}
+
+/// `PREPARED_STATEMENTS` as the service reads it.
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 pub struct Deployed {
@@ -330,6 +341,12 @@ impl Deployed {
             containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
         };
         let api_extra = number("API_EXTRA", 0)?;
+        let api_db_connections = number("API_DB_CONNECTIONS", 1)?;
+        let prepared_statements = match settings.get("PREPARED_STATEMENTS").map(String::as_str) {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(v) => return Err(format!("PREPARED_STATEMENTS {v}: on or off")),
+        };
         Ok(Deployed {
             dir,
             reach,
@@ -342,6 +359,8 @@ impl Deployed {
                 product: DEFAULT_PRODUCT.into(),
                 shape,
                 api_extra,
+                api_db_connections,
+                prepared_statements,
             }),
             baseline: Mutex::new(BTreeMap::new()),
         })
@@ -387,8 +406,15 @@ impl Deployed {
             .clone()
     }
 
+    /// `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS` (on) as the next compose call sets them.
+    pub fn api_settings(&self) -> (u32, bool) {
+        let s = self.ledger_settings();
+        (s.api_db_connections, s.prepared_statements)
+    }
+
     /// `docker compose <args>`: its standard output, or its standard error as the error. Its
-    /// environment carries the ledger's `PRODUCT_PATH`, `WORKERS` and `WORKER_CONTAINERS`.
+    /// environment carries the ledger's `PRODUCT_PATH`, `WORKERS`, `WORKER_CONTAINERS`,
+    /// `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS`.
     pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
         let s = self.ledger_settings();
         let file = std::env::var_os("COMPOSE_FILE");
@@ -401,6 +427,14 @@ impl Deployed {
                 Some(s.shape.containers.to_string()),
             ),
             ("API_EXTRA".into(), Some(s.api_extra.to_string())),
+            (
+                "API_DB_CONNECTIONS".into(),
+                Some(s.api_db_connections.to_string()),
+            ),
+            (
+                "PREPARED_STATEMENTS".into(),
+                Some(on_off(s.prepared_statements).into()),
+            ),
         ];
         if let Some(p) = &self.project {
             env.push(("COMPOSE_PROJECT_NAME".into(), Some(p.clone())));
@@ -533,6 +567,61 @@ impl Deployed {
         self.check_api_extra(n).await
     }
 
+    /// Runs the api's settings (profiling spec, P3 and P1b): `API_DB_CONNECTIONS` and
+    /// `PREPARED_STATEMENTS` on every compose call from now, and `docker compose up -d
+    /// --no-deps api sweep`, which recreates the two if their settings changed; the workers
+    /// follow with [`Deployed::apply_shape`]. Then waits until both are healthy.
+    pub async fn apply_api_settings(
+        &self,
+        api_db_connections: u32,
+        prepared_statements: bool,
+    ) -> Result<(), String> {
+        {
+            let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            l.api_db_connections = api_db_connections;
+            l.prepared_statements = prepared_statements;
+        }
+        self.compose(&["up", "-d", "--no-deps", "api", "sweep"])
+            .await?;
+        self.wait_services_healthy(&["api", "sweep"]).await
+    }
+
+    /// Every running ledger container (`api`, `api-extra`, `worker`, `sweep`) runs with
+    /// `API_DB_CONNECTIONS` = `api_db_connections` and `PREPARED_STATEMENTS` as asked;
+    /// otherwise an error naming the container and what it runs with.
+    pub async fn check_api_settings(
+        &self,
+        api_db_connections: u32,
+        prepared_statements: bool,
+    ) -> Result<(), String> {
+        let want = [
+            ("API_DB_CONNECTIONS", api_db_connections.to_string()),
+            (
+                "PREPARED_STATEMENTS",
+                on_off(prepared_statements).to_string(),
+            ),
+        ];
+        let services = ["api", "api-extra", "worker", "sweep"];
+        for c in self.containers(&services).await? {
+            if c.state != "running" {
+                continue;
+            }
+            let env = self.env_of(&c.id).await?;
+            for (name, v) in &want {
+                let found = env_value(&env, name);
+                if found != Some(v.as_str()) {
+                    return Err(format!(
+                        "{} container {} runs with {name}={}, not {v}",
+                        c.service,
+                        c.id,
+                        found.unwrap_or("(unset)")
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The running `api-extra` containers are `n`; otherwise an error naming the count.
     pub async fn check_api_extra(&self, n: u32) -> Result<(), String> {
         let running = self
@@ -654,7 +743,7 @@ impl Deployed {
                 }),
                 Err(_) => false,
             };
-            if running && let Ok(c) = ledger::db::connect(&self.admin_db_url()).await {
+            if running && let Ok(c) = crate::db::connect(&self.admin_db_url()).await {
                 let active = c
                         .query_opt(
                             "SELECT 1 FROM pg_replication_slots WHERE slot_name = 'ledger_outbox' AND active",
@@ -840,6 +929,42 @@ impl Deployed {
             return Err(format!("no container for {}", missing.join(", ")));
         }
         Ok(states)
+    }
+}
+
+/// `docker stats` of the project's running containers (profiling spec, "Container CPU and
+/// memory"): `docker compose ps -q`, then one `docker stats --no-stream`.
+impl crate::profiling::sampler::StatsSource for Deployed {
+    fn stats(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<crate::profiling::sampler::ContainerStat>, String>> {
+        async move {
+            let ids: Vec<String> = self
+                .compose(&["ps", "-q"])
+                .await?
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            if ids.is_empty() {
+                return Ok(vec![]);
+            }
+            let mut args: Vec<String> = ["stats", "--no-stream", "--format", "{{json .}}"]
+                .map(String::from)
+                .to_vec();
+            args.extend(ids);
+            let out = self
+                .runner
+                .run(args, vec![])
+                .await
+                .map_err(|e| format!("docker stats: {e}"))?;
+            if !out.success {
+                return Err(format!("docker stats: {}", out.stderr.trim()));
+            }
+            crate::profiling::sampler::parse_docker_stats(&out.stdout)
+        }
+        .boxed()
     }
 }
 

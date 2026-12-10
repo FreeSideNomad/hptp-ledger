@@ -410,7 +410,13 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
         json!({
             "profile": "ci", "seed": 7, "workers": 8, "worker_containers": 1,
             "workers_total": 8, "accounts": 50, "commands_per_day": 3,
-            "shape": { "open": { "rate": 250.0 } }
+            "shape": { "open": { "rate": 250.0 } },
+            "api_replicas": 1, "api_db_connections": 1, "prepared_statements": false,
+            "profiling": {
+                "enabled": false, "window": "full_volume", "auto_explain_ms": 5,
+                "auto_explain_sample": 0.01, "wait_sample_hz": 10, "cpu_roles": [],
+                "cpu_seconds": 30
+            }
         })
     );
     assert_eq!(r["ledger_rows_end"], 42);
@@ -1175,4 +1181,110 @@ async fn the_worker_total_counts_the_stacks_default_workers() {
     );
     a.control.stop(&id).unwrap();
     a.until(&id, "stopped").await;
+}
+
+/// Profiling plan, Task 10: a deployed run's params carry the api's settings and the
+/// `[profiling]` table, overrides applied.
+#[tokio::test]
+async fn a_deployed_runs_params_carry_the_api_and_profiling_settings() {
+    let a = api(StackKind::Deployed);
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke", "overrides": {
+                "api_replicas": 3, "api_db_connections": 8, "prepared_statements": true,
+                "profiling": { "enabled": true }
+            } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.until(&id, "running").await;
+    let (profile, _) = a.fake.given.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            profile.api_replicas,
+            profile.api_db_connections,
+            profile.prepared_statements,
+            profile.profiling.enabled
+        ),
+        (3, 8, true, true)
+    );
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+    let (_, r) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!(r["params"]["api_replicas"], 3);
+    assert_eq!(r["params"]["api_db_connections"], 8);
+    assert_eq!(r["params"]["prepared_statements"], true);
+    assert_eq!(r["params"]["profiling"]["enabled"], true);
+    assert_eq!(r["params"]["profiling"]["wait_sample_hz"], 10);
+    // out of range: refused
+    for o in [
+        json!({ "api_replicas": 0 }),
+        json!({ "api_replicas": 9 }),
+        json!({ "api_db_connections": 65 }),
+        json!({ "prepared_statements": 1 }),
+        json!({ "profiling": { "wait_sample_hz": 0 } }),
+    ] {
+        let (s, v) = a
+            .post("/runs", json!({ "profile": "smoke", "overrides": o }))
+            .await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_override"),
+            "{o}"
+        );
+    }
+}
+
+/// The local stack runs the ledger in-process: one api, one connection, no statement cache;
+/// and it has neither `auto_explain` nor the run-start database setup, so its results record
+/// the database extras as off.
+#[tokio::test]
+async fn a_local_run_refuses_the_api_settings_and_records_the_extras_off() {
+    let a = api(StackKind::Local);
+    for o in [
+        json!({ "api_replicas": 2 }),
+        json!({ "api_db_connections": 4 }),
+        json!({ "prepared_statements": true }),
+    ] {
+        let (s, v) = a
+            .post("/runs", json!({ "profile": "ci", "overrides": o }))
+            .await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_override"),
+            "{o}"
+        );
+        assert!(v["message"].as_str().unwrap().contains("local"), "{v}");
+    }
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "profiling": { "enabled": true } } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+    let (_, r) = a.get(&format!("/runs/{id}/results")).await;
+    let off: Vec<&str> = r["profile"]["off"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for part in [
+        "auto_explain",
+        "track_planning",
+        "pg_stat_statements",
+        "db_waits",
+        "docker_stats",
+    ] {
+        assert!(off.contains(&part), "{part}: {r}");
+    }
+    assert_eq!(r["profile"]["taken"], json!([]), "{r}");
+    // the snapshot's database waits: none, the sampler never ran
+    assert_eq!(r["snapshot"]["db_waits"], json!([]), "{r}");
 }

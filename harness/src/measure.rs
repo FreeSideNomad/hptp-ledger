@@ -266,6 +266,10 @@ pub struct Snapshot {
     pub output_lag_s: OutputLag,
     pub roll_s: Vec<Roll>,
     pub findings: FindingCounts,
+    /// The database waits of the last 30 s (profiling spec, "DB waits panel"): empty outside
+    /// a profiled window. Set by the run ([`crate::control::Run::refresh_snapshot`]).
+    #[serde(default)]
+    pub db_waits: Vec<crate::profiling::sampler::DbWait>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -635,6 +639,7 @@ impl Measure {
             },
             roll_s: rolls(&i),
             findings,
+            db_waits: vec![],
         }
     }
 

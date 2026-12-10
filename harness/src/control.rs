@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use crate::drive::Driver;
 use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
 use crate::observe::Observer;
-use crate::profile::{Load, Profile, StackKind, Thresholds};
+use crate::profile::{Load, Profile, Profiling, StackKind, Thresholds, Window, check_api};
+use crate::profiling::{self, Profiler};
 use crate::stack::Stack;
 use crate::stack::deployed::Deployed;
 use crate::stack::local::{self, Local};
@@ -122,7 +123,7 @@ impl From<Shape> for Load {
 /// `POST /runs`' `overrides`. A new override is a field here, a rule in
 /// [`Overrides::validate`] (which sees the whole set, for rules across fields) and a line in
 /// [`Overrides::apply`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
     pub workers: Option<u32>,
@@ -131,6 +132,59 @@ pub struct Overrides {
     pub accounts: Option<u32>,
     pub commands_per_day: Option<u32>,
     pub shape: Option<Shape>,
+    /// The api's replicas, 1–8 (profiling spec; the deployed stack only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_replicas: Option<u32>,
+    /// Each api's database connections, 1–64 (`API_DB_CONNECTIONS`; the deployed stack only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_db_connections: Option<u32>,
+    /// The service's statement cache (`PREPARED_STATEMENTS`; the deployed stack only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_statements: Option<bool>,
+    /// The `[profiling]` fields given, each over the profile's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiling: Option<ProfilingOverrides>,
+}
+
+/// The `profiling` override: any of the `[profiling]` table's fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfilingOverrides {
+    pub enabled: Option<bool>,
+    pub window: Option<Window>,
+    pub auto_explain_ms: Option<u32>,
+    pub auto_explain_sample: Option<f64>,
+    pub wait_sample_hz: Option<u32>,
+    pub cpu_roles: Option<Vec<String>>,
+    pub cpu_seconds: Option<u32>,
+}
+
+impl ProfilingOverrides {
+    /// `base` with the fields given replaced.
+    pub fn over(&self, mut base: Profiling) -> Profiling {
+        if let Some(v) = self.enabled {
+            base.enabled = v;
+        }
+        if let Some(v) = self.window {
+            base.window = v;
+        }
+        if let Some(v) = self.auto_explain_ms {
+            base.auto_explain_ms = v;
+        }
+        if let Some(v) = self.auto_explain_sample {
+            base.auto_explain_sample = v;
+        }
+        if let Some(v) = self.wait_sample_hz {
+            base.wait_sample_hz = v;
+        }
+        if let Some(v) = &self.cpu_roles {
+            base.cpu_roles = v.clone();
+        }
+        if let Some(v) = self.cpu_seconds {
+            base.cpu_seconds = v;
+        }
+        base
+    }
 }
 
 impl Overrides {
@@ -154,6 +208,14 @@ impl Overrides {
         }
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
+        check_api(
+            self.api_replicas.unwrap_or(1),
+            self.api_db_connections.unwrap_or(1),
+        )?;
+        if let Some(p) = &self.profiling {
+            // each field's range does not depend on the others: checked over the defaults
+            p.over(Profiling::default()).validate()?;
+        }
         match self.shape {
             Some(Shape::Closed { c: 0 }) => Err("shape closed: c must be 1 at least".into()),
             Some(Shape::Open { rate }) if !(rate.is_finite() && rate > 0.0) => {
@@ -192,6 +254,18 @@ impl Overrides {
         if let Some(s) = self.shape {
             profile.load = s.into();
         }
+        if let Some(n) = self.api_replicas {
+            profile.api_replicas = n;
+        }
+        if let Some(n) = self.api_db_connections {
+            profile.api_db_connections = n;
+        }
+        if let Some(on) = self.prepared_statements {
+            profile.prepared_statements = on;
+        }
+        if let Some(p) = &self.profiling {
+            profile.profiling = p.over(profile.profiling);
+        }
         let WorkerShape {
             workers,
             containers: worker_containers,
@@ -205,6 +279,10 @@ impl Overrides {
             accounts: profile.accounts,
             commands_per_day: profile.commands_per_day,
             shape: profile.load.into(),
+            api_replicas: profile.api_replicas,
+            api_db_connections: profile.api_db_connections,
+            prepared_statements: profile.prepared_statements,
+            profiling: profile.profiling.clone(),
         };
         (profile, params)
     }
@@ -258,6 +336,22 @@ pub struct Params {
     pub accounts: u32,
     pub commands_per_day: u32,
     pub shape: Shape,
+    /// The api's replicas (profiling spec).
+    #[serde(default = "one")]
+    pub api_replicas: u32,
+    /// Each api's database connections (`API_DB_CONNECTIONS`).
+    #[serde(default = "one")]
+    pub api_db_connections: u32,
+    /// The service's statement cache (`PREPARED_STATEMENTS`).
+    #[serde(default)]
+    pub prepared_statements: bool,
+    /// The run's `[profiling]` settings.
+    #[serde(default)]
+    pub profiling: Profiling,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// One run's live state: fed by the driver and the sampler, read by the control API.
@@ -271,6 +365,8 @@ pub struct Run {
     snapshot: Mutex<Option<Snapshot>>,
     findings: Mutex<Vec<Finding>>,
     results: Mutex<Option<Value>>,
+    /// What the run's profiling took (profiling spec): fed by the backend, read at the end.
+    profiler: Arc<Profiler>,
 }
 
 impl Default for Run {
@@ -356,7 +452,13 @@ impl Run {
             snapshot: Mutex::new(None),
             findings: Mutex::new(Vec::new()),
             results: Mutex::new(None),
+            profiler: Arc::new(Profiler::default()),
         }
+    }
+
+    /// The run's profiling data.
+    pub fn profiler(&self) -> Arc<Profiler> {
+        self.profiler.clone()
     }
 
     pub fn id(&self) -> String {
@@ -444,12 +546,13 @@ impl Run {
 
     /// The snapshot now, from the measurements, kept as the latest.
     pub fn refresh_snapshot(&self) -> Snapshot {
-        let s = self.measure.snapshot(
+        let mut s = self.measure.snapshot(
             Timestamp::now(),
             self.day(),
             self.phase(),
             self.finding_counts(),
         );
+        s.db_waits = self.profiler.waits.last_30s(measure::now_ms());
         *lock(&self.snapshot) = Some(s.clone());
         s
     }
@@ -865,6 +968,33 @@ impl RunControl {
                  container only"
             )));
         }
+        if backend.kind() == StackKind::Local {
+            // the local stack runs the ledger in-process: one api, one connection, no cache
+            let (p, _) = overrides.apply(profile.clone(), seed, backend.default_workers());
+            let refused = [
+                (
+                    "api_replicas",
+                    p.api_replicas != 1,
+                    p.api_replicas.to_string(),
+                ),
+                (
+                    "api_db_connections",
+                    p.api_db_connections != 1,
+                    p.api_db_connections.to_string(),
+                ),
+                (
+                    "prepared_statements",
+                    p.prepared_statements,
+                    p.prepared_statements.to_string(),
+                ),
+            ];
+            if let Some((name, _, v)) = refused.iter().find(|(_, refused, _)| *refused) {
+                return Err(ControlError::BadOverride(format!(
+                    "{name} {v}: the local stack runs the ledger in-process, with one api, one \
+                     connection and no statement cache"
+                )));
+            }
+        }
         if self.inner.reset.running() {
             return Err(ControlError::ResetActive);
         }
@@ -1002,6 +1132,8 @@ impl RunControl {
         );
         notes.extend(figures.notes.iter().cloned());
         notes.extend(commit_mismatch(&config["commits"]));
+        let profiler = run.profiler();
+        notes.extend(profiler.notes());
         if cfg!(target_os = "macos") {
             notes.push(
                 "macOS: the brokers run in Docker Desktop's VM, whose clock can drift from the \
@@ -1029,6 +1161,7 @@ impl RunControl {
             "findings": { "expected": counts.expected, "unexpected": counts.unexpected },
             "error": error,
             "snapshot": snapshot,
+            "profile": profiler.parts(),
             "notes": notes,
         });
         let dir = self.inner.runs.join(&status.run_id);
@@ -1504,13 +1637,23 @@ impl Backend for DeployedBackend {
                     Ok(rt) => rt.block_on(async move {
                         run.set_phase(Phase::Setup);
                         stack.check_first_day(profile.first_day).await?;
+                        stack
+                            .apply_api_settings(
+                                profile.api_db_connections,
+                                profile.prepared_statements,
+                            )
+                            .await?;
                         stack.apply_shape(shape).await?;
+                        // the settings read back from every ledger container's environment
+                        stack
+                            .check_api_settings(
+                                profile.api_db_connections,
+                                profile.prepared_statements,
+                            )
+                            .await?;
                         stack.begin_run().await?;
                         let observer = Arc::new(Observer::start(&stack.brokers()).await?);
-                        let stack: Arc<dyn Stack> = stack;
-                        let driver =
-                            Driver::new(profile, stack.clone(), observer.clone(), Model::new());
-                        drive_sampled(&driver, run, stack, observer).await
+                        drive_profiled(profile, stack, run, observer).await
                     }),
                     Err(e) => Err(format!("the run's runtime: {e}")),
                 };
@@ -1536,6 +1679,44 @@ impl Backend for DeployedBackend {
     }
 }
 
+/// A deployed run with its profiling (profiling spec): the database set up for the run (on or
+/// off as `[profiling].enabled` says), the samplers beside the driver during the window, and
+/// at the end, however the run ended, the top statements kept and the settings reset.
+async fn drive_profiled(
+    profile: Profile,
+    stack: Arc<Deployed>,
+    run: Arc<Run>,
+    observer: Arc<Observer>,
+) -> Result<Summary, String> {
+    let settings = profile.profiling.clone();
+    let plan = profiling::Plan::of(StackKind::Deployed, &settings);
+    let profiler = run.profiler();
+    let url = stack.admin_db_url();
+    if plan.db {
+        profiling::begin(&url, &settings, &profiler).await;
+    }
+    let open = {
+        let (run, profile) = (run.clone(), Arc::new(profile.clone()));
+        move || profiling::in_window(settings.window, &profile, run.phase(), run.day())
+    };
+    let samplers = profiling::Samplers::start(
+        plan,
+        &profile.profiling,
+        url.clone(),
+        stack.clone(),
+        &profiler,
+        open,
+    );
+    let dyn_stack: Arc<dyn Stack> = stack;
+    let driver = Driver::new(profile, dyn_stack.clone(), observer.clone(), Model::new());
+    let r = drive_sampled(&driver, run, dyn_stack, observer).await;
+    samplers.stop(&profiler).await;
+    if plan.db {
+        profiling::end(&url, &profiler).await;
+    }
+    r
+}
+
 /// The deployed stack's backend, as `deploy/stack/.env` describes it.
 pub fn deployed_backend() -> Result<DeployedBackend, String> {
     Deployed::open().map(DeployedBackend::new)
@@ -1555,7 +1736,7 @@ pub async fn drive_sampled(
             let mut admin = None;
             loop {
                 if admin.is_none() {
-                    admin = ledger::db::connect(&stack.admin_db_url()).await.ok();
+                    admin = crate::db::connect(&stack.admin_db_url()).await.ok();
                 }
                 if let Some(c) = &admin {
                     measure::sample(&run.measure(), stack.as_ref(), &observer, c).await;
@@ -1673,8 +1854,90 @@ mod tests {
             accounts: Some(1_000_000),
             commands_per_day: Some(1_000),
             shape: Some(Shape::Open { rate: 0.5 }),
+            ..Overrides::default()
         };
         assert!(ok.validate().is_ok());
+    }
+
+    /// Profiling plan, Task 10: `api_replicas` 1–8, `api_db_connections` 1–64,
+    /// `prepared_statements` a boolean, and the `[profiling]` fields, each validated as the
+    /// profile's are.
+    #[test]
+    fn the_profiling_overrides_are_validated() {
+        let o = |v: Value| serde_json::from_value::<Overrides>(v);
+        for bad in [
+            json!({ "api_replicas": 0 }),
+            json!({ "api_replicas": 9 }),
+            json!({ "api_db_connections": 0 }),
+            json!({ "api_db_connections": 65 }),
+            json!({ "profiling": { "wait_sample_hz": 0 } }),
+            json!({ "profiling": { "auto_explain_sample": 2.0 } }),
+            json!({ "profiling": { "cpu_seconds": 0 } }),
+            json!({ "profiling": { "cpu_roles": ["nope"] } }),
+        ] {
+            assert!(o(bad.clone()).unwrap().validate().is_err(), "{bad}");
+        }
+        // not a boolean, an unknown field, a window that is not one: refused when read
+        for bad in [
+            json!({ "prepared_statements": "on" }),
+            json!({ "profiling": { "colour": "blue" } }),
+            json!({ "profiling": { "window": "sometimes" } }),
+        ] {
+            assert!(o(bad.clone()).is_err(), "{bad}");
+        }
+        let ok = o(json!({
+            "api_replicas": 8, "api_db_connections": 64, "prepared_statements": true,
+            "profiling": { "enabled": true, "window": "run", "auto_explain_ms": 20,
+                           "auto_explain_sample": 1.0, "wait_sample_hz": 100,
+                           "cpu_roles": ["api"], "cpu_seconds": 600 }
+        }))
+        .unwrap();
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn the_profiling_overrides_reach_the_profile_and_the_params() {
+        let profile = Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap();
+        // nothing overridden: the profile's (its defaults)
+        let (p, params) = Overrides::default().apply(profile.clone(), None, 4);
+        assert_eq!(
+            (p.api_replicas, p.api_db_connections, p.prepared_statements),
+            (1, 1, false)
+        );
+        assert_eq!(params.profiling, Profiling::default());
+        let v = serde_json::to_value(&params).unwrap();
+        assert_eq!(v["api_replicas"], 1);
+        assert_eq!(v["api_db_connections"], 1);
+        assert_eq!(v["prepared_statements"], false);
+        assert_eq!(v["profiling"]["enabled"], false);
+        assert_eq!(v["profiling"]["window"], "full_volume");
+
+        let o: Overrides = serde_json::from_value(json!({
+            "api_replicas": 3, "api_db_connections": 16, "prepared_statements": true,
+            "profiling": { "enabled": true, "wait_sample_hz": 5 }
+        }))
+        .unwrap();
+        let (p, params) = o.apply(profile, None, 4);
+        assert_eq!(
+            (p.api_replicas, p.api_db_connections, p.prepared_statements),
+            (3, 16, true)
+        );
+        // only the fields given change
+        let want = Profiling {
+            enabled: true,
+            wait_sample_hz: 5,
+            ..Profiling::default()
+        };
+        assert_eq!(p.profiling, want);
+        assert_eq!(
+            (
+                params.api_replicas,
+                params.api_db_connections,
+                params.prepared_statements
+            ),
+            (3, 16, true)
+        );
+        assert_eq!(params.profiling, want);
     }
 
     fn finding(check: Check, expected: bool) -> Finding {

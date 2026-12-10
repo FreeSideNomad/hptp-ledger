@@ -177,7 +177,7 @@ pub async fn read_ledger(stack: &dyn Stack, accounts: &[i64], from: Date) -> Led
             return out;
         }
     };
-    let mut c = match ledger::db::connect(&stack.repair_db_url()).await {
+    let mut c = match crate::db::connect(&stack.repair_db_url()).await {
         Ok(c) => c,
         Err(e) => {
             out.errors

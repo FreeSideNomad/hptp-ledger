@@ -271,7 +271,7 @@ impl RunOutcome {
 /// Why a stack is not fresh (Global Constraints): the clock is set, a transit exists, or the
 /// archive bucket is not empty. Empty when it is fresh. The CLI and the control API share it.
 pub async fn freshness(stack: &dyn Stack) -> Result<Vec<String>, String> {
-    let c = ledger::db::connect(&stack.admin_db_url())
+    let c = crate::db::connect(&stack.admin_db_url())
         .await
         .map_err(|e| format!("the ledger's database: {e}"))?;
     let mut reasons = Vec::new();
@@ -599,7 +599,7 @@ impl Driver {
     }
 
     async fn admin(&self) -> Result<tokio_postgres::Client, DriveError> {
-        ledger::db::connect(&self.stack.admin_db_url())
+        crate::db::connect(&self.stack.admin_db_url())
             .await
             .map_err(|e| DriveError::Setup(format!("the admin connection: {e}")))
     }

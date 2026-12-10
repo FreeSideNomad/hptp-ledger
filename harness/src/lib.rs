@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod control;
+pub mod db;
 pub mod drive;
 pub mod faults;
 pub mod generate;
@@ -11,5 +12,6 @@ pub mod observe;
 pub mod outputs;
 pub mod preflight;
 pub mod profile;
+pub mod profiling;
 pub mod stack;
 pub mod verify;

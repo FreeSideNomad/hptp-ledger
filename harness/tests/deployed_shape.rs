@@ -385,3 +385,112 @@ async fn too_few_api_extra_containers_are_not_ready() {
     );
     d.check_api_extra(1).await.unwrap();
 }
+
+/// Profiling plan, Task 10: the api's settings as the service reads them.
+fn api_env(connections: &str, prepared: &str) -> Vec<String> {
+    let mut e = env_of("4", PRODUCT);
+    e.push(format!("API_DB_CONNECTIONS={connections}"));
+    e.push(format!("PREPARED_STATEMENTS={prepared}"));
+    e
+}
+
+/// Every compose call passes `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS` (`.env`'s, or
+/// the defaults 1 and off, until a run sets them), so a restart keeps them; applying them
+/// recreates `api` and `sweep` only (the workers follow with their shape).
+#[tokio::test]
+async fn every_compose_call_carries_the_api_settings() {
+    let dir = Dir::new();
+    let e = api_env("8", "on");
+    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
+    let d = dir.deployed(&fake);
+    assert_eq!(d.api_settings(), (1, false));
+    d.apply_api_settings(8, true).await.unwrap();
+    assert_eq!(d.api_settings(), (8, true));
+    let compose = fake.compose_calls();
+    let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
+    assert_eq!(ups.len(), 1, "{compose:?}");
+    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "api", "sweep"]);
+    d.apply_shape(shape(4, 1)).await.unwrap();
+    d.faults().restart_ledger(None, true).await.unwrap();
+    for (args, env) in fake.compose_calls() {
+        assert_eq!(get(&env, "API_DB_CONNECTIONS"), Some("8"), "{args:?}");
+        assert_eq!(get(&env, "PREPARED_STATEMENTS"), Some("on"), "{args:?}");
+    }
+}
+
+/// The start check reads the settings back from every ledger container's environment.
+#[tokio::test]
+async fn the_api_settings_check_reads_the_containers_environment() {
+    let dir = Dir::new();
+    let fake = Fake::new(&[
+        ("api", "a1", &api_env("8", "on")),
+        ("api-extra", "x1", &api_env("8", "on")),
+        ("worker", "w1", &api_env("8", "off")),
+        ("sweep", "s1", &api_env("8", "on")),
+    ]);
+    let d = dir.deployed(&fake);
+    let err = d.check_api_settings(8, true).await.unwrap_err();
+    assert!(
+        err.contains("w1") && err.contains("PREPARED_STATEMENTS=off"),
+        "{err}"
+    );
+    let fake = Fake::new(&[
+        ("api", "a1", &api_env("1", "on")),
+        ("worker", "w1", &api_env("8", "on")),
+    ]);
+    let err = dir
+        .deployed(&fake)
+        .check_api_settings(8, true)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("a1") && err.contains("API_DB_CONNECTIONS=1"),
+        "{err}"
+    );
+    // unset in a container: named as such
+    let fake = Fake::new(&[("api", "a1", &env_of("4", PRODUCT))]);
+    let err = dir
+        .deployed(&fake)
+        .check_api_settings(1, false)
+        .await
+        .unwrap_err();
+    assert!(err.contains("(unset)"), "{err}");
+    // each as asked: no difference
+    let e = api_env("8", "on");
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("api-extra", "x1", &e),
+        ("worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ]);
+    dir.deployed(&fake)
+        .check_api_settings(8, true)
+        .await
+        .unwrap();
+}
+
+/// `docker stats` for the profile (every 5 s): the project's running containers, no stream.
+#[tokio::test]
+async fn docker_stats_are_read_for_the_projects_containers() {
+    use harness::profiling::sampler::StatsSource;
+    let dir = Dir::new();
+    let e = env_of("4", PRODUCT);
+    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e)]);
+    let d = dir
+        .deployed(&fake)
+        .with_project(Some("hptp-prof".to_string()));
+    // the fake answers `docker stats` with nothing: no containers' figures, no error
+    assert_eq!(d.stats().await.unwrap(), vec![]);
+    let calls = fake.calls();
+    let stats = calls
+        .iter()
+        .find(|(a, _)| a.first().map(String::as_str) == Some("stats"))
+        .expect("a docker stats call");
+    assert_eq!(
+        stats.0,
+        ["stats", "--no-stream", "--format", "{{json .}}", "a1", "w1"]
+    );
+    let ps = fake.compose_calls();
+    assert_eq!(ps[0].0, ["ps", "-q"]);
+    assert_eq!(get(&ps[0].1, "COMPOSE_PROJECT_NAME"), Some("hptp-prof"));
+}

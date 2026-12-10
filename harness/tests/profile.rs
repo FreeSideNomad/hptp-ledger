@@ -1,4 +1,4 @@
-use harness::profile::{FaultSet, Load, Profile, ProfileError, StackKind};
+use harness::profile::{FaultSet, Load, Profile, ProfileError, Profiling, StackKind, Window};
 use jiff::civil::date;
 
 fn profile_path(name: &str) -> String {
@@ -120,4 +120,90 @@ fn an_unknown_zone_is_refused() {
         matches!(err, ProfileError::UnknownZone { .. }),
         "got {err:?}"
     );
+}
+
+/// Profiling (profiling plan, Task 10): the `[profiling]` table and the api's settings, each
+/// with its default when the profile leaves it out.
+#[test]
+fn the_profiling_settings_default_when_left_out() {
+    let p = Profile::parse(&text("America/Toronto", "2027-01-05", "2027-01-20")).unwrap();
+    assert_eq!(p.profiling, Profiling::default());
+    assert_eq!(
+        p.profiling,
+        Profiling {
+            enabled: false,
+            window: Window::FullVolume,
+            auto_explain_ms: 5,
+            auto_explain_sample: 0.01,
+            wait_sample_hz: 10,
+            cpu_roles: vec![],
+            cpu_seconds: 30,
+        }
+    );
+    assert_eq!(p.api_replicas, 1);
+    assert_eq!(p.api_db_connections, 1);
+    assert!(!p.prepared_statements);
+    // every profile in the repository still loads, with the defaults
+    for name in ["ci", "smoke", "soak", "throughput", "baseline"] {
+        let p = Profile::load(profile_path(name)).unwrap();
+        assert_eq!(p.profiling, Profiling::default(), "{name}");
+        assert_eq!(p.api_replicas, 1, "{name}");
+    }
+}
+
+#[test]
+fn the_profiling_settings_are_read() {
+    let t = format!(
+        "api_replicas = 3\napi_db_connections = 16\nprepared_statements = true\n{}\
+         [profiling]\nenabled = true\nwindow = \"run\"\nauto_explain_ms = 20\n\
+         auto_explain_sample = 0.5\nwait_sample_hz = 5\ncpu_roles = [\"api\", \"worker\"]\n\
+         cpu_seconds = 10\n",
+        text("America/Toronto", "2027-01-05", "2027-01-20")
+    );
+    let p = Profile::parse(&t).unwrap();
+    assert_eq!((p.api_replicas, p.api_db_connections), (3, 16));
+    assert!(p.prepared_statements);
+    assert_eq!(
+        p.profiling,
+        Profiling {
+            enabled: true,
+            window: Window::Run,
+            auto_explain_ms: 20,
+            auto_explain_sample: 0.5,
+            wait_sample_hz: 5,
+            cpu_roles: vec!["api".into(), "worker".into()],
+            cpu_seconds: 10,
+        }
+    );
+}
+
+#[test]
+fn profiling_settings_out_of_range_are_refused() {
+    let base = text("America/Toronto", "2027-01-05", "2027-01-20");
+    let top = |line: &str| format!("{line}\n{base}");
+    let table = |line: &str| format!("{base}[profiling]\n{line}\n");
+    for bad in [
+        top("api_replicas = 0"),
+        top("api_replicas = 9"),
+        top("api_db_connections = 0"),
+        top("api_db_connections = 65"),
+        table("wait_sample_hz = 0"),
+        table("wait_sample_hz = 101"),
+        table("auto_explain_sample = 1.5"),
+        table("auto_explain_sample = -0.1"),
+        table("cpu_seconds = 0"),
+        table("cpu_roles = [\"nope\"]"),
+        table("window = \"sometimes\""),
+        table("colour = \"blue\""),
+    ] {
+        assert!(Profile::parse(&bad).is_err(), "{bad}");
+    }
+    for ok in [
+        top("api_replicas = 8"),
+        top("api_db_connections = 64"),
+        table("wait_sample_hz = 100"),
+        table("auto_explain_sample = 1.0"),
+    ] {
+        Profile::parse(&ok).unwrap();
+    }
 }

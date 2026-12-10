@@ -144,6 +144,7 @@ async fn run(mut args: Args) -> Result<ExitCode, String> {
         accounts: args.number("accounts")?,
         commands_per_day: args.number("commands-per-day")?,
         shape: None,
+        ..Overrides::default()
     };
     let runs = PathBuf::from(args.take("runs").unwrap_or_else(|| "runs".into()));
     args.done()?;

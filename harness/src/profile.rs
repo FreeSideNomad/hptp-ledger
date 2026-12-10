@@ -19,7 +19,15 @@
 //! [load]                              # optional
 //! kind = "closed"                     # c = 32   |   kind = "open", rate = 500.0
 //! [thresholds]                        # optional; none set in any profile yet
+//! api_replicas = 1                    # optional (profiling plan): 1–8, the api's replicas
+//! api_db_connections = 1              # optional: 1–64, each api's database connections
+//! prepared_statements = false         # optional: the service's statement cache
+//! [profiling]                         # optional; every field has a default (Profiling)
+//! enabled = false                     # the extras: auto_explain, track_planning, the waits
+//! window = "full_volume"              # or "run"
 //! ```
+//!
+//! (The top-level keys go before the first table, as TOML reads them.)
 
 use std::fmt;
 use std::ops::Range;
@@ -123,6 +131,120 @@ pub struct Thresholds {
     pub max_output_lag_s: Option<f64>,
 }
 
+/// The roles whose CPU a run may flame-graph (`[profiling].cpu_roles`).
+pub const CPU_ROLES: [&str; 7] = [
+    "api",
+    "worker",
+    "sweep",
+    "gl",
+    "readstore",
+    "archiver",
+    "recon",
+];
+
+/// When the profiled window is open (`[profiling].window`; profiling spec, "The per-run
+/// profile report").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Window {
+    /// The full-volume days' intake (every day's, if the profile has no `full_volume_days`):
+    /// the phases `intake`, `barrier` and `fault` on a day that carries commands.
+    #[default]
+    FullVolume,
+    /// The whole run, from its setup to its end.
+    Run,
+}
+
+/// The run profile's `[profiling]` table (profiling spec, "The per-run profile report"),
+/// which `POST /runs`' `profiling` override changes field by field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profiling {
+    /// The extras on or off: `auto_explain`, `pg_stat_statements.track_planning` and the
+    /// `pg_stat_activity` sampler. Off, the run still sets them (off) at its start.
+    pub enabled: bool,
+    pub window: Window,
+    /// `auto_explain.log_min_duration`, in milliseconds.
+    pub auto_explain_ms: u32,
+    /// `auto_explain.sample_rate`, 0 to 1.
+    pub auto_explain_sample: f64,
+    /// The `pg_stat_activity` samples a second, 1 to 100.
+    pub wait_sample_hz: u32,
+    /// The roles to flame-graph, from [`CPU_ROLES`].
+    pub cpu_roles: Vec<String>,
+    /// The length of each flame graph's profile, 1 to 600 s.
+    pub cpu_seconds: u32,
+}
+
+impl Default for Profiling {
+    fn default() -> Self {
+        Profiling {
+            enabled: false,
+            window: Window::FullVolume,
+            auto_explain_ms: 5,
+            auto_explain_sample: 0.01,
+            wait_sample_hz: 10,
+            cpu_roles: vec![],
+            cpu_seconds: 30,
+        }
+    }
+}
+
+impl Profiling {
+    /// Each field within its range, or why not.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=100).contains(&self.wait_sample_hz) {
+            return Err(format!(
+                "profiling.wait_sample_hz {} is out of range 1–100",
+                self.wait_sample_hz
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.auto_explain_sample) {
+            return Err(format!(
+                "profiling.auto_explain_sample {} is out of range 0–1",
+                self.auto_explain_sample
+            ));
+        }
+        if !(1..=600).contains(&self.cpu_seconds) {
+            return Err(format!(
+                "profiling.cpu_seconds {} is out of range 1–600",
+                self.cpu_seconds
+            ));
+        }
+        if let Some(r) = self
+            .cpu_roles
+            .iter()
+            .find(|r| !CPU_ROLES.contains(&r.as_str()))
+        {
+            return Err(format!(
+                "profiling.cpu_roles: no role {r} (one of {})",
+                CPU_ROLES.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The api's replicas, 1 to this (`api_replicas`).
+pub const MAX_API_REPLICAS: u32 = 8;
+/// Each api's database connections, 1 to this (`api_db_connections`; the service's own limit).
+pub const MAX_API_DB_CONNECTIONS: u32 = 64;
+
+/// `api_replicas` and `api_db_connections` within their ranges, or why not.
+pub fn check_api(api_replicas: u32, api_db_connections: u32) -> Result<(), String> {
+    if !(1..=MAX_API_REPLICAS).contains(&api_replicas) {
+        return Err(format!(
+            "api_replicas {api_replicas} is out of range 1–{MAX_API_REPLICAS}"
+        ));
+    }
+    if !(1..=MAX_API_DB_CONNECTIONS).contains(&api_db_connections) {
+        return Err(format!(
+            "api_db_connections {api_db_connections} is out of range 1–{MAX_API_DB_CONNECTIONS}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -145,6 +267,13 @@ pub struct Profile {
     /// ([`crate::verify::Sample`]); 1 is every account. Positions and versions are checked for
     /// every account whatever it is (spec, V4: a 1% sample in `throughput`).
     pub postings_sample: f64,
+    /// The api's replicas (profiling spec, "Capacity: `API_REPLICAS`"), 1 to 8.
+    pub api_replicas: u32,
+    /// Each api's database connections (`API_DB_CONNECTIONS`), 1 to 64.
+    pub api_db_connections: u32,
+    /// The service's statement cache (`PREPARED_STATEMENTS` on or off).
+    pub prepared_statements: bool,
+    pub profiling: Profiling,
 }
 
 #[derive(Debug)]
@@ -229,6 +358,18 @@ struct Raw {
     thresholds: Thresholds,
     #[serde(default = "default_postings_sample")]
     postings_sample: f64,
+    #[serde(default = "one")]
+    api_replicas: u32,
+    #[serde(default = "one")]
+    api_db_connections: u32,
+    #[serde(default)]
+    prepared_statements: bool,
+    #[serde(default)]
+    profiling: Profiling,
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn default_postings_sample() -> f64 {
@@ -286,6 +427,10 @@ impl Profile {
             drain_timeout: Duration::from_secs(raw.drain_timeout_secs),
             thresholds: raw.thresholds,
             postings_sample: raw.postings_sample,
+            api_replicas: raw.api_replicas,
+            api_db_connections: raw.api_db_connections,
+            prepared_statements: raw.prepared_statements,
+            profiling: raw.profiling,
         };
         profile.validate()?;
         Ok(profile)
@@ -317,6 +462,8 @@ impl Profile {
                 "later_share must be in [0, 1)".into(),
             ));
         }
+        check_api(self.api_replicas, self.api_db_connections).map_err(ProfileError::Invalid)?;
+        self.profiling.validate().map_err(ProfileError::Invalid)?;
         self.check_zones()
     }
 
