@@ -11,7 +11,7 @@ use metrics_exporter_prometheus::{
 use std::net::SocketAddr;
 
 /// The only label names any metric may carry: no id (account, transit, transaction) is ever one.
-pub const LABELS: [&str; 5] = ["worker", "status", "outcome", "collection", "by"];
+pub const LABELS: [&str; 6] = ["worker", "status", "outcome", "collection", "by", "stage"];
 
 /// The values `collection` may take.
 pub const COLLECTIONS: [&str; 4] = ["accounts", "postings", "rejections", "position_history"];
@@ -19,16 +19,24 @@ pub const COLLECTIONS: [&str; 4] = ["accounts", "postings", "rejections", "posit
 /// How often the recorder's upkeep runs.
 pub const UPKEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A histogram's name and its upper bounds.
-pub type Buckets<'a> = (&'a str, &'a [f64]);
+/// Which histograms get which upper bounds.
+pub type Buckets<'a> = (Matcher, &'a [f64]);
 
-/// A recorder (not installed) and the handle that renders it; each of `buckets` gives its
-/// histogram its bounds.
+/// A recorder (not installed) and the handle that renders it. Every recorder gives each
+/// `*_stage_seconds` histogram the stage buckets and each `*_bytes` histogram the byte buckets
+/// (without them a histogram renders as a summary); each of `buckets` adds its own.
 pub fn recorder(buckets: &[Buckets]) -> (PrometheusRecorder, PrometheusHandle) {
-    let mut builder = PrometheusBuilder::new();
-    for (name, bounds) in buckets {
+    let mut builder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Suffix("_stage_seconds".into()),
+            stages::STAGE_BUCKETS,
+        )
+        .expect("the buckets are not empty")
+        .set_buckets_for_metric(Matcher::Suffix("_bytes".into()), stages::BYTES_BUCKETS)
+        .expect("the buckets are not empty");
+    for (matcher, bounds) in buckets {
         builder = builder
-            .set_buckets_for_metric(Matcher::Full((*name).into()), bounds)
+            .set_buckets_for_metric(matcher.clone(), bounds)
             .expect("the buckets are not empty");
     }
     let recorder = builder.build_recorder();
@@ -108,7 +116,8 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 }
 
 /// The label values in rendered Prometheus text that are outside their lists: `outcome` one of
-/// ok, rejected, transient, permanent; `by` command or catch_up; `status` a three-digit code;
+/// ok, rejected, transient, permanent; `by` command or catch_up; `stage` one of
+/// [`stages::STAGES`]; `status` a three-digit code;
 /// `worker` a positive integer; `collection` one of [`COLLECTIONS`]. Each is `name=value`.
 pub fn unexpected_label_values(text: &str) -> Vec<String> {
     let mut bad = Vec::new();
@@ -124,6 +133,7 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
             let fine = match name.trim() {
                 "outcome" => ["ok", "rejected", "transient", "permanent"].contains(&value),
                 "by" => ["command", "catch_up"].contains(&value),
+                "stage" => stages::STAGES.contains(&value),
                 "collection" => COLLECTIONS.contains(&value),
                 "status" => value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()),
                 "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),

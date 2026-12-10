@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 metrics.workspace = true
+stages.workspace = true
 metrics-exporter-prometheus.workspace = true
 axum.workspace = true
 tokio.workspace = true

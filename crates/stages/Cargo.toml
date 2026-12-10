@@ -1,0 +1,11 @@
+[package]
+name = "stages"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+metrics.workspace = true
+jiff.workspace = true
