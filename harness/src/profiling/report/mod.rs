@@ -652,10 +652,50 @@ pub fn residual(all: Option<&[StageRow]>, statements: &[ApiStatement]) -> Residu
     }
 }
 
-/// The spec's "Done" checks, from the report's sections.
+/// Prometheus's scrape interval in seconds: `deploy/stack/prometheus.yml`'s `scrape_interval`
+/// (1s). Change both together.
+pub const SCRAPE_INTERVAL_S: f64 = 1.0;
+
+/// The `workers_unaccounted` check's base limit: the spec's 2%.
+pub const UNACCOUNTED_BASE: f64 = 0.02;
+
+/// The `legs_sum` check's base limit: the spec's 1%.
+pub const LEGS_BASE: f64 = 0.01;
+
+/// What a window's ends can add to a share: each counter is read at a scrape, up to one scrape
+/// interval off the window's ends, over the window's length. 0 for an empty window.
+pub fn scrape_slack(window_seconds: i64) -> f64 {
+    if window_seconds > 0 {
+        SCRAPE_INTERVAL_S / window_seconds as f64
+    } else {
+        0.0
+    }
+}
+
+/// A check's limit over a window of `window_seconds`: `base` + scrape interval / window, so a
+/// short window is not failed by the scrape's granularity and a long one keeps about `base`.
+pub fn window_limit(base: f64, window_seconds: i64) -> f64 {
+    base + scrape_slack(window_seconds)
+}
+
+/// How a limit is stated in a check's detail: `4.44% (2% + 1 s scrape / 41 s window)`.
+fn limit_text(base: f64, window_seconds: i64) -> String {
+    format!(
+        "{:.2}% ({}% + {} s scrape / {} s window)",
+        window_limit(base, window_seconds) * 100.0,
+        base * 100.0,
+        SCRAPE_INTERVAL_S,
+        window_seconds
+    )
+}
+
+/// The spec's "Done" checks, from the report's sections. `workers_unaccounted` and `legs_sum`
+/// allow their base (2%, 1%) plus the scrape interval over the window ([`window_limit`]).
 pub fn checks(r: &Report) -> Vec<Check> {
     let mut out = vec![];
-    // workers: at most 2% unaccounted, each
+    let secs = r.window.seconds;
+    // workers: at most 2% (+ the scrape's share of the window) unaccounted, each
+    let unaccounted = window_limit(UNACCOUNTED_BASE, secs);
     out.push(match r.workers.taken() {
         Some(cs) => {
             let bad: Vec<String> = cs
@@ -663,7 +703,7 @@ pub fn checks(r: &Report) -> Vec<Check> {
                 .flat_map(|c| {
                     c.workers
                         .iter()
-                        .filter(|w| w.unaccounted.abs() > 0.02)
+                        .filter(|w| w.unaccounted.abs() > unaccounted)
                         .map(move |w| {
                             format!(
                                 "{} worker {}: {:.1}%",
@@ -679,9 +719,16 @@ pub fn checks(r: &Report) -> Vec<Check> {
                 name: "workers_unaccounted".into(),
                 ok: (n > 0).then_some(bad.is_empty()),
                 detail: if bad.is_empty() {
-                    format!("{n} worker(s), each within 2% unaccounted")
+                    format!(
+                        "{n} worker(s), each within {} unaccounted",
+                        limit_text(UNACCOUNTED_BASE, secs)
+                    )
                 } else {
-                    format!("over 2% unaccounted: {}", bad.join("; "))
+                    format!(
+                        "over {} unaccounted: {}",
+                        limit_text(UNACCOUNTED_BASE, secs),
+                        bad.join("; ")
+                    )
                 },
             }
         }
@@ -719,7 +766,8 @@ pub fn checks(r: &Report) -> Vec<Check> {
             detail: "the workers' section is off".into(),
         },
     });
-    // legs: the means add up within 1%
+    // legs: the means add up within 1% (+ the scrape's share of the window)
+    let legs = window_limit(LEGS_BASE, secs);
     let mut gaps: Vec<(String, f64)> = vec![];
     if let Some(cs) = r.legs.consumers.taken() {
         gaps.extend(
@@ -732,7 +780,7 @@ pub fn checks(r: &Report) -> Vec<Check> {
     }
     let bad: Vec<String> = gaps
         .iter()
-        .filter(|(_, g)| *g > 0.01)
+        .filter(|(_, g)| *g > legs)
         .map(|(c, g)| format!("{c}: {:.2}%", g * 100.0))
         .collect();
     out.push(Check {
@@ -742,11 +790,16 @@ pub fn checks(r: &Report) -> Vec<Check> {
             "no legs to check".into()
         } else if bad.is_empty() {
             format!(
-                "{} source(s), each mean sum within 1% of accept_to_applied",
-                gaps.len()
+                "{} source(s), each mean sum within {} of accept_to_applied",
+                gaps.len(),
+                limit_text(LEGS_BASE, secs)
             )
         } else {
-            format!("off by more than 1%: {}", bad.join("; "))
+            format!(
+                "off by more than {}: {}",
+                limit_text(LEGS_BASE, secs),
+                bad.join("; ")
+            )
         },
     });
     // quantiles: each one past the top bucket is marked, and none above it is a plain value

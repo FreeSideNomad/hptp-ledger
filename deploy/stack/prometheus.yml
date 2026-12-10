@@ -4,6 +4,8 @@
 # and every `worker` container, each its own `instance` (found through Docker's DNS, so each api
 # is scraped once; `api-extra` has no container at API_EXTRA=0 and gives no target).
 global:
+  # harness::profiling::report::SCRAPE_INTERVAL_S is this interval (its checks' limits): change
+  # both together
   scrape_interval: 1s
   scrape_timeout: 900ms
 

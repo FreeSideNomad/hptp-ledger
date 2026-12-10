@@ -155,7 +155,7 @@ describe("Profile", () => {
     expect(within(getByRole("region", { name: "Summary" })).getByText(/accept → applied 230.00 ms/)).toBeTruthy();
     expect(within(getByRole("region", { name: "Slow plans" })).getByText(/Function Scan on read_grouped_head/)).toBeTruthy();
     expect(within(getByRole("region", { name: "Flame graphs" })).getByText(/flame-api-def456.svg/)).toBeTruthy();
-    expect(within(getByRole("region", { name: "Checks" })).getByText(/over 2% unaccounted/)).toBeTruthy();
+    expect(within(getByRole("region", { name: "Checks" })).getByText(/over 3\.00% \(2% \+ 1 s scrape \/ 100 s window\) unaccounted/)).toBeTruthy();
   });
   test("the flame graphs and auto_explain.log are links to the run's files; the plans stay in the page (final review B, I5)", async () => {
     const r = await report();

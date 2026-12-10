@@ -470,7 +470,8 @@ pub struct ConsumerLegs {
     /// The four legs' means added up.
     pub sum_of_means_s: Option<f64>,
     pub accept_to_applied_mean_s: Option<f64>,
-    /// |sum − `accept_to_applied`| over `accept_to_applied` (the spec's check: within 1%).
+    /// |sum − `accept_to_applied`| over `accept_to_applied` (the spec's check: within 1%, plus
+    /// the scrape interval over the window: `report::window_limit`).
     pub gap: Option<f64>,
 }
 

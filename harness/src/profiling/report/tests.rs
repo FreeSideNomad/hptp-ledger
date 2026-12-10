@@ -362,9 +362,9 @@ async fn the_workers_split_shares_means_quantiles_and_unaccounted() {
         panic!("{:?}", read.p99_s)
     };
     assert!(close(p99, 0.099), "{p99}");
-    // 99.5 of 100 s: 0.5% unaccounted; worker 2's 97 s: 3%
+    // 99.5 of 100 s: 0.5% unaccounted; worker 2's 96 s: 4%, over the 100 s window's 3%
     assert!(close(w1.unaccounted, 0.005), "{}", w1.unaccounted);
-    assert!(close(c.workers[1].unaccounted, 0.03));
+    assert!(close(c.workers[1].unaccounted, 0.04));
     // queue_wait is not wall time, and its p99 is past the top bucket
     assert!(!w1.stages.iter().any(|s| s.stage == "queue_wait"));
     let qw = w1.queue_wait.as_ref().unwrap();
@@ -388,7 +388,12 @@ async fn the_workers_split_shares_means_quantiles_and_unaccounted() {
     let check = |n: &str| r.checks.iter().find(|c| c.name == n).unwrap().clone();
     let u = check("workers_unaccounted");
     assert_eq!(u.ok, Some(false));
-    assert!(u.detail.contains("worker 2: 3.0%"), "{}", u.detail);
+    assert!(u.detail.contains("worker 2: 4.0%"), "{}", u.detail);
+    assert!(
+        u.detail.contains("3.00% (2% + 1 s scrape / 100 s window)"),
+        "{}",
+        u.detail
+    );
     assert_eq!(check("inner_stages").ok, Some(true));
     let q = check("quantiles");
     assert!(q.detail.contains("worker 1 queue_wait p99"), "{}", q.detail);
@@ -907,4 +912,82 @@ async fn the_fallback_keeps_the_database_harness_and_observer_parts() {
     .unwrap();
     assert!(r.build_failed.unwrap().contains("failed"));
     assert!(r.db_waits.taken().is_some());
+}
+
+/// `workers_unaccounted` and `legs_sum` allow their base plus one scrape interval over the
+/// window: a 41 s window adds 1/41 = 2.44%, a 600 s one about nothing.
+#[test]
+fn the_window_limits_scale_with_the_scrape_over_the_window() {
+    assert!(close(scrape_slack(41), 1.0 / 41.0));
+    assert!(close(window_limit(UNACCOUNTED_BASE, 41), 0.02 + 1.0 / 41.0));
+    assert!(0.041 <= window_limit(UNACCOUNTED_BASE, 41));
+    assert!(0.05 > window_limit(UNACCOUNTED_BASE, 41));
+    assert!(0.0108 <= window_limit(LEGS_BASE, 41));
+    let long = window_limit(LEGS_BASE, 600);
+    assert!(long > 0.01 && long < 0.0117, "{long}");
+    // an empty window adds nothing
+    assert_eq!(window_limit(LEGS_BASE, 0), LEGS_BASE);
+}
+
+/// The checks over a 41 s window: 4.1% unaccounted passes (2% + 2.44%), 5% fails; legs 1.08%
+/// off pass; over 600 s, legs 1.08% still pass and 1.2% fail (about the old 1%).
+#[tokio::test]
+async fn the_checks_use_the_windows_limits() {
+    let mut r = report().await;
+    let set_unaccounted = |r: &mut Report, v: f64| {
+        let Section::Taken(cs) = &mut r.workers else {
+            panic!("no workers")
+        };
+        for w in cs.iter_mut().flat_map(|c| c.workers.iter_mut()) {
+            w.unaccounted = v;
+        }
+    };
+    let set_gaps = |r: &mut Report, v: f64| {
+        if let Section::Taken(cs) = &mut r.legs.consumers {
+            for c in cs.iter_mut() {
+                c.gap = Some(v);
+            }
+        }
+        if let Section::Taken(o) = &mut r.legs.observer {
+            o.gap = Some(v);
+        }
+    };
+    let check = |r: &Report, n: &str| checks(r).into_iter().find(|c| c.name == n).unwrap();
+    r.window.seconds = 41;
+
+    set_unaccounted(&mut r, 0.041);
+    let u = check(&r, "workers_unaccounted");
+    assert_eq!(u.ok, Some(true), "{}", u.detail);
+    assert!(
+        u.detail
+            .contains("within 4.44% (2% + 1 s scrape / 41 s window)"),
+        "{}",
+        u.detail
+    );
+    set_unaccounted(&mut r, 0.05);
+    let u = check(&r, "workers_unaccounted");
+    assert_eq!(u.ok, Some(false), "{}", u.detail);
+    assert!(u.detail.contains("over 4.44%"), "{}", u.detail);
+
+    set_gaps(&mut r, 0.0108);
+    let l = check(&r, "legs_sum");
+    assert_eq!(l.ok, Some(true), "{}", l.detail);
+    assert!(
+        l.detail
+            .contains("within 3.44% (1% + 1 s scrape / 41 s window)"),
+        "{}",
+        l.detail
+    );
+
+    r.window.seconds = 600;
+    let l = check(&r, "legs_sum");
+    assert_eq!(l.ok, Some(true), "{}", l.detail);
+    assert!(
+        l.detail.contains("1.17% (1% + 1 s scrape / 600 s window)"),
+        "{}",
+        l.detail
+    );
+    set_gaps(&mut r, 0.012);
+    let l = check(&r, "legs_sum");
+    assert_eq!(l.ok, Some(false), "{}", l.detail);
 }

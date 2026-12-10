@@ -107,14 +107,14 @@
   "summary": [
     "gl: accept → applied 230.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
     "readstore: accept → applied 237.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
-    "workers' wall time: handle 55%, read 25%, idle 13%",
+    "workers' wall time: handle 55%, read 25%, idle 12%",
     "api request time: execute 40%, prepare 20%, send 10%"
   ],
   "checks": [
     {
       "name": "workers_unaccounted",
       "ok": false,
-      "detail": "over 2% unaccounted: 10.0.0.5:9100 worker 2: 3.0%"
+      "detail": "over 3.00% (2% + 1 s scrape / 100 s window) unaccounted: 10.0.0.5:9100 worker 2: 4.0%"
     },
     {
       "name": "inner_stages",
@@ -124,7 +124,7 @@
     {
       "name": "legs_sum",
       "ok": false,
-      "detail": "off by more than 1%: readstore: 2.95%"
+      "detail": "off by more than 2.00% (1% + 1 s scrape / 100 s window): readstore: 2.95%"
     },
     {
       "name": "quantiles",
@@ -235,11 +235,11 @@
               {
                 "stage": "idle",
                 "count": 100.0,
-                "sum_s": 22.0,
-                "mean_s": 0.22,
+                "sum_s": 21.0,
+                "mean_s": 0.21,
                 "p50_s": null,
                 "p99_s": null,
-                "share": 0.22
+                "share": 0.21
               }
             ],
             "queue_wait": {
@@ -251,7 +251,7 @@
               "p99_s": null,
               "share": null
             },
-            "unaccounted": 0.030000000000000027
+            "unaccounted": 0.040000000000000036
           }
         ],
         "inner": [
