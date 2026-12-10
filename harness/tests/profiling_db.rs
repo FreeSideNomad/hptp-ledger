@@ -13,7 +13,7 @@ use tokio_postgres::Client;
 
 /// The deployed stack's list (compose.yaml: the image's own, `pg_stat_statements`, plus
 /// `auto_explain`).
-const PRELOAD: &str = "shared_preload_libraries=pg_stat_statements,auto_explain";
+const PRELOAD: &str = "shared_preload_libraries=pg_stat_statements,pg_partman_bgw,auto_explain";
 
 async fn postgres() -> (ContainerAsync<Postgres>, String) {
     let c = Postgres::default()

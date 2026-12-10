@@ -126,10 +126,11 @@ services:
       - wal_level=logical
       - -c
       - max_connections=300
-      # the image preloads pg_stat_statements (init/init.sh creates the extension); a profiling
+      # the image preloads pg_stat_statements,pg_partman_bgw (checked: SHOW on v1.13.2); -c replaces
+      # that list, so it is repeated here. pg_stat_statements: init/init.sh creates the extension; a profiling
       # run turns auto_explain on with ALTER SYSTEM (it logs nothing until it is configured)
       - -c
-      - shared_preload_libraries=pg_stat_statements,auto_explain
+      - shared_preload_libraries=pg_stat_statements,pg_partman_bgw,auto_explain
       - -c
       - shared_buffers=1GB
       - -c
