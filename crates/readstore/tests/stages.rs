@@ -62,10 +62,11 @@ async fn an_event_records_its_stages_mongo_calls_document_size_and_legs() {
     let text = metrics.render();
     let stage = "hptp_readstore_stage_seconds";
     assert!(text.contains(&format!("{stage}_bucket{{")), "{text}");
-    // `event` once per message handled, `apply` once per event applied
-    assert_eq!(count(&text, stage, &["stage=\"event\""]), n);
+    // `event` and `events_total` count every message handled, the skipped one too (n + 1);
+    // `apply` once per event applied
+    assert_eq!(count(&text, stage, &["stage=\"event\""]), n + 1.0);
     assert_eq!(count(&text, stage, &["stage=\"apply\""]), n);
-    assert_eq!(sum(&text, "hptp_readstore_events_total ", &[]), n);
+    assert_eq!(sum(&text, "hptp_readstore_events_total ", &[]), n + 1.0);
     // `mongo` once per call, with its collection, and the counter equal to the calls
     let calls = count(&text, stage, &["stage=\"mongo\""]);
     assert!(calls >= 2.0 * n, "{calls} calls for {n} events");
