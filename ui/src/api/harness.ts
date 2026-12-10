@@ -63,6 +63,10 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
     metrics: (id: string): Promise<Snapshot> => call("GET", `/runs/${id}/metrics`, isSnapshot),
     findings: (id: string): Promise<Finding[]> => call("GET", `/runs/${id}/findings`, isFindings),
     results: (id: string): Promise<Results> => call("GET", `/runs/${id}/results`, isResults),
+    /** The URL of one of the run's report files (`flame-*.svg`, `auto_explain.log`,
+     *  `profile.md`), served by `GET /runs/{id}/files/{name}`: for a link, not fetched here. */
+    fileUrl: (id: string, name: string): string =>
+      `${base}/runs/${encodeURIComponent(id)}/files/${encodeURIComponent(name)}`,
     /** The run's `profile.json` (profiling spec, "The per-run profile report"). */
     profile: (id: string): Promise<ProfileReport> => call("GET", `/runs/${id}/profile`, isProfileReport),
     /** Sends `{}` so the POST carries Content-Type: application/json, which plan 10 requires. */

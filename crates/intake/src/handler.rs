@@ -107,7 +107,19 @@ impl LedgerHandler {
         prep: &Prepared,
         body: &Value,
     ) -> (Result<(), Failure>, Option<Outcome>) {
-        let handled_at = Timestamp::now();
+        self.handle_detailed_at(c, prep, body, Timestamp::now())
+            .await
+    }
+
+    /// [`LedgerHandler::handle_detailed_with`] for a handler that began at `handled_at`: the
+    /// event's `handled_at` stamp (the worker's `queue_wait` is read from the same instant).
+    pub async fn handle_detailed_at(
+        &self,
+        c: &mut Client,
+        prep: &Prepared,
+        body: &Value,
+        handled_at: Timestamp,
+    ) -> (Result<(), Failure>, Option<Outcome>) {
         let cmd: Command = match serde_json::from_value(body.clone()) {
             Ok(cmd) => cmd,
             Err(e) => {

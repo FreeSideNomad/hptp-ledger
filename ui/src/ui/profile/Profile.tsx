@@ -25,6 +25,12 @@ function Table({ head, rows, label }: { head: string[]; rows: ReactNode[][]; lab
   );
 }
 
+/** A link to one of the run's report files, opened in a new tab (the harness serves it
+ *  sandboxed: a flame graph carries JavaScript). */
+const FileLink = ({ runId, name }: { runId: string; name: string }) => (
+  <a href={harness.fileUrl(runId, name)} target="_blank" rel="noopener noreferrer">{name}</a>
+);
+
 /** A named part of the report; `of` is a Section whose `off` reason is shown in place of the body. */
 function Part<T>({ name, of, children }: { name: string; of?: Section<T>; children: (t: T) => ReactNode }) {
   return (
@@ -184,12 +190,19 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
         )}
       </Part>
       <Part name="Slow plans" of={r.slow_plans}>
-        {(ps) => ps.map((p, i) => (
-          <details key={i} id={`plan-${i}`}>
-            <summary>{p.query.replace(/\s+/g, " ").slice(0, 100)} · {p.samples} samples, mean {msv(p.duration_ms_mean)}, max {msv(p.duration_ms_max)} · queue depth {fmt(p.depth_min)}–{fmt(p.depth_max)}</summary>
-            <pre>{p.plan}</pre>
-          </details>
-        ))}
+        {(ps) => (
+          <>
+            {ps.length > 0 && (
+              <p>every plan logged: <FileLink runId={r.run_id} name="auto_explain.log" /></p>
+            )}
+            {ps.map((p, i) => (
+              <details key={i} id={`plan-${i}`}>
+                <summary>{p.query.replace(/\s+/g, " ").slice(0, 100)} · {p.samples} samples, mean {msv(p.duration_ms_mean)}, max {msv(p.duration_ms_max)} · queue depth {fmt(p.depth_min)}–{fmt(p.depth_max)}</summary>
+                <pre>{p.plan}</pre>
+              </details>
+            ))}
+          </>
+        )}
       </Part>
       <Part name="Containers" of={r.containers}>
         {(cs) => (
@@ -202,7 +215,7 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
           <ul>
             {fs.map((f) => (
               <li key={`${f.role}${f.host ?? ""}`}>
-                {f.role}{f.host ? ` (${f.host})` : ""}: {f.status === "taken" ? (f.file ?? "taken") : `${f.status}${f.why ? ` — ${f.why}` : ""}`}
+                {f.role}{f.host ? ` (${f.host})` : ""}: {f.status === "taken" ? (f.file ? <FileLink runId={r.run_id} name={f.file} /> : "taken") : `${f.status}${f.why ? ` — ${f.why}` : ""}`}
               </li>
             ))}
           </ul>

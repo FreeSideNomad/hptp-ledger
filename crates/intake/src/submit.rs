@@ -9,6 +9,16 @@ use ledger::prepared::Prepared;
 use std::time::Instant;
 use tokio_postgres::{GenericClient, Row, types::ToSql};
 
+/// The intake's statements, as sent (the harness's profiling report matches
+/// `pg_stat_statements` on these texts): an opening's transit check,
+pub const TRANSIT_LOOKUP: &str = "SELECT 1 FROM transit WHERE id = $1";
+/// a posting's account and time zone,
+pub const ACCOUNT_LOOKUP: &str =
+    "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
+                     WHERE a.id = $1";
+/// and the stored outcome of a `txn_id`.
+pub const OUTCOME_LOOKUP: &str = "SELECT command FROM command_outcome WHERE txn_id = $1";
+
 /// Run `fut`, recording its time under api stage `stage`.
 async fn timed<T>(stage: &'static str, fut: impl Future<Output = T>) -> T {
     let t0 = Instant::now();
@@ -106,30 +116,19 @@ pub async fn submit_with(
     }
     let (cmd, canonical) = match cmd {
         Command::Open(o) => {
-            query_opt(
-                c,
-                prep,
-                "SELECT 1 FROM transit WHERE id = $1",
-                &[&o.transit_id],
-            )
-            .await?
-            .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
+            query_opt(c, prep, TRANSIT_LOOKUP, &[&o.transit_id])
+                .await?
+                .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
             (
                 cmd.clone(),
                 serde_json::to_value(o).expect("a command serialises"),
             )
         }
         Command::Post(p) => {
-            let time_zone: String = query_opt(
-                c,
-                prep,
-                "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
-                     WHERE a.id = $1",
-                &[&p.account_id],
-            )
-            .await?
-            .ok_or(SubmitError::UnknownAccount(p.account_id))?
-            .get(0);
+            let time_zone: String = query_opt(c, prep, ACCOUNT_LOOKUP, &[&p.account_id])
+                .await?
+                .ok_or(SubmitError::UnknownAccount(p.account_id))?
+                .get(0);
             let clock_row = query_opt(c, prep, clock::sql(clock), &[])
                 .await?
                 .ok_or_else(|| SubmitError::Clock("the clock returned no row".into()))?;
@@ -142,13 +141,7 @@ pub async fn submit_with(
             (Command::Post(stamped), canonical)
         }
     };
-    let stored = query_opt(
-        c,
-        prep,
-        "SELECT command FROM command_outcome WHERE txn_id = $1",
-        &[&cmd.txn_id()],
-    )
-    .await?;
+    let stored = query_opt(c, prep, OUTCOME_LOOKUP, &[&cmd.txn_id()]).await?;
     if stored.is_some_and(|r| r.get::<_, serde_json::Value>(0) != canonical) {
         return Err(SubmitError::Conflict(cmd.txn_id()));
     }

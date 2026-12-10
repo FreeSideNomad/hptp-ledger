@@ -192,7 +192,15 @@ pub struct Record {
     raw: Vec<Raw>,
     /// The observer's legs, when kept ([`Record::with_legs`]).
     legs: Option<ObserverLegs>,
+    /// When set, the legs are kept only while it says the profiled window is open
+    /// ([`Record::with_legs_in`]).
+    legs_window: Option<LegsWindow>,
 }
+
+/// Whether the profiled window is open now: the signal the samplers use
+/// (`profiling::window_signal`), so the observer's legs cover the same window as the report's
+/// other sections.
+pub type LegsWindow = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Record {
     /// A record without the observer's legs (host mode, the local stack).
@@ -208,14 +216,26 @@ impl Record {
         }
     }
 
+    /// A record that keeps the observer's legs of the events read while `window` says the
+    /// profiled window is open, and of no other.
+    pub fn with_legs_in(window: LegsWindow) -> Record {
+        Record {
+            legs_window: Some(window),
+            ..Record::with_legs()
+        }
+    }
+
     /// Whether the observer's legs are kept.
     pub fn legs_on(&self) -> bool {
         self.legs.is_some()
     }
 
     /// An event's stamps, read at `observed_us` (microseconds since the epoch): its legs, when
-    /// they are kept.
+    /// they are kept (and the window, when there is one, is open).
     pub fn stamped(&mut self, stamps: &EventStamps, observed_us: i64) {
+        if self.legs_window.as_ref().is_some_and(|open| !open()) {
+            return;
+        }
         if let Some(l) = &mut self.legs {
             l.record(stamps, observed_us);
         }
@@ -544,12 +564,13 @@ impl Observer {
     /// observer's legs. The topic is created by the connector with the first event, so the task
     /// waits for it.
     pub async fn start(brokers: &str) -> Result<Observer, String> {
-        Observer::start_with(brokers, false).await
+        Observer::start_with(brokers, None).await
     }
 
-    /// [`Observer::start`], keeping the observer's legs when `legs` is set
-    /// ([`crate::stack::Stack::observer_legs`]).
-    pub async fn start_with(brokers: &str, legs: bool) -> Result<Observer, String> {
+    /// [`Observer::start`], keeping the observer's legs when `legs` is given
+    /// ([`crate::stack::Stack::observer_legs`]), of the events read while it says the profiled
+    /// window is open.
+    pub async fn start_with(brokers: &str, legs: Option<LegsWindow>) -> Result<Observer, String> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", format!("harness-observer-{}", Uuid::now_v7()))
@@ -561,10 +582,9 @@ impl Observer {
             .set("auto.offset.reset", "earliest")
             .create()
             .map_err(|e| format!("observer: {e}"))?;
-        let record = Arc::new(Mutex::new(if legs {
-            Record::with_legs()
-        } else {
-            Record::new()
+        let record = Arc::new(Mutex::new(match legs {
+            Some(window) => Record::with_legs_in(window),
+            None => Record::new(),
         }));
         let failure = Arc::new(Mutex::new(None));
         let task = tokio::spawn(read(consumer, record.clone(), failure.clone()));

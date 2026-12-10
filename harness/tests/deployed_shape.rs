@@ -23,6 +23,10 @@ struct Fake {
     env: Mutex<BTreeMap<String, Vec<String>>>,
     /// Each container's `Config.Hostname` and network addresses, as `inspect` prints them.
     hosts: Mutex<BTreeMap<String, String>>,
+    /// Each container's `com.docker.compose.project` label.
+    projects: Mutex<BTreeMap<String, String>>,
+    /// The containers publishing a host port: (port, "<project> <service>").
+    published: Mutex<Vec<(String, String)>>,
 }
 
 impl Fake {
@@ -44,6 +48,24 @@ impl Fake {
             .lock()
             .unwrap()
             .insert(id.to_string(), line.to_string());
+        self
+    }
+
+    /// `id`'s compose project label.
+    fn project(self: Arc<Self>, id: &str, project: &str) -> Arc<Self> {
+        self.projects
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), project.to_string());
+        self
+    }
+
+    /// A container of `project`'s `service` publishing host port `port`.
+    fn publishes(self: Arc<Self>, port: &str, project: &str, service: &str) -> Arc<Self> {
+        self.published
+            .lock()
+            .unwrap()
+            .push((port.to_string(), format!("{project} {service}")));
         self
     }
 
@@ -102,9 +124,34 @@ impl Fake {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
+        if args.first().map(String::as_str) == Some("ps") {
+            // `docker ps --filter publish=<port> --format …`
+            let port = args
+                .iter()
+                .find_map(|a| a.strip_prefix("publish="))
+                .unwrap_or_default();
+            return self
+                .published
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(p, _)| p == port)
+                .map(|(_, line)| line.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         if args.first().map(String::as_str) == Some("inspect") {
             let id = args.last().unwrap();
             let format = &args[2];
+            if format.contains("com.docker.compose.project") {
+                return self
+                    .projects
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+            }
             if format.contains("Config.Env") {
                 let env = self
                     .env
@@ -805,4 +852,90 @@ async fn the_hostnames_are_read_again_after_a_restart_and_keep_every_address() {
         ["172.20.0.77", "172.20.0.9"]
     );
     assert_eq!(seen["api1"].len(), 1);
+}
+
+/// Final review B, I4, network mode: the harness's own container (`load`) must be of the
+/// compose project it acts on, or the run is refused before anything starts.
+#[tokio::test]
+async fn the_project_acted_on_is_the_harness_containers_own() {
+    let dir = Dir::new();
+    let fake = Fake::new(&[]).project("me", "hptp-prof");
+    let d = network(&dir, &fake).with_project(Some("hptp-prof".into()));
+    d.check_project_from(Some("me")).await.unwrap();
+    // acting on another stack than the one it runs in: refused, naming both
+    let d = network(&dir, &fake).with_project(Some("hptp-stack".into()));
+    let e = d.check_project_from(Some("me")).await.unwrap_err();
+    assert!(e.contains("hptp-stack") && e.contains("hptp-prof"), "{e}");
+    // no COMPOSE_PROJECT_NAME: compose's default, hptp-stack
+    let d = network(&dir, &fake).with_project(None);
+    assert!(d.check_project_from(Some("me")).await.is_err());
+    let fake = Fake::new(&[]).project("me", "hptp-stack");
+    network(&dir, &fake)
+        .with_project(None)
+        .check_project_from(Some("me"))
+        .await
+        .unwrap();
+    // its own container unknown: refused
+    assert!(
+        network(&dir, &fake)
+            .with_project(None)
+            .check_project_from(None)
+            .await
+            .is_err()
+    );
+}
+
+/// Final review B, I4, host mode: the postgres container publishing `POSTGRES_PORT` must be
+/// of the compose project the harness acts on (`COMPOSE_PROJECT_NAME`, default hptp-stack).
+#[tokio::test]
+async fn in_host_mode_the_measured_postgres_is_of_the_project_acted_on() {
+    let dir = Dir::new();
+    let port = dir_setting(&dir, "POSTGRES_PORT");
+    let fake = Fake::new(&[]).publishes(&port, "hptp-prof", "postgres");
+    let d = dir.deployed(&fake).with_project(Some("hptp-prof".into()));
+    d.check_project_from(None).await.unwrap();
+    let call = fake
+        .calls()
+        .into_iter()
+        .find(|(a, _)| a.first().map(String::as_str) == Some("ps"))
+        .expect("a docker ps");
+    assert!(call.0.contains(&format!("publish={port}")), "{:?}", call.0);
+    // the ports exported for hptp-prof, COMPOSE_PROJECT_NAME left unset: refused
+    let e = dir
+        .deployed(&fake)
+        .with_project(None)
+        .check_project_from(None)
+        .await
+        .unwrap_err();
+    assert!(e.contains("hptp-prof") && e.contains("hptp-stack"), "{e}");
+    // nothing publishes the port: refused
+    let none = Fake::new(&[]);
+    assert!(
+        dir.deployed(&none)
+            .with_project(None)
+            .check_project_from(None)
+            .await
+            .is_err()
+    );
+    // a port published by another service of the right project is not postgres: refused
+    let other = Fake::new(&[]).publishes(&port, "hptp-stack", "minio");
+    assert!(
+        dir.deployed(&other)
+            .with_project(None)
+            .check_project_from(None)
+            .await
+            .is_err()
+    );
+}
+
+fn dir_setting(dir: &Dir, name: &str) -> String {
+    let text = std::fs::read_to_string(dir.0.join(".env")).unwrap();
+    std::env::var(name)
+        .ok()
+        .or_else(|| {
+            harness::stack::deployed::parse_env(&text)
+                .get(name)
+                .cloned()
+        })
+        .unwrap()
 }

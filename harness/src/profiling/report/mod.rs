@@ -123,16 +123,22 @@ pub struct Check {
     pub detail: String,
 }
 
-/// The intake's own statements (`intake::submit`), by a part of their text. The clock's text
-/// is shared with the workers and the sweep, so its server time cannot be split by role.
+/// The intake's own statements (`intake::submit`), by their full text: matched whole
+/// (whitespace aside, [`same_statement`]), since a part of the text also matches the workers'
+/// statements (`lock_account`'s `FROM account a JOIN transit t ... FOR UPDATE OF a`,
+/// `open_account`'s `SELECT time_zone FROM transit WHERE id`). The clock's text is shared with
+/// the workers and the sweep, so its server time cannot be split by role.
 pub const API_STATEMENTS: [(&str, &str); 3] = [
-    ("transit lookup", "FROM transit WHERE id"),
-    ("account lookup", "FROM account a JOIN transit t"),
-    (
-        "outcome lookup",
-        "SELECT command FROM command_outcome WHERE txn_id",
-    ),
+    ("transit lookup", intake::submit::TRANSIT_LOOKUP),
+    ("account lookup", intake::submit::ACCOUNT_LOOKUP),
+    ("outcome lookup", intake::submit::OUTCOME_LOOKUP),
 ];
+
+/// Whether `query`, as `pg_stat_statements` holds it, is the statement `text`: the same words
+/// whatever the whitespace between them.
+pub fn same_statement(query: &str, text: &str) -> bool {
+    query.split_whitespace().eq(text.split_whitespace())
+}
 
 /// The posting transaction's statements that only the workers run (`ledger::store`), by a
 /// part of their text.
@@ -600,7 +606,7 @@ pub fn api_statements(top: &[db::Statement]) -> Vec<ApiStatement> {
     API_STATEMENTS
         .iter()
         .filter_map(|(name, needle)| {
-            let s = top.iter().find(|s| s.query.contains(needle))?;
+            let s = top.iter().find(|s| same_statement(&s.query, needle))?;
             let calls = s.calls.max(1) as f64;
             Some(ApiStatement {
                 name: name.to_string(),

@@ -148,7 +148,8 @@ pub const CPU_ROLES: [&str; 7] = [
 #[serde(rename_all = "snake_case")]
 pub enum Window {
     /// The full-volume days' intake (every day's, if the profile has no `full_volume_days`):
-    /// the phases `intake`, `barrier` and `fault` on a day that carries commands.
+    /// the phases `intake` and `barrier` on a day that carries commands (a `fault` step is
+    /// outside it, as in plan 11's window).
     #[default]
     FullVolume,
     /// The whole run, from its setup to its end.

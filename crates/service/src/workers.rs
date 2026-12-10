@@ -36,11 +36,13 @@ impl Drop for Holding {
 /// A handler that can say more than `Ok`: the posting's outcome, so a rejection is told from an
 /// acceptance. It runs through `p`, the connection's statement cache.
 pub trait Run: Handler {
+    /// Run `body`, stamping its event with `handled_at` (when the handler began).
     fn run(
         &self,
         c: &mut Client,
         p: &Prepared,
         body: &Value,
+        handled_at: jiff::Timestamp,
     ) -> impl Future<Output = (Result<(), Failure>, Option<Outcome>)> + Send;
 }
 
@@ -50,8 +52,9 @@ impl Run for LedgerHandler {
         c: &mut Client,
         p: &Prepared,
         body: &Value,
+        handled_at: jiff::Timestamp,
     ) -> (Result<(), Failure>, Option<Outcome>) {
-        self.handle_detailed_with(c, p, body).await
+        self.handle_detailed_at(c, p, body, handled_at).await
     }
 }
 
@@ -78,7 +81,10 @@ impl HandleOn for LedgerHandler {
 
 impl<H: Run> HandleOn for Counted<H> {
     async fn handle_on(&self, c: &mut Client, p: &Prepared, body: &Value) -> Result<(), Failure> {
-        self.observe_from(body, self.inner.run(c, p, body)).await
+        // one clock read: the event's `handled_at` stamp and the cell's `queue_wait` share it
+        let handled_at = jiff::Timestamp::now();
+        self.observe_at(body, handled_at, self.inner.run(c, p, body, handled_at))
+            .await
     }
 }
 
@@ -197,7 +203,18 @@ impl<H: Run> Counted<H> {
         body: &Value,
         run: impl Future<Output = (Result<(), Failure>, Option<Outcome>)>,
     ) -> Result<(), Failure> {
-        let stamps = intake::handler::stamps_of(body, jiff::Timestamp::now());
+        self.observe_at(body, jiff::Timestamp::now(), run).await
+    }
+
+    /// As [`Counted::observe_from`], for a handler that began at `handled_at`: the
+    /// `handled_at` its event is stamped with, so the cell's `queue_wait` is the event leg's.
+    pub async fn observe_at(
+        &self,
+        body: &Value,
+        handled_at: jiff::Timestamp,
+        run: impl Future<Output = (Result<(), Failure>, Option<Outcome>)>,
+    ) -> Result<(), Failure> {
+        let stamps = intake::handler::stamps_of(body, handled_at);
         let queue_wait = stamps.accepted_at.zip(stamps.handled_at).map(|(a, h)| {
             let us = h.as_microsecond() - a.as_microsecond();
             Duration::from_micros(us.max(0) as u64)
@@ -296,6 +313,9 @@ impl Outer {
 /// - `Err`, handled: `read`, then `reconnect` from `handle()`'s end to the next call's start.
 ///
 /// On `Err` it returns the error; the reconnect is recorded by the next call on `outer`.
+///
+/// A copy of `reliable_command::worker::run` as of reliable-command 0.1.0: a later release that
+/// changes `run` (a heartbeat, say) does not reach this loop; re-check it on an upgrade.
 pub async fn run_loop<R: RunOnce>(
     r: &mut R,
     outer: &mut Outer,

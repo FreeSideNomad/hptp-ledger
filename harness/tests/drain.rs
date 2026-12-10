@@ -287,3 +287,67 @@ async fn a_drain_that_times_out_leaves_the_unfinished_consumers_open() {
     assert!(c.last.is_empty());
     assert!(d.report.timeline.drain_end_ms.is_some());
 }
+
+/// Final review B, Minor 5 (the drain-start mark): a consumer already complete at the drain's
+/// first poll is marked "before drain start", in the timeline and per consumer, not recorded
+/// as if it completed then; when all were, which finished last is not known.
+#[tokio::test(start_paused = true)]
+async fn completions_before_the_drains_first_poll_are_marked() {
+    let stack = fake();
+    let lags = Script {
+        poll: AtomicU64::new(0),
+        gl: stack.gl.clone(),
+        recon: stack.recon.clone(),
+        puts: vec![
+            (0, Put::GlManifest),
+            (0, Put::DayEnd),
+            (0, Put::Check("readstore")),
+            (0, Put::Check("gl")),
+        ],
+        lags: vec![],
+    };
+    let d = outputs::drain_with(
+        &stack,
+        &lags,
+        &AllRead,
+        &[TRANSIT],
+        DAY,
+        DAY,
+        Duration::from_secs(60),
+    )
+    .await;
+    assert!(d.findings.is_empty(), "{:?}", d.findings);
+    let c = &d.report.per_consumer;
+    assert_eq!(
+        c.before_drain_start,
+        ["gl", "readstore", "archiver", "recon"]
+    );
+    // a tie at the first poll is no answer to "which finished last"
+    assert!(c.last.is_empty(), "{:?}", c.last);
+    let names: Vec<String> = d.report.events().into_iter().map(|(n, _)| n).collect();
+    for n in ["gl", "readstore", "archiver", "recon"] {
+        assert!(
+            names.contains(&format!("{n}_complete_before_drain_start")),
+            "{names:?}"
+        );
+        assert!(!names.contains(&format!("{n}_complete")), "{names:?}");
+    }
+    let json = d.report.to_json();
+    let marked: Vec<&serde_json::Value> = json["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["before_drain_start"] == true)
+        .collect();
+    assert_eq!(marked.len(), 4, "{json}");
+    assert_eq!(
+        json["per_consumer"]["before_drain_start"],
+        serde_json::json!(["gl", "readstore", "archiver", "recon"])
+    );
+
+    // the scripted drain: the archiver's lag is 0 at the first poll but rises again, so it is
+    // not complete before the drain; nothing is marked
+    let d = drained(Duration::from_secs(60)).await;
+    assert!(d.report.per_consumer.before_drain_start.is_empty());
+    assert_eq!(d.report.per_consumer.last, ["gl"]);
+}

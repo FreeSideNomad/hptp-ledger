@@ -44,6 +44,8 @@ const STACK_PRODUCTS_MOUNT: &str = "/app/stack-products";
 pub const WORKERS: u32 = 4;
 /// The worker containers when neither the environment nor `.env` sets them.
 pub const WORKER_CONTAINERS: u32 = 1;
+/// The compose project when `COMPOSE_PROJECT_NAME` is unset: compose.yaml's `name:`.
+pub const DEFAULT_PROJECT: &str = "hptp-stack";
 /// The ledger's long-running services, which a ledger restart stops and starts together.
 pub const LEDGER_SERVICES: [&str; 4] = ["api", "api-extra", "worker", "sweep"];
 /// The api's port inside the stack's network (compose.yaml), where the replicas listen.
@@ -220,6 +222,8 @@ impl Runner for Docker {
                     None => c.env_remove(k),
                 };
             }
+            // a call given up (the samplers' timeouts, a stop) kills its process
+            c.kill_on_drop(true);
             let out = c.args(args).stdin(Stdio::null()).output().await?;
             Ok(RunOutput {
                 success: out.status.success(),
@@ -662,6 +666,88 @@ impl Deployed {
         Ok(())
     }
 
+    /// The compose project this harness acts on: `COMPOSE_PROJECT_NAME`, or compose.yaml's
+    /// `name:` when unset.
+    pub fn project_name(&self) -> &str {
+        self.project.as_deref().unwrap_or(DEFAULT_PROJECT)
+    }
+
+    /// The stack the harness acts on is the stack it measures (final review B, I4): on the
+    /// stack's network, its own container (`$HOSTNAME`, the `load` container) is of the project
+    /// it acts on; from the host, the postgres container publishing `POSTGRES_PORT` is.
+    /// Refused otherwise, before anything starts.
+    pub async fn check_project(&self) -> Result<(), String> {
+        let own = std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty());
+        self.check_project_from(own.as_deref()).await
+    }
+
+    /// [`Deployed::check_project`], the harness's own container being `own` (network mode).
+    pub async fn check_project_from(&self, own: Option<&str>) -> Result<(), String> {
+        let want = self.project_name();
+        let hint = "set COMPOSE_PROJECT_NAME to the stack measured";
+        match self.reach {
+            Reach::Network => {
+                let own = own.ok_or_else(|| {
+                    format!("the harness's own container is unknown (no HOSTNAME): {hint}")
+                })?;
+                let found = self
+                    .inspect(
+                        own,
+                        "{{index .Config.Labels \"com.docker.compose.project\"}}",
+                    )
+                    .await?;
+                if found != want {
+                    return Err(format!(
+                        "the harness runs in compose project {found:?} but would act on \
+                         {want:?}: {hint}"
+                    ));
+                }
+            }
+            Reach::Host => {
+                let port = self.setting("POSTGRES_PORT")?;
+                let args = [
+                    "ps",
+                    "--filter",
+                    &format!("publish={port}"),
+                    "--format",
+                    "{{.Label \"com.docker.compose.project\"}} \
+                     {{.Label \"com.docker.compose.service\"}}",
+                ]
+                .map(String::from)
+                .to_vec();
+                let out = self
+                    .runner
+                    .run(args, vec![])
+                    .await
+                    .map_err(|e| format!("docker ps: {e}"))?;
+                if !out.success {
+                    return Err(format!("docker ps: {}", out.stderr.trim()));
+                }
+                let owners: Vec<(&str, &str)> = out
+                    .stdout
+                    .lines()
+                    .filter_map(|l| l.trim().split_once(' '))
+                    .collect();
+                if !owners.contains(&(want, "postgres")) {
+                    let found = if owners.is_empty() {
+                        "no container".to_string()
+                    } else {
+                        owners
+                            .iter()
+                            .map(|(p, s)| format!("{p}'s {s}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    return Err(format!(
+                        "POSTGRES_PORT {port} is published by {found}, not by {want:?}'s \
+                         postgres: the run would measure one stack and act on another; {hint}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// More than one api replica cannot be reached from the host: a container's address is
     /// not routable from macOS, and only the first api publishes ports.
     pub fn check_replicas_reachable(&self, api_replicas: u32) -> Result<(), String> {
@@ -1098,6 +1184,7 @@ impl Deployed {
         if !out.success {
             return Err(format!("docker logs {id}: {}", out.stderr.trim()));
         }
+        // stdout then stderr, not interleaved: harmless while postgres logs only to stderr
         Ok(format!("{}{}", out.stdout, out.stderr))
     }
 }

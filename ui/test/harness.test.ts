@@ -8,6 +8,13 @@ afterEach(() => { stub?.stop(true); stub = undefined; });
 const base = () => `http://127.0.0.1:${stub!.port}`;
 
 describe("harness client", () => {
+  test("fileUrl names a run's report file under the base, each part encoded (final review B, I5)", () => {
+    const h = createHarness("/harness");
+    expect(h.fileUrl("20270101T100000Z-baseline", "flame-api-def456.svg"))
+      .toBe("/harness/runs/20270101T100000Z-baseline/files/flame-api-def456.svg");
+    expect(h.fileUrl("r1", "../x")).toBe("/harness/runs/r1/files/..%2Fx");
+  });
+
   test("start posts application/json with the body shape of ask 1", async () => {
     let seen: { method: string; ct: string | null; body: unknown; path: string } | undefined;
     stub = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {

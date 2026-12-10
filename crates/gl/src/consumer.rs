@@ -178,6 +178,15 @@ fn stage(stage: &'static str, d: Duration) {
     stages::record(stages::GL_STAGE, stage, d);
 }
 
+/// Record one `write_days` call that took `d`, only when it wrote a day (`written` is what it
+/// returned): a call that wrote nothing is a no-op check, and its near-zero samples would hide
+/// the day writes in the stage's count and quantiles (final review A, I2).
+fn record_write_days<T>(written: &[T], d: Duration) {
+    if !written.is_empty() {
+        stage("write_days", d);
+    }
+}
+
 impl Gl {
     /// Whether every partition assigned at start has been read to its high watermark then.
     fn barrier(&mut self) -> Result<bool, GlError> {
@@ -290,18 +299,13 @@ impl Gl {
         self.barrier()?;
         let writing = Instant::now();
         out.written = self.state.write_days(&mut io.gl, &*io.objects).await?;
-        let quiet = batch.is_empty() && out.written.is_empty();
-        if !quiet {
-            stage("write_days", writing.elapsed());
-        }
+        record_write_days(&out.written, writing.elapsed());
         out.retries = self.state.repair_due(&mut io.ledger, now).await;
         self.state.commit(&mut io.gl).await?;
         let writing = Instant::now();
-        out.written
-            .extend(self.state.write_days(&mut io.gl, &*io.objects).await?);
-        if !(batch.is_empty() && out.written.is_empty()) {
-            stage("write_days", writing.elapsed());
-        }
+        let written = self.state.write_days(&mut io.gl, &*io.objects).await?;
+        record_write_days(&written, writing.elapsed());
+        out.written.extend(written);
         Ok(out)
     }
 }
@@ -321,4 +325,39 @@ pub async fn run<L: LedgerRead>(
         gl.turn(io, clock()).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `_count` of `hptp_gl_stage_seconds{stage="write_days"}` in rendered text (0 when absent).
+    fn write_days_count(text: &str) -> f64 {
+        let prefix = "hptp_gl_stage_seconds_count{stage=\"write_days\"} ";
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix)?.parse().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// Final review A, I2: a busy turn calls `write_days` twice; only a call that wrote a day
+    /// is a sample, so a no-op check does not drag the stage's count and quantiles to zero.
+    #[test]
+    fn write_days_records_a_sample_only_when_the_call_wrote_days() {
+        let (rec, handle) = telemetry::recorder(&[]);
+        metrics::with_local_recorder(&rec, || {
+            record_write_days::<u8>(&[], Duration::from_millis(1));
+            record_write_days::<u8>(&[], Duration::from_millis(1));
+        });
+        assert_eq!(write_days_count(&handle.render()), 0.0);
+        metrics::with_local_recorder(&rec, || {
+            record_write_days(&[1u8, 2], Duration::from_secs(2));
+            record_write_days::<u8>(&[], Duration::from_millis(1));
+        });
+        let text = handle.render();
+        assert_eq!(write_days_count(&text), 1.0, "{text}");
+        assert!(
+            text.contains("hptp_gl_stage_seconds_sum{stage=\"write_days\"} 2"),
+            "{text}"
+        );
+    }
 }

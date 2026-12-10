@@ -1085,6 +1085,28 @@ async fn a_worker_shape_out_of_range_is_refused() {
     assert!(m.contains("192") && m.contains("128"), "{m}");
 }
 
+/// Final review A, I1: the run's effective shape (the stack's default workers when not given)
+/// must fit PostgreSQL's `max_connections` with its apis' connections.
+#[tokio::test]
+async fn a_run_past_the_connection_budget_is_refused() {
+    let a = api(StackKind::Deployed);
+    *a.fake.default_workers.lock().unwrap() = 64;
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "smoke",
+                    "overrides": { "api_replicas": 4, "api_db_connections": 64 } }),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::BAD_REQUEST, "bad_override"),
+        "{v}"
+    );
+    let m = v["message"].as_str().unwrap();
+    assert!(m.contains("max_connections"), "{m}");
+}
+
 #[tokio::test]
 async fn a_deployed_runs_params_carry_its_worker_shape() {
     let a = api(StackKind::Deployed);
@@ -1337,4 +1359,70 @@ async fn a_failed_run_still_writes_its_profile_report() {
     assert_eq!(v["state"], "failed");
     assert_eq!(v["error"], "the stack went away");
     assert!(a.runs.join(&id).join("profile.md").is_file());
+}
+
+/// Final review B, I5: `GET /runs/{id}/files/{name}` serves a run's flame graphs,
+/// `auto_explain.log` and `profile.md`, and nothing else: no other name, no path separator,
+/// no `..`. A flame graph carries JavaScript: it is sandboxed and never sniffed.
+#[tokio::test]
+async fn a_runs_report_files_are_served_and_nothing_else() {
+    let a = api(StackKind::Local);
+    let id = a.start().await;
+    a.until(&id, "running").await;
+    a.fake.release.store(true, Ordering::SeqCst);
+    a.until(&id, "passed").await;
+    let dir = a.runs.join(&id);
+    let svg = "<svg><script>alert(1)</script></svg>";
+    std::fs::write(dir.join("flame-api-3f2a9c1d7e44.svg"), svg).unwrap();
+    std::fs::write(dir.join("auto_explain.log"), "duration: 7.5 ms plan:\n").unwrap();
+    std::fs::write(a.runs.join("secret.txt"), "no").unwrap();
+    // the UI's app serves the API under /harness too
+    let ui = UiDir::new();
+    let with_ui = ui_app(&a, Some(&ui), "http://127.0.0.1:9");
+    for (name, kind, body) in [
+        ("flame-api-3f2a9c1d7e44.svg", "image/svg+xml", svg),
+        (
+            "auto_explain.log",
+            "text/plain; charset=utf-8",
+            "duration: 7.5 ms plan:\n",
+        ),
+        ("profile.md", "text/markdown; charset=utf-8", ""),
+    ] {
+        for (app, prefix) in [(&a.app, ""), (&with_ui, "/harness")] {
+            let (s, h, text) =
+                send(app, get_own(&format!("{prefix}/runs/{id}/files/{name}"))).await;
+            assert_eq!(s, StatusCode::OK, "{prefix} {name}: {text}");
+            assert_eq!(h[header::CONTENT_TYPE], kind, "{name}");
+            assert_eq!(h["x-content-type-options"], "nosniff", "{name}");
+            assert_eq!(h["content-security-policy"], "sandbox", "{name}");
+            assert!(text.starts_with(body), "{name}: {text}");
+        }
+    }
+    // names not on the list, separators, `..`: refused, whether or not such a file exists
+    for name in [
+        "results.json",
+        "profile.json",
+        "flame-api.txt",
+        "flame-.svg",
+        "flame-api-..svg",
+        "..%2Fsecret.txt",
+        "flame-api-%2E%2E%2Fsecret.svg",
+        "flame-api-a%2Fb.svg",
+        "flame-api-a%5Cb.svg",
+        "..",
+    ] {
+        let (s, v) = a.get(&format!("/runs/{id}/files/{name}")).await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_request"),
+            "{name}: {v}"
+        );
+    }
+    // listed but not written: 404; an unknown run: 404
+    let (s, v) = a.get(&format!("/runs/{id}/files/flame-worker-x.svg")).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_file"), "{v}");
+    let (s, v) = a.get("/runs/no-such-run/files/profile.md").await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_run"), "{v}");
+    let (s, _) = a.get("/runs/..%2F/files/profile.md").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

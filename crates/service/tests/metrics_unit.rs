@@ -30,6 +30,7 @@ impl Run for Fake {
         _: &mut Client,
         _: &ledger::prepared::Prepared,
         _: &Value,
+        _: jiff::Timestamp,
     ) -> (Result<(), Failure>, Option<Outcome>) {
         unreachable!("the tests record results directly")
     }
@@ -243,4 +244,21 @@ async fn no_label_name_outside_the_allowed_list_is_ever_rendered() {
         metrics::unexpected_label_names("m{account_id=\"7\"} 1\n"),
         ["account_id"]
     );
+}
+
+/// Final review A, M2: the cell's `queue_wait` is `handled_at − accepted_at` for the very
+/// `handled_at` the handler stamps (passed in, not a second clock read), so the worker's
+/// `queue_wait` and the event leg `queue_wait` agree to the microsecond.
+#[tokio::test]
+async fn queue_wait_uses_the_handlers_handled_at() {
+    let counted = Counted::new(Arc::new(Fake), 1);
+    let accepted_us = 1_799_074_800_123_456_i64;
+    let handled_at = jiff::Timestamp::from_microsecond(accepted_us + 500_321).unwrap();
+    let body = serde_json::json!({ "accepted_at": accepted_us });
+    let _ = counted
+        .observe_at(&body, handled_at, async { (Ok(()), accepted()) })
+        .await;
+    let cell = counted.cell();
+    let handled = cell.lock().unwrap().expect("the cell is set");
+    assert_eq!(handled.queue_wait, Some(Duration::from_micros(500_321)));
 }

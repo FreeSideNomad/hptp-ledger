@@ -122,29 +122,25 @@ fn render_per_consumer(o: &mut String, pc: &serde_json::Value, from_ms: Option<i
             .map(|f| format!(" (+{:.1} s)", (ms - f) as f64 / 1000.0))
             .unwrap_or_default()
     };
+    let before: Vec<&str> = pc["before_drain_start"]
+        .as_array()
+        .map(|l| l.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    // a completion seen at the drain's first poll happened before the drain started
+    let when = |c: &str, v: Option<i64>| match v {
+        None => "not complete".to_string(),
+        Some(ms) if before.contains(&c) => format!(
+            "before drain start (complete at its first poll, {})",
+            stamp(ms)
+        ),
+        Some(ms) => format!("{}{}", stamp(ms), after(ms)),
+    };
     o.push_str("Each consumer's completion:\n\n");
     for c in ["gl", "readstore", "archiver"] {
-        let v = pc[c].as_i64();
-        let _ = writeln!(
-            o,
-            "- {c}: {}",
-            v.map_or("not complete".into(), |ms| format!(
-                "{}{}",
-                stamp(ms),
-                after(ms)
-            ))
-        );
+        let _ = writeln!(o, "- {c}: {}", when(c, pc[c].as_i64()));
     }
     let recon = pc["recon"]["completed_ms"].as_i64();
-    let _ = writeln!(
-        o,
-        "- recon (day-end reports): {}",
-        recon.map_or("not complete".into(), |ms| format!(
-            "{}{}",
-            stamp(ms),
-            after(ms)
-        ))
-    );
+    let _ = writeln!(o, "- recon (day-end reports): {}", when("recon", recon));
     if let Some(checks) = pc["recon"]["checks"].as_object() {
         for (source, t) in checks {
             let _ = writeln!(
@@ -163,7 +159,9 @@ fn render_per_consumer(o: &mut String, pc: &serde_json::Value, from_ms: Option<i
     let _ = writeln!(
         o,
         "\n**Finished last:** {}\n",
-        if last.is_empty() {
+        if last.is_empty() && before.len() == 4 {
+            "not known (every consumer was complete before the drain started)".to_string()
+        } else if last.is_empty() {
             "not known (a consumer did not finish)".to_string()
         } else {
             last.join(", ")
@@ -443,6 +441,7 @@ pub fn render(r: &Report) -> String {
     }
     o.push_str("### The observer's legs\n\n");
     if let Some(ob) = section(&mut o, &r.legs.observer) {
+        o.push_str("Events the observer read while the window was open.\n\n");
         o.push_str("| leg | count | mean | p50 | p99 |\n|---|---:|---:|---:|---:|\n");
         for l in &ob.legs {
             let _ = writeln!(

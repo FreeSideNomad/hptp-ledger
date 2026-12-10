@@ -131,14 +131,6 @@ impl Legs {
             ("accept_to_applied", self.accept_to_applied),
         ]
     }
-
-    /// Record the five legs in `hptp_event_stage_seconds` (a negative leg, from clock skew,
-    /// records as zero).
-    pub fn record(&self) {
-        for (stage, us) in self.all() {
-            record(EVENT_STAGE, stage, Duration::from_micros(us.max(0) as u64));
-        }
-    }
 }
 
 /// A stamp header's value: an RFC 3339 timestamp (Debezium's `ZonedTimestamp`) or a decimal

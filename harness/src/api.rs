@@ -115,6 +115,7 @@ fn routes(control: RunControl) -> Router {
         .route("/runs/{id}/findings", get(findings))
         .route("/runs/{id}/results", get(results))
         .route("/runs/{id}/profile", get(profile))
+        .route("/runs/{id}/files/{name}", get(file))
         .route("/stack", get(stack))
         .route("/stack/reset", post(reset))
         .with_state(control)
@@ -442,6 +443,23 @@ async fn results(State(c): State<RunControl>, Path(id): Path<String>) -> Respons
 async fn profile(State(c): State<RunControl>, Path(id): Path<String>) -> Response {
     match c.profile(&id) {
         Ok(r) => ok(StatusCode::OK, r),
+        Err(e) => refuse(e),
+    }
+}
+
+/// A report file of the run's (`flame-*.svg`, `auto_explain.log`, `profile.md`). Sandboxed and
+/// never sniffed: pprof's flame graph SVG carries JavaScript.
+async fn file(State(c): State<RunControl>, Path((id, name)): Path<(String, String)>) -> Response {
+    match c.file(&id, &name) {
+        Ok((bytes, kind)) => (
+            [
+                (header::CONTENT_TYPE, kind),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, "sandbox"),
+            ],
+            bytes,
+        )
+            .into_response(),
         Err(e) => refuse(e),
     }
 }

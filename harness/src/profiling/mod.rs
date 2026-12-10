@@ -121,6 +121,16 @@ pub fn in_window(
     }
 }
 
+/// Whether the run's profiled window is open now: [`in_window`] on the run's phase and day.
+/// The one signal the samplers, the flame graphs and the observer's legs all use.
+pub fn window_signal(
+    window: Window,
+    profile: Arc<Profile>,
+    run: Arc<crate::control::Run>,
+) -> impl Fn() -> bool + Send + Sync + Clone + 'static {
+    move || in_window(window, &profile, run.phase(), run.day())
+}
+
 /// A run's profiling data: what was taken, the samplers, the top statements, the flame
 /// graphs, the observer's legs, the slow plans, the containers' hostnames and notes. Kept on
 /// the run, so it outlives a run that fails; the profile report reads it at the run's end.
@@ -306,6 +316,9 @@ pub async fn end(plan: Plan, db: &dyn RunDb, profiler: &Profiler) {
     }
 }
 
+/// How long [`Samplers::stop`] waits for the samplers before it aborts them.
+pub const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The samplers of a run, stopped by [`Samplers::stop`].
 pub struct Samplers {
     stop: watch::Sender<bool>,
@@ -346,10 +359,21 @@ impl Samplers {
         Samplers { stop, tasks }
     }
 
+    /// Stop the samplers: each ends at once on the signal (a hung sample is given up), and a
+    /// task still running after [`STOP_LIMIT`] is aborted, so the run's end (`end`, the
+    /// report) always follows (final review B, I2).
     pub async fn stop(self, profiler: &Profiler) {
         let _ = self.stop.send(true);
-        for t in self.tasks {
-            let _ = t.await;
+        let aborts: Vec<_> = self.tasks.iter().map(|t| t.abort_handle()).collect();
+        if tokio::time::timeout(STOP_LIMIT, futures::future::join_all(self.tasks))
+            .await
+            .is_err()
+        {
+            aborts.iter().for_each(|a| a.abort());
+            profiler.note(format!(
+                "profile: a sampler did not stop within {} s and was aborted",
+                STOP_LIMIT.as_secs()
+            ));
         }
         profiler.waits.close();
     }
@@ -548,5 +572,87 @@ mod tests {
         // the whole run
         assert!(in_window(Window::Run, &p, Some(Phase::Drain), Some(roll)));
         assert!(in_window(Window::Run, &p, None, None));
+    }
+
+    /// Final review B, I2: sources that never answer.
+    struct Hangs;
+
+    impl sampler::ActivitySource for Hangs {
+        fn sample(&self) -> BoxFuture<'_, Result<Vec<sampler::WaitKey>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl sampler::StatsSource for Hangs {
+        fn stats(&self) -> BoxFuture<'_, Result<Vec<sampler::ContainerStat>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Hung samplers never hold up the run's end (`profiling::end` and `finish` come after
+    /// `Samplers::stop`): they stop at once, and a task that would not stop is aborted after
+    /// [`STOP_LIMIT`].
+    #[tokio::test(start_paused = true)]
+    async fn hung_samplers_do_not_hold_up_the_runs_end() {
+        let on = Profiling {
+            enabled: true,
+            ..Profiling::default()
+        };
+        let profiler = Profiler::default();
+        let s = Samplers::start(
+            Plan::of(StackKind::Deployed, &on),
+            &on,
+            Arc::new(Hangs),
+            Arc::new(Hangs),
+            &profiler,
+            || true,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), s.stop(&profiler))
+            .await
+            .expect("the samplers stopped");
+
+        // a task that ignores the stop: aborted once the limit passes
+        let (stop, _) = watch::channel(false);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let handle = task.abort_handle();
+        let s = Samplers {
+            stop,
+            tasks: vec![task],
+        };
+        tokio::time::timeout(
+            STOP_LIMIT + std::time::Duration::from_secs(1),
+            s.stop(&profiler),
+        )
+        .await
+        .expect("stop returned");
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished());
+        assert!(
+            profiler.notes().iter().any(|n| n.contains("aborted")),
+            "{:?}",
+            profiler.notes()
+        );
+    }
+
+    /// Final review B, I3: one window signal for the samplers, the flame graphs and the
+    /// observer's legs: the run's phase and day against `in_window`.
+    #[test]
+    fn the_window_signal_follows_the_runs_phase_and_day() {
+        let p = Arc::new(profile());
+        let run = Arc::new(crate::control::Run::new());
+        let open = window_signal(Window::FullVolume, p.clone(), run.clone());
+        assert!(!open());
+        let full: Date = "2027-01-01".parse().unwrap();
+        run.set_day(full);
+        run.set_phase(Phase::Opening);
+        assert!(!open());
+        run.set_phase(Phase::Intake);
+        assert!(open());
+        run.set_phase(Phase::Barrier);
+        assert!(open());
+        run.set_phase(Phase::Drain);
+        assert!(!open());
+        assert!(window_signal(Window::Run, p, run)());
     }
 }

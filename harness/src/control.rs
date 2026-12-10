@@ -189,8 +189,9 @@ impl ProfilingOverrides {
 
 impl Overrides {
     /// Each override within its range (design, "The control API"): workers 1–64,
-    /// worker_containers 1–8 and their product at most [`MAX_WORKERS_TOTAL`], accounts
-    /// 1–1,000,000, commands_per_day 1–1,000, c ≥ 1, rate > 0.
+    /// worker_containers 1–8 and their product at most [`MAX_WORKERS_TOTAL`], the database
+    /// connections within [`MAX_CONNECTIONS`] ([`check_total`]), accounts 1–1,000,000,
+    /// commands_per_day 1–1,000, c ≥ 1, rate > 0.
     pub fn validate(&self) -> Result<(), String> {
         let range = |name: &str, v: Option<u32>, lo: u32, hi: u32| match v {
             Some(v) if !(lo..=hi).contains(&v) => {
@@ -200,17 +201,22 @@ impl Overrides {
         };
         range("workers", self.workers, 1, 64)?;
         range("worker_containers", self.worker_containers, 1, 8)?;
-        if let (Some(w), Some(n)) = (self.workers, self.worker_containers) {
-            check_total(WorkerShape {
-                workers: w,
-                containers: n,
-            })?;
-        }
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
-        check_api(
+        let (replicas, connections) = (
             self.api_replicas.unwrap_or(1),
             self.api_db_connections.unwrap_or(1),
+        );
+        check_api(replicas, connections)?;
+        // a lower bound here (a missing value counts as 1); the run's start checks the
+        // effective shape
+        check_total(
+            WorkerShape {
+                workers: self.workers.unwrap_or(1),
+                containers: self.worker_containers.unwrap_or(1),
+            },
+            replicas,
+            connections,
         )?;
         if let Some(p) = &self.profiling {
             // each field's range does not depend on the others: checked over the defaults
@@ -288,12 +294,60 @@ impl Overrides {
     }
 }
 
-/// The most intake workers a run may have in all (`workers` × `worker_containers`): the
-/// deployed PostgreSQL's `max_connections=300` leaves room for the rest of the stack.
+/// The content type of a report file the API serves from a run's folder, or `None` for any
+/// other name: `flame-<role>-<host>.svg` (role `[a-z]+`, host `[A-Za-z0-9_.-]+`),
+/// `auto_explain.log` and `profile.md`. No path separator and no `..` can pass.
+pub fn report_file_type(name: &str) -> Option<&'static str> {
+    match name {
+        "auto_explain.log" => return Some("text/plain; charset=utf-8"),
+        "profile.md" => return Some("text/markdown; charset=utf-8"),
+        _ => {}
+    }
+    let (role, host) = name
+        .strip_prefix("flame-")?
+        .strip_suffix(".svg")?
+        .split_once('-')?;
+    let ok = !role.is_empty()
+        && role.chars().all(|c| c.is_ascii_lowercase())
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !name.contains("..");
+    ok.then_some("image/svg+xml")
+}
+
+/// The most intake workers a run may have in all (`workers` × `worker_containers`).
 pub const MAX_WORKERS_TOTAL: u32 = 128;
 
-/// The shape's total of workers within [`MAX_WORKERS_TOTAL`], or why not.
-pub fn check_total(shape: WorkerShape) -> Result<(), String> {
+/// The deployed PostgreSQL's `max_connections`: `deploy/stack/compose.yaml`, the `postgres`
+/// service's `-c max_connections=300`. Change both together.
+pub const MAX_CONNECTIONS: u32 = 300;
+
+/// The connections a run's stack holds besides its workers and apis, counted from the code:
+/// - sweep 1 (`service::sweep::run`);
+/// - GL 2 (`gl::consumer::Io::connect`: its own database and the ledger's repair role);
+/// - read store 1 (`readstore::handler`, the ledger's repair role);
+/// - recon 1 (`recon-reader`, `recon::reader`);
+/// - Debezium 2 (its replication connection and its JDBC one);
+/// - postgres-exporter 1 (the `metrics` profile);
+/// - harness 4 at most at once (the driver's admin, the measure sampler's admin, the wait
+///   sampler's, and one short-lived: profiling setup or finish, freshness, the outputs' repair);
+/// - PostgreSQL's `superuser_reserved_connections`, 3 by default (the repair and metrics roles
+///   are not superusers, so they cannot use those slots).
+///
+/// 12 connections + 3 reserved = 15. Each api's operator connection is the `+ 1` in
+/// [`check_total`]'s api term, not counted here.
+pub const HEADROOM_CONNECTIONS: u32 = 15;
+
+/// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
+/// `workers × worker_containers + api_replicas × (api_db_connections + 1)` (each api's
+/// submission connections and its operator one) `+` [`HEADROOM_CONNECTIONS`]. Or why not.
+pub fn check_total(
+    shape: WorkerShape,
+    api_replicas: u32,
+    api_db_connections: u32,
+) -> Result<(), String> {
     let WorkerShape {
         workers: w,
         containers: n,
@@ -302,6 +356,15 @@ pub fn check_total(shape: WorkerShape) -> Result<(), String> {
     if total > MAX_WORKERS_TOTAL {
         return Err(format!(
             "workers {w} × worker_containers {n} = {total} is above {MAX_WORKERS_TOTAL}"
+        ));
+    }
+    let (r, c) = (api_replicas, api_db_connections);
+    let connections = total + r * (c + 1) + HEADROOM_CONNECTIONS;
+    if connections > MAX_CONNECTIONS {
+        return Err(format!(
+            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator) + \
+             {HEADROOM_CONNECTIONS} for the rest of the stack = {connections} database \
+             connections, above PostgreSQL's max_connections {MAX_CONNECTIONS}"
         ));
     }
     Ok(())
@@ -724,6 +787,8 @@ pub enum ControlError {
     NotEnded,
     /// No profile report: the run has not ended, or none was written.
     NoReport(String),
+    /// A report file the run's folder does not have.
+    NoFile(String),
     ResetActive,
     NotDeployed,
     Internal(String),
@@ -743,6 +808,7 @@ impl ControlError {
             ControlError::Ended => (409, "ended"),
             ControlError::NotEnded => (409, "not_ended"),
             ControlError::NoReport(_) => (404, "no_report"),
+            ControlError::NoFile(_) => (404, "no_file"),
             ControlError::ResetActive => (409, "reset_active"),
             ControlError::NotDeployed => (409, "not_deployed"),
             ControlError::Internal(_) => (500, "internal"),
@@ -765,6 +831,7 @@ impl ControlError {
             ControlError::Ended => "the run has ended".into(),
             ControlError::NotEnded => "the run has not ended".into(),
             ControlError::NoReport(why) => why.clone(),
+            ControlError::NoFile(why) => why.clone(),
             ControlError::ResetActive => "a stack reset is running".into(),
             ControlError::NotDeployed => "only the deployed stack can be reset".into(),
             ControlError::Internal(e) => e.clone(),
@@ -963,10 +1030,14 @@ impl RunControl {
             });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
-        // the total as the run would have it: a missing `workers` is the stack's default (on the
-        // deployed stack, the last run's), so the overrides alone cannot tell
-        check_total(overrides.worker_shape(backend.default_workers()))
-            .map_err(ControlError::BadOverride)?;
+        // the totals as the run would have them: a missing `workers` is the stack's default (on
+        // the deployed stack, the last run's), and the api's settings may be the profile's, so
+        // the overrides alone cannot tell
+        {
+            let (_, p) = overrides.apply(profile.clone(), seed, backend.default_workers());
+            check_total(p.worker_shape(), p.api_replicas, p.api_db_connections)
+                .map_err(ControlError::BadOverride)?;
+        }
         let containers = overrides.worker_containers.filter(|n| *n != 1);
         if let (StackKind::Local, Some(n)) = (backend.kind(), containers) {
             return Err(ControlError::BadOverride(format!(
@@ -1298,6 +1369,21 @@ impl RunControl {
             )));
         }
         read_json(&path).map_err(ControlError::Internal)
+    }
+
+    /// One of the run's report files (`GET /runs/{id}/files/{name}`) and its content type:
+    /// only a name [`report_file_type`] allows.
+    pub fn file(&self, id: &str, name: &str) -> Result<(Vec<u8>, &'static str), ControlError> {
+        let kind = report_file_type(name).ok_or_else(|| {
+            ControlError::BadRequest(format!(
+                "{name:?} is not a report file: flame-<role>-<host>.svg, auto_explain.log or \
+                 profile.md"
+            ))
+        })?;
+        self.find(id)?;
+        std::fs::read(self.inner.runs.join(id).join(name))
+            .map(|bytes| (bytes, kind))
+            .map_err(|_| ControlError::NoFile(format!("run {id} has no {name}")))
     }
 
     /// The current run and the past runs under `runs/`, newest first.
@@ -1683,7 +1769,9 @@ impl Backend for DeployedBackend {
                 let r = match rt {
                     Ok(rt) => rt.block_on(async move {
                         run.set_phase(Phase::Setup);
-                        // refused before anything starts: the host cannot reach replicas
+                        // refused before anything starts: acting on another stack than the
+                        // one measured, or replicas the host cannot reach
+                        stack.check_project().await?;
                         stack.check_replicas_reachable(profile.api_replicas)?;
                         stack.check_first_day(profile.first_day).await?;
                         // the api's settings and replicas, then the workers, each read back
@@ -1697,9 +1785,18 @@ impl Backend for DeployedBackend {
                             )
                             .await?;
                         stack.begin_run().await?;
-                        let observer = Arc::new(
-                            Observer::start_with(&stack.brokers(), stack.observer_legs()).await?,
-                        );
+                        // the observer's legs over the profiled window only, by the samplers'
+                        // own signal
+                        let legs = stack.observer_legs().then(|| {
+                            let open = profiling::window_signal(
+                                profile.profiling.window,
+                                Arc::new(profile.clone()),
+                                run.clone(),
+                            );
+                            Arc::new(open) as crate::observe::LegsWindow
+                        });
+                        let observer =
+                            Arc::new(Observer::start_with(&stack.brokers(), legs).await?);
                         drive_profiled(profile, stack, run, observer).await
                     }),
                     Err(e) => Err(format!("the run's runtime: {e}")),
@@ -1742,10 +1839,7 @@ async fn drive_profiled(
     let db = profiling::Pg(url.clone());
     // a failed setup fails the run: its extras would be in an unknown state
     profiling::begin(plan, &settings, &db, &profiler).await?;
-    let open = {
-        let (run, profile) = (run.clone(), Arc::new(profile.clone()));
-        move || profiling::in_window(settings.window, &profile, run.phase(), run.day())
-    };
+    let open = profiling::window_signal(settings.window, Arc::new(profile.clone()), run.clone());
     // the hostnames at the start (the stack reads them again after every restart)
     if let Err(e) = stack.record_hosts().await {
         profiler.note(format!(
@@ -1966,6 +2060,35 @@ mod tests {
         assert!(ok.validate().is_ok());
     }
 
+    /// Final review A, I1: workers × containers + api_replicas × (api_db_connections + 1) +
+    /// the stack's fixed connections must fit PostgreSQL's `max_connections`.
+    #[test]
+    fn the_connection_budget_refuses_a_stack_past_max_connections() {
+        let shape = |workers, containers| WorkerShape {
+            workers,
+            containers,
+        };
+        assert_eq!(MAX_CONNECTIONS, 300);
+        assert_eq!(HEADROOM_CONNECTIONS, 15);
+        // today's largest worker shape with one api and one connection fits
+        assert!(check_total(shape(64, 2), 1, 1).is_ok());
+        // 25 + 4 × (64 + 1) + 15 = 300 fits; one more worker does not
+        assert!(check_total(shape(25, 1), 4, 64).is_ok());
+        let e = check_total(shape(26, 1), 4, 64).unwrap_err();
+        assert!(e.contains("301") && e.contains("300"), "{e}");
+        // the review's P3 case: 64 workers and 4 apis of 64 connections each
+        assert!(check_total(shape(64, 1), 4, 64).is_err());
+        // the workers' own limit still holds
+        assert!(check_total(shape(64, 3), 1, 1).is_err());
+        // the overrides alone refuse a combination that cannot fit even with one worker
+        let o = Overrides {
+            api_replicas: Some(8),
+            api_db_connections: Some(64),
+            ..Overrides::default()
+        };
+        assert!(o.validate().is_err());
+    }
+
     /// Profiling plan, Task 10: `api_replicas` 1–8, `api_db_connections` 1–64,
     /// `prepared_statements` a boolean, and the `[profiling]` fields, each validated as the
     /// profile's are.
@@ -1992,8 +2115,15 @@ mod tests {
         ] {
             assert!(o(bad.clone()).is_err(), "{bad}");
         }
+        // each at the top of its range (together they pass the connection budget: refused)
+        assert!(
+            o(json!({ "api_replicas": 8, "api_db_connections": 4 }))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
         let ok = o(json!({
-            "api_replicas": 8, "api_db_connections": 64, "prepared_statements": true,
+            "api_replicas": 2, "api_db_connections": 64, "prepared_statements": true,
             "profiling": { "enabled": true, "window": "run", "auto_explain_ms": 20,
                            "auto_explain_sample": 1.0, "wait_sample_hz": 100,
                            "cpu_roles": ["api"], "cpu_seconds": 600 }

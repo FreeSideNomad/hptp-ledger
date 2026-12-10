@@ -155,6 +155,24 @@ describe("Profile", () => {
     expect(within(getByRole("region", { name: "Flame graphs" })).getByText(/flame-api-def456.svg/)).toBeTruthy();
     expect(within(getByRole("region", { name: "Checks" })).getByText(/over 2% unaccounted/)).toBeTruthy();
   });
+  test("the flame graphs and auto_explain.log are links to the run's files; the plans stay in the page (final review B, I5)", async () => {
+    const r = await report();
+    const { getByRole } = render(<ProfileView report={r} />);
+    const flame = within(getByRole("region", { name: "Flame graphs" })).getByRole("link", { name: /flame-api-def456.svg/ });
+    expect(flame.getAttribute("href")).toBe(`/harness/runs/${r.run_id}/files/flame-api-def456.svg`);
+    expect(flame.getAttribute("target")).toBe("_blank");
+    expect(flame.getAttribute("rel")).toContain("noopener");
+    const plans = getByRole("region", { name: "Slow plans" });
+    const log = within(plans).getByRole("link", { name: /auto_explain.log/ });
+    expect(log.getAttribute("href")).toBe(`/harness/runs/${r.run_id}/files/auto_explain.log`);
+    expect(plans.querySelector("details#plan-0 pre")?.textContent).toContain("Function Scan on read_grouped_head");
+    // a flame graph not taken has no link
+    if (!("taken" in r.flames)) throw new Error("the fixture's flames are taken");
+    r.flames = { taken: [r.flames.taken[1]!] };
+    cleanup();
+    const again = render(<ProfileView report={r} />);
+    expect(within(again.getByRole("region", { name: "Flame graphs" })).queryAllByRole("link").length).toBe(0);
+  });
   test("an off section says why instead of being empty", async () => {
     const r = await report();
     r.workers = { off: "Prometheus was off" };

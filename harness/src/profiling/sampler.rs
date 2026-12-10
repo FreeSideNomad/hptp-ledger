@@ -21,6 +21,12 @@ use crate::measure::now_ms;
 pub const RING_MS: i64 = 30_000;
 /// `docker stats` is taken this often.
 pub const STATS_EVERY: Duration = Duration::from_secs(5);
+/// A `pg_stat_activity` sample (its connect included) is given up after this long: a
+/// half-open connection must not hang the sampler (final review B, I2).
+pub const WAIT_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A `docker stats` call is given up (its process killed) after this long: a stalled Docker
+/// must not hang the sampler.
+pub const STATS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The ledger database's backends but the sampler's own (`pid <> pg_backend_pid()`): client
 /// backends only (not Debezium's walsender, nor PostgreSQL's own processes).
@@ -227,24 +233,40 @@ impl Activity {
 impl ActivitySource for Activity {
     fn sample(&self) -> BoxFuture<'_, Result<Vec<WaitKey>, String>> {
         Box::pin(async move {
-            let mut client = self.client.lock().await;
-            if client.as_ref().is_none_or(|c| c.is_closed()) {
-                *client = None;
-                {
-                    let mut last = self.last_try.lock().unwrap_or_else(|p| p.into_inner());
-                    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
-                        return Err("not connected (retrying each second)".into());
-                    }
-                    *last = Some(std::time::Instant::now());
+            match tokio::time::timeout(WAIT_SAMPLE_TIMEOUT, self.sample_once()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    // the connection may be half-open: a new one next time
+                    *self.client.lock().await = None;
+                    Err(format!(
+                        "no answer within {} s (reconnecting)",
+                        WAIT_SAMPLE_TIMEOUT.as_secs()
+                    ))
                 }
-                let c = crate::db::connect(&self.url)
-                    .await
-                    .map_err(|e| format!("connecting: {e}"))?;
-                *client = Some(c);
             }
-            let c = client.as_ref().expect("connected");
-            sample_activity(c).await
         })
+    }
+}
+
+impl Activity {
+    async fn sample_once(&self) -> Result<Vec<WaitKey>, String> {
+        let mut client = self.client.lock().await;
+        if client.as_ref().is_none_or(|c| c.is_closed()) {
+            *client = None;
+            {
+                let mut last = self.last_try.lock().unwrap_or_else(|p| p.into_inner());
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    return Err("not connected (retrying each second)".into());
+                }
+                *last = Some(std::time::Instant::now());
+            }
+            let c = crate::db::connect(&self.url)
+                .await
+                .map_err(|e| format!("connecting: {e}"))?;
+            *client = Some(c);
+        }
+        let c = client.as_ref().expect("connected");
+        sample_activity(c).await
     }
 }
 
@@ -273,9 +295,20 @@ pub async fn run_waits(
             sampler.close();
             continue;
         }
-        match source.sample().await {
-            Ok(rows) => sampler.record(now_ms(), rows),
-            Err(e) => tracing::warn!("the wait sampler: {e}"),
+        // bounded, and given up at once on stop (final review B, I2); the source's own
+        // timeout comes first, this one catches any source
+        let sample = tokio::time::timeout(WAIT_SAMPLE_TIMEOUT * 2, source.sample());
+        let r = tokio::select! {
+            r = sample => r,
+            _ = stop.changed() => {
+                sampler.close();
+                return;
+            }
+        };
+        match r {
+            Ok(Ok(rows)) => sampler.record(now_ms(), rows),
+            Ok(Err(e)) => tracing::warn!("the wait sampler: {e}"),
+            Err(_) => tracing::warn!("the wait sampler: no answer, given up"),
         }
     }
 }
@@ -429,9 +462,19 @@ pub async fn run_stats(
         if !open() {
             continue;
         }
-        match source.stats().await {
-            Ok(s) => sampler.record(now_ms(), s),
-            Err(e) => tracing::warn!("the docker stats sampler: {e}"),
+        // bounded, and given up at once on stop (final review B, I2): dropping the call kills
+        // its `docker stats` process (`kill_on_drop`)
+        let r = tokio::select! {
+            r = tokio::time::timeout(STATS_TIMEOUT, source.stats()) => r,
+            _ = stop.changed() => return,
+        };
+        match r {
+            Ok(Ok(s)) => sampler.record(now_ms(), s),
+            Ok(Err(e)) => tracing::warn!("the docker stats sampler: {e}"),
+            Err(_) => tracing::warn!(
+                "the docker stats sampler: no answer within {} s, given up",
+                STATS_TIMEOUT.as_secs()
+            ),
         }
     }
 }
@@ -657,5 +700,117 @@ mod tests {
         let _ = stop.send(true);
         task.await.unwrap();
         assert_eq!(sampler.summary()[0].samples, u64::from(closed));
+    }
+
+    /// Final review B, I2: a source whose first call never returns, then answers at once.
+    struct HangsOnce(Mutex<u32>);
+
+    impl HangsOnce {
+        fn first(&self) -> bool {
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            *n == 1
+        }
+    }
+
+    impl ActivitySource for HangsOnce {
+        fn sample(&self) -> BoxFuture<'_, Result<Vec<WaitKey>, String>> {
+            if self.first() {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(async { Ok(vec![key("worker-h-1", "active", None)]) })
+        }
+    }
+
+    impl StatsSource for HangsOnce {
+        fn stats(&self) -> BoxFuture<'_, Result<Vec<ContainerStat>, String>> {
+            if self.first() {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(async {
+                Ok(vec![ContainerStat {
+                    name: "api".into(),
+                    cpu_percent: 1.0,
+                    mem_bytes: 1,
+                }])
+            })
+        }
+    }
+
+    /// A sample that hangs (a stalled Docker, a half-open connection) is given up after its
+    /// timeout, and the next tick samples again.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_sample_times_out_and_the_next_tick_samples() {
+        let (stop, stopped) = watch::channel(false);
+        let waits = Arc::new(WaitSampler::default());
+        let w = tokio::spawn(run_waits(
+            Arc::new(HangsOnce(Mutex::new(0))),
+            1,
+            waits.clone(),
+            || true,
+            stopped.clone(),
+        ));
+        let stats = Arc::new(StatsSampler::default());
+        let s = tokio::spawn(run_stats(
+            Arc::new(HangsOnce(Mutex::new(0))),
+            stats.clone(),
+            Duration::from_secs(1),
+            || true,
+            stopped,
+        ));
+        tokio::time::sleep(WAIT_SAMPLE_TIMEOUT * 2 + Duration::from_secs(2)).await;
+        assert!(waits.totals().samples >= 1, "{:?}", waits.totals());
+        tokio::time::sleep(STATS_TIMEOUT + Duration::from_secs(2)).await;
+        assert!(!stats.samples().is_empty());
+        let _ = stop.send(true);
+        w.await.unwrap();
+        s.await.unwrap();
+    }
+
+    /// A source that never answers.
+    struct Hangs;
+
+    impl ActivitySource for Hangs {
+        fn sample(&self) -> BoxFuture<'_, Result<Vec<WaitKey>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl StatsSource for Hangs {
+        fn stats(&self) -> BoxFuture<'_, Result<Vec<ContainerStat>, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// `stop` ends a sampler at once, even while its sample hangs (well within the sample's
+    /// own timeout).
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_sampler_stops_at_once() {
+        let (stop, stopped) = watch::channel(false);
+        let w = tokio::spawn(run_waits(
+            Arc::new(Hangs),
+            10,
+            Arc::new(WaitSampler::default()),
+            || true,
+            stopped.clone(),
+        ));
+        let s = tokio::spawn(run_stats(
+            Arc::new(Hangs),
+            Arc::new(StatsSampler::default()),
+            Duration::from_secs(5),
+            || true,
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = stop.send(true);
+        let limit = Duration::from_millis(500);
+        tokio::time::timeout(limit, w)
+            .await
+            .expect("waits stopped")
+            .unwrap();
+        tokio::time::timeout(limit, s)
+            .await
+            .expect("stats stopped")
+            .unwrap();
     }
 }

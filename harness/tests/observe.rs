@@ -340,4 +340,29 @@ mod legs {
         r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
         assert!(r.legs().is_none());
     }
+
+    /// Final review B, I3: the observer's legs cover the profiled window, as the other sections
+    /// do: an event read while the window is closed records no leg.
+    #[test]
+    fn the_observer_records_legs_only_while_the_window_is_open() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let open = Arc::new(AtomicBool::new(false));
+        let o = open.clone();
+        let mut r = Record::with_legs_in(Arc::new(move || o.load(Ordering::SeqCst)));
+        assert!(r.legs_on());
+        // before the window (the opening day): nothing
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        assert_eq!(r.legs().unwrap().queue_wait.histogram().len(), 0);
+        // in it: recorded
+        open.store(true, Ordering::SeqCst);
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        // after it (the drain's tail): nothing more
+        open.store(false, Ordering::SeqCst);
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        for (_, h) in r.legs().unwrap().all() {
+            assert_eq!(h.histogram().len(), 2);
+        }
+    }
 }

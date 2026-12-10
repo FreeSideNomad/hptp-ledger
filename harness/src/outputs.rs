@@ -735,6 +735,9 @@ async fn late_files(recon: &dyn ObjectStore) -> Result<BTreeSet<String>, String>
         .collect())
 }
 
+/// The suffix of a timeline event for a consumer complete before the drain's first poll.
+pub const BEFORE_DRAIN_START: &str = "_before_drain_start";
+
 /// The run's end, from the queue emptying (profiling spec, "The drain, per consumer"), in
 /// milliseconds since the epoch on the harness's clock; `None` where not reached. The drain
 /// fills its start and end; the driver the rest.
@@ -770,7 +773,8 @@ pub struct ReconCompletion {
 
 /// Each consumer's completion on its own outputs: the GL's day manifests all present; the read
 /// store's and the archiver's lag 0 for the last time; recon's `day-end.json` all present, its
-/// check objects apart. An output present at the drain's first poll counts at the drain's start.
+/// check objects apart. A consumer already complete at the drain's first poll has that poll's
+/// time and is named in `before_drain_start`: it completed at some time before.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PerConsumer {
     pub gl: Option<i64>,
@@ -778,8 +782,12 @@ pub struct PerConsumer {
     pub archiver: Option<i64>,
     pub recon: ReconCompletion,
     /// The consumers that finished last (several when they finished at the same poll); empty
-    /// while one is unfinished.
+    /// while one is unfinished, and when every one was complete before the drain started (their
+    /// order is not known then).
     pub last: Vec<String>,
+    /// The consumers already complete at the drain's first poll: their time is that poll's,
+    /// the latest they can have completed, not when they did.
+    pub before_drain_start: Vec<String>,
 }
 
 /// The drain's timeline and per-consumer completion (`results.json`'s `drain`).
@@ -803,7 +811,14 @@ impl DrainReport {
             ("recon", c.recon.completed_ms),
         ]
         .into_iter()
-        .filter_map(|(n, at)| Some((format!("{n}_complete"), at?)))
+        .filter_map(|(n, at)| {
+            let mark = if c.before_drain_start.iter().any(|b| b == n) {
+                BEFORE_DRAIN_START
+            } else {
+                ""
+            };
+            Some((format!("{n}_complete{mark}"), at?))
+        })
         .collect();
         done.sort_by_key(|(_, at)| *at);
         let mut out: Vec<(String, i64)> = [
@@ -832,7 +847,13 @@ impl DrainReport {
         let timeline: Vec<serde_json::Value> = self
             .events()
             .into_iter()
-            .map(|(event, at)| serde_json::json!({ "event": event, "at_ms": at }))
+            .map(|(event, at)| {
+                if event.ends_with(BEFORE_DRAIN_START) {
+                    serde_json::json!({ "event": event, "at_ms": at, "before_drain_start": true })
+                } else {
+                    serde_json::json!({ "event": event, "at_ms": at })
+                }
+            })
             .collect();
         serde_json::json!({
             "timeline": timeline,
@@ -851,6 +872,8 @@ pub struct Drained {
 /// The drain's own record as it polls: the outputs' first sightings and each group's last move
 /// to lag 0.
 struct Tracked {
+    /// The drain's first poll.
+    first_poll: Option<i64>,
     present: BTreeMap<String, i64>,
     /// Since when each group's lag has been 0; absent while it is not.
     zero_since: BTreeMap<String, i64>,
@@ -907,7 +930,14 @@ impl Tracked {
             ("archiver", archiver),
             ("recon", recon.completed_ms),
         ];
+        let before_drain_start: Vec<String> = done
+            .iter()
+            .filter(|(_, at)| at.is_some() && *at == self.first_poll)
+            .map(|(n, _)| n.to_string())
+            .collect();
         let last = match done.iter().map(|(_, at)| *at).collect::<Option<Vec<i64>>>() {
+            // all complete before the drain: a tie at its first poll, not an order
+            Some(_) if before_drain_start.len() == done.len() => vec![],
             Some(ats) => {
                 let max = ats.into_iter().max();
                 done.iter()
@@ -923,6 +953,7 @@ impl Tracked {
             archiver,
             recon,
             last,
+            before_drain_start,
         }
     }
 }
@@ -973,6 +1004,7 @@ pub async fn drain_with(
     let start_ms = crate::measure::now_ms();
     let now = || start_ms + start.elapsed().as_millis() as i64;
     let mut tracked = Tracked {
+        first_poll: None,
         present: BTreeMap::new(),
         zero_since: BTreeMap::new(),
     };
@@ -988,6 +1020,7 @@ pub async fn drain_with(
                 .collect();
         }
         let at = now();
+        tracked.first_poll.get_or_insert(at);
         let (mut left, lags) =
             missing(stack, lag_source, seen, &keys, &mut tracked.present, at).await;
         if let Some(lags) = &lags {

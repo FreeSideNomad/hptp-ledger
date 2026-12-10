@@ -28,6 +28,7 @@ impl Run for Fake {
         _: &mut Client,
         _: &ledger::prepared::Prepared,
         _: &Value,
+        _: jiff::Timestamp,
     ) -> (Result<(), Failure>, Option<Outcome>) {
         unreachable!("the fake run_once calls observe")
     }

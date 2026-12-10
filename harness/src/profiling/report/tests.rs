@@ -456,7 +456,7 @@ async fn the_api_residual_accept_and_spread() {
     ] {
         assert!(res.label.contains(part), "{part}");
     }
-    assert_eq!(r.api.statements.taken().unwrap().len(), 2);
+    assert_eq!(r.api.statements.taken().unwrap().len(), 3);
     // the harness's 320 ms within the window less the api's 300 ms request; over the whole
     // run (a 20 ms accept before the window) the mean would be 170 ms
     let a = &r.api.accept;
@@ -549,7 +549,7 @@ async fn the_database_harness_and_flame_parts() {
     assert!(close(lock.share, 0.2));
     let one = w.iter().find(|g| g.name == "worker-abc123-1").unwrap();
     assert_eq!(one.instances.len(), 2);
-    assert_eq!(r.statements.taken().unwrap().len(), 11);
+    assert_eq!(r.statements.taken().unwrap().len(), 14);
     let p = r.slow_plans.taken().unwrap();
     assert_eq!(p[0].depth_min, Some(1_000));
     assert_eq!(r.containers.taken().unwrap()[0].name, "hptp-prof-api-1");
@@ -591,6 +591,24 @@ async fn with_prometheus_off_the_database_harness_and_observer_parts_stay() {
         assert!(!first.starts_with("_Off"), "{kept}: {md}");
     }
     assert!(md.contains("- gl_complete at"), "{md}");
+}
+
+/// Final review B, Minor 5: a consumer complete before the drain's first poll says so in
+/// `profile.md`, and a last that is a tie at the first poll is not known.
+#[tokio::test]
+async fn a_completion_before_the_drain_is_marked_in_the_markdown() {
+    let mut r = report().await;
+    r.drain.per_consumer["before_drain_start"] = json!(["readstore"]);
+    let md = markdown::render(&r);
+    assert!(md.contains("- readstore: before drain start"), "{md}");
+    assert!(md.contains("- gl: 20"), "{md}");
+    r.drain.per_consumer["before_drain_start"] = json!(["gl", "readstore", "archiver", "recon"]);
+    r.drain.per_consumer["last"] = json!([]);
+    let md = markdown::render(&r);
+    assert!(
+        md.contains("every consumer was complete before the drain started"),
+        "{md}"
+    );
 }
 
 #[tokio::test]
@@ -652,6 +670,47 @@ async fn the_files_are_written_with_the_flames_and_plans() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Final review B, I1: the intake's statements are matched on their full text, so the
+/// workers' `lock_account` (`... FROM account a JOIN transit t ... FOR UPDATE OF a`, with its
+/// row-lock waits, above the api's lookup in total time) and `open_account`'s
+/// `SELECT time_zone FROM transit WHERE id = $1` are never taken for the api's.
+#[test]
+fn the_api_statements_are_the_intakes_not_the_workers() {
+    let top = top20();
+    // the fixture holds both worker statements, ahead of the api's in total-time order
+    assert!(top.iter().any(|s| s.query.contains("FOR UPDATE OF a")));
+    assert!(
+        top.iter()
+            .any(|s| s.query == "SELECT time_zone FROM transit WHERE id = $1")
+    );
+    let s = api_statements(&top);
+    let by = |n: &str| {
+        s.iter()
+            .find(|a| a.name == n)
+            .unwrap_or_else(|| panic!("no {n} in {s:?}"))
+    };
+    assert_eq!(
+        by("transit lookup").query,
+        "SELECT 1 FROM transit WHERE id = $1"
+    );
+    assert_eq!(by("transit lookup").calls, 200);
+    assert!(
+        by("account lookup")
+            .query
+            .starts_with("SELECT t.time_zone FROM account a")
+    );
+    assert_eq!(by("account lookup").calls, 1000);
+    assert_eq!(
+        by("outcome lookup").query,
+        "SELECT command FROM command_outcome WHERE txn_id = $1"
+    );
+    assert_eq!(s.len(), 3);
+    for a in &s {
+        assert!(!a.query.contains("FOR UPDATE"), "{a:?}");
+        assert!(!a.query.starts_with("SELECT time_zone"), "{a:?}");
+    }
+}
+
 #[tokio::test]
 async fn the_workers_round_trips_per_command_from_the_top_statements() {
     let r = report().await;
@@ -662,12 +721,14 @@ async fn the_workers_round_trips_per_command_from_the_top_statements() {
     assert_eq!(w.workers.calls, 2500);
     assert_eq!(w.workers.found["history"], 500);
     assert!(close(w.workers.per_command.unwrap(), 2.5));
-    assert!(close(w.total_per_command, 5.5));
+    assert!(close(w.total_per_command, 6.5));
     assert!(w.workers.missing.contains(&"record_outcome".to_string()));
-    // workers + sweep: the ledger, account and outbox writes, the sweep's calls included
-    assert_eq!(w.with_sweep.calls, 3000);
-    assert!(close(w.with_sweep.per_command.unwrap(), 3.0));
-    assert!(w.with_sweep.missing.contains(&"lock_account".to_string()));
+    // workers + sweep: `lock_account`, the ledger, account and outbox writes, the sweep's
+    // calls included
+    assert_eq!(w.with_sweep.calls, 4000);
+    assert!(close(w.with_sweep.per_command.unwrap(), 4.0));
+    assert_eq!(w.with_sweep.found["lock_account"], 1000);
+    assert!(w.with_sweep.missing.contains(&"delete_outbox".to_string()));
     assert_eq!(
         (w.sweep_rolls, w.sweep_catch_ups),
         (Some(200.0), Some(10.0))
@@ -685,14 +746,19 @@ async fn the_workers_round_trips_per_command_from_the_top_statements() {
     assert!(
         md.contains(
             "workers + sweep (statements the sweep's catch-up also runs, nothing \
-             subtracted) 3.00"
+             subtracted) 4.00"
         ),
         "{md}"
     );
-    assert!(md.contains("all 9 together 5.50 per command"), "{md}");
+    assert!(md.contains("all 9 together 6.50 per command"), "{md}");
     assert!(md.contains("the sweep's 200 rolls in 10 passes"), "{md}");
     // none found, or no command: not known
-    assert!(worker_round_trips(&top20()[..3], Some(1000.0), (None, None)).is_err());
+    // (the queue read and the api's two lookups: no posting statement)
+    let none: Vec<_> = top20()
+        .into_iter()
+        .filter(|s| matches!(s.queryid, Some(1..=3)))
+        .collect();
+    assert!(worker_round_trips(&none, Some(1000.0), (None, None)).is_err());
     assert!(worker_round_trips(&top20(), Some(0.0), (None, None)).is_err());
 }
 
