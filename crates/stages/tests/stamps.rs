@@ -118,39 +118,3 @@ fn legs_of_the_fixture_telescope_exactly_in_micros() {
     );
     assert_eq!(l.accept_to_applied, durable - A);
 }
-
-#[cfg(feature = "kafka")]
-mod message {
-    use super::*;
-    use rdkafka::Timestamp;
-    use rdkafka::message::{Header, OwnedHeaders, OwnedMessage};
-
-    fn message(headers: Option<OwnedHeaders>, ts: Timestamp) -> OwnedMessage {
-        OwnedMessage::new(None, None, "events".into(), ts, 0, 0, headers)
-    }
-
-    #[test]
-    fn stamps_come_from_a_messages_headers_and_log_append_time() {
-        let headers = OwnedHeaders::new()
-            .insert(Header {
-                key: "hptp-accepted-at",
-                value: Some(ACCEPTED_FIXTURE),
-            })
-            .insert(Header {
-                key: "hptp-handled-at",
-                value: Some(HANDLED_FIXTURE),
-            });
-        let m = message(Some(headers), Timestamp::LogAppendTime(1_799_074_801_000));
-        let s = stages::kafka::stamps(&m);
-        assert_eq!(
-            (s.accepted_us, s.handled_us, s.log_append_us),
-            (Some(A), Some(H), Some(1_799_074_801_000_000))
-        );
-    }
-
-    #[test]
-    fn a_message_without_headers_or_timestamp_has_no_stamps() {
-        let m = message(None, Timestamp::NotAvailable);
-        assert_eq!(stages::kafka::stamps(&m), EventStamps::default());
-    }
-}

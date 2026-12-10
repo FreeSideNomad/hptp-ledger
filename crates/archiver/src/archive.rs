@@ -164,9 +164,9 @@ pub async fn run(
             m = consumer.recv() => {
                 let row = match m {
                     Ok(m) => {
-                        let received_us = stages::kafka::now_us();
+                        let received_us = stages::now_us();
                         let (partition, offset) = (m.partition(), m.offset());
-                        pending.insert((partition, offset), (stages::kafka::stamps(&m), received_us));
+                        pending.insert((partition, offset), (crate::stamps::stamps(&m), received_us));
                         let at = m
                             .timestamp()
                             .to_millis()
@@ -294,7 +294,8 @@ fn stage(stage: &'static str, d: Duration) {
 }
 
 /// Write `b`, which closed at `closed`, as one file with one `PUT`; only then commit the offset
-/// after it. The batch's events are durable once it is committed: their legs are recorded then.
+/// after it. The batch's events are durable once the `PUT` has succeeded (the offset commit only
+/// lets Kafka forget them): their legs are recorded then.
 async fn write(
     consumer: &StreamConsumer,
     store: &dyn ObjectStore,
@@ -313,17 +314,7 @@ async fn write(
         .await
         .map_err(ArchiveError::Store)?;
     stage("put", putting.elapsed());
-    // puts made: a batch re-put after an offset-commit failure is counted again, so this errs high
-    metrics::counter!("hptp_archiver_objects_total").increment(1);
-    metrics::counter!("hptp_archiver_bytes_total").increment(size);
-    tracing::debug!(%path, rows = b.rows.len(), "written");
-    let next = BTreeMap::from([(b.partition, b.last + 1)]);
-    let committing = Instant::now();
-    commit(consumer, &next);
-    stage("commit", committing.elapsed());
-    committed.extend(next);
-
-    let durable_us = stages::kafka::now_us();
+    let durable_us = stages::now_us();
     let (from, to) = ((b.partition, i64::MIN), (b.partition, b.last));
     let keys: Vec<_> = pending.range(from..=to).map(|(k, _)| *k).collect();
     for k in keys {
@@ -334,6 +325,16 @@ async fn write(
             }
         }
     }
+    // puts made: a batch re-put after an offset-commit failure is counted again, so this errs high
+    metrics::counter!("hptp_archiver_objects_total").increment(1);
+    metrics::counter!("hptp_archiver_bytes_total").increment(size);
+    tracing::debug!(%path, rows = b.rows.len(), "written");
+    let next = BTreeMap::from([(b.partition, b.last + 1)]);
+    let committing = Instant::now();
+    commit(consumer, &next);
+    stage("commit", committing.elapsed());
+    committed.extend(next);
+
     metrics::counter!("hptp_archiver_events_total").increment(b.rows.len() as u64);
     Ok(())
 }

@@ -14,3 +14,10 @@ pub fn record_durable(stamps: &EventStamps, received: i64, durable: i64) {
         }
     }
 }
+
+/// Microseconds since the epoch now: the wall clock the stamps are in.
+pub fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64)
+}

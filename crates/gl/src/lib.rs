@@ -14,3 +14,4 @@ pub mod store;
 pub mod write;
 
 pub use error::GlError;
+pub mod stamps;

@@ -237,7 +237,7 @@ impl Gl {
                 ))) => continue,
                 Ok(Err(e)) => return Err(e.into()),
             };
-            let received_us = stages::kafka::now_us();
+            let received_us = stages::now_us();
             if first.is_none() {
                 let at = Instant::now();
                 first = Some(at);
@@ -254,14 +254,13 @@ impl Gl {
                 seen,
                 partition: m.partition(),
                 offset: m.offset(),
-                stamps: stages::kafka::stamps(&m),
+                stamps: crate::stamps::stamps(&m),
                 received_us,
             });
         }
-        match first {
-            Some(at) => stage("gather", at.elapsed()),
-            // the gather loop ended with no record yet: all of it was waiting
-            None => stage("wait", began.elapsed()),
+        // a turn with no event is left out of the histograms
+        if let Some(at) = first {
+            stage("gather", at.elapsed());
         }
         let applying = Instant::now();
         for g in &batch {
@@ -278,7 +277,7 @@ impl Gl {
         // the batch's database statements (`store`, recorded by `store::commit`) are what makes
         // its events durable here
         self.state.commit(&mut io.gl).await?;
-        let durable_us = stages::kafka::now_us();
+        let durable_us = stages::now_us();
         for g in &batch {
             stages::record_durable(&g.stamps, g.received_us, durable_us);
         }
@@ -291,13 +290,18 @@ impl Gl {
         self.barrier()?;
         let writing = Instant::now();
         out.written = self.state.write_days(&mut io.gl, &*io.objects).await?;
-        stage("write_days", writing.elapsed());
+        let quiet = batch.is_empty() && out.written.is_empty();
+        if !quiet {
+            stage("write_days", writing.elapsed());
+        }
         out.retries = self.state.repair_due(&mut io.ledger, now).await;
         self.state.commit(&mut io.gl).await?;
         let writing = Instant::now();
         out.written
             .extend(self.state.write_days(&mut io.gl, &*io.objects).await?);
-        stage("write_days", writing.elapsed());
+        if !(batch.is_empty() && out.written.is_empty()) {
+            stage("write_days", writing.elapsed());
+        }
         Ok(out)
     }
 }

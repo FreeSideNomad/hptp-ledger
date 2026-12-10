@@ -23,5 +23,6 @@ pub mod config;
 pub mod connect;
 pub mod event;
 pub mod file;
+pub mod stamps;
 #[cfg(feature = "testing")]
 pub mod testing;

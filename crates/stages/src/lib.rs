@@ -4,9 +4,7 @@
 use std::time::Duration;
 
 mod event;
-#[cfg(feature = "kafka")]
-pub mod kafka;
-pub use event::record_durable;
+pub use event::{now_us, record_durable};
 
 /// Every stage value any `*_stage_seconds` histogram may carry (the closed list; the union of
 /// the profiling spec's tables, once each).

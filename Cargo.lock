@@ -3629,7 +3629,6 @@ version = "0.1.0"
 dependencies = [
  "jiff",
  "metrics",
- "rdkafka",
 ]
 
 [[package]]

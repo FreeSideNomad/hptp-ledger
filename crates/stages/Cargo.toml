@@ -9,8 +9,3 @@ license.workspace = true
 [dependencies]
 metrics.workspace = true
 jiff.workspace = true
-rdkafka = { workspace = true, optional = true }
-
-[features]
-# `kafka::stamps`: an event's stamps from a Kafka message (the consumers turn it on).
-kafka = ["dep:rdkafka"]
