@@ -1,7 +1,7 @@
 import {
-  isFindings, isProfiles, isResults, isRunList, isSnapshot, isStackState, isStartResponse,
+  isFindings, isProfileReport, isProfiles, isResults, isRunList, isSnapshot, isStackState, isStartResponse,
   isStatus, isApiError,
-  type Finding, type Overrides, type Profile, type Results, type RunListItem, type Snapshot,
+  type Finding, type Overrides, type Profile, type ProfileReport, type Results, type RunListItem, type Snapshot,
   type StackState, type Status,
 } from "./types";
 import { sseMessages } from "./sse";
@@ -63,6 +63,8 @@ export function createHarness(base = "/harness", fetchImpl: FetchFn = (url, init
     metrics: (id: string): Promise<Snapshot> => call("GET", `/runs/${id}/metrics`, isSnapshot),
     findings: (id: string): Promise<Finding[]> => call("GET", `/runs/${id}/findings`, isFindings),
     results: (id: string): Promise<Results> => call("GET", `/runs/${id}/results`, isResults),
+    /** The run's `profile.json` (profiling spec, "The per-run profile report"). */
+    profile: (id: string): Promise<ProfileReport> => call("GET", `/runs/${id}/profile`, isProfileReport),
     /** Sends `{}` so the POST carries Content-Type: application/json, which plan 10 requires. */
     stop: (id: string): Promise<Status> => call("POST", `/runs/${id}/stop`, isStatus, {}),
     stack: (): Promise<StackState> => call("GET", "/stack", isStackState),

@@ -11,8 +11,9 @@ import { startLiveWiring } from "./ui/live/wiring";
 import { ControlPanel } from "./ui/control/ControlPanel";
 import { runStore } from "./store/run";
 import { History } from "./ui/history/History";
+import { ProfileScreen } from "./ui/profile/ProfileScreen";
 
-type Screen = "live" | "history";
+type Screen = "live" | "history" | "profile";
 
 function App() {
   const [screen, setScreen] = useState<Screen>("live");
@@ -21,8 +22,8 @@ function App() {
   );
   return (
     <div className="app">
-      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "History")}</nav>
-      {screen === "live" ? <LiveRun panel={<ControlPanel />} /> : <History />}
+      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "History")}{nav("profile", "Profile")}</nav>
+      {screen === "live" ? <LiveRun panel={<ControlPanel />} /> : screen === "history" ? <History /> : <ProfileScreen />}
     </div>
   );
 }

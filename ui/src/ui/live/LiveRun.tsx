@@ -5,6 +5,8 @@ import { Diagram } from "./Diagram";
 import { Findings } from "./Findings";
 import { Kpis } from "./Kpis";
 import { RecentChart } from "./RecentChart";
+import { Stages } from "./Stages";
+import { DbWaits } from "./DbWaits";
 
 const STATE_MARK: Record<RunState, { mark: string; color: string }> = {
   preparing: { mark: "◌", color: "var(--text-amber)" },
@@ -52,6 +54,8 @@ export function LiveRun({ panel }: { panel?: ReactNode }) {
           <div className="cards">
             <RecentChart />
             <Findings />
+            <Stages />
+            <DbWaits />
           </div>
         </main>
       </div>

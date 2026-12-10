@@ -59,6 +59,18 @@ export interface Snapshot {
   output_lag_s: { gl: number | null; recon_report: number | null; recon_checks: number | null };
   roll_s: Array<{ transit: number; day: string; seconds: number }>;
   findings: { expected: number; unexpected: number };
+  /** The wait sampler's last 30 s (profiling spec); empty outside a profiled window. Absent in
+   *  answers recorded before it existed. */
+  db_waits?: DbWait[];
+}
+
+/** One key's share of its `name`'s samples (harness `profiling::sampler::DbWait`). */
+export interface DbWait {
+  name: string; // application_name: api-<host>-<i>, worker-<host>-<n>, sweep, ...
+  state: string | null;
+  wait_event_type: string | null;
+  wait_event: string | null;
+  share: number; // 0 to 1
 }
 
 export type FindingCheck = "V1" | "V2" | "V3" | "V4" | "V5" | "V6" | "V7" | "V8" | "V9" | "preflight" | "liveness";
@@ -125,6 +137,9 @@ export interface Results {
     workers_total?: number;
     accounts: number;
     commands_per_day: number; shape: Shape;
+    /** Profiling spec experiment switches; absent in results written before they existed
+     *  (read as 1, 1, false). */
+    api_replicas?: number; api_db_connections?: number; prepared_statements?: boolean;
   };
   ledger_rows_end: number | null; // null when the ledger could not be read at the end
   metrics: { on: boolean; scrape_interval_s: number | null };
@@ -201,6 +216,9 @@ export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
   output_lag_s: shapeOf({ gl: nullable(num), recon_report: nullable(num), recon_checks: nullable(num) }),
   roll_s: arrOf(shapeOf({ transit: num, day: str, seconds: num })),
   findings: shapeOf({ expected: num, unexpected: num }),
+  db_waits: opt(arrOf(shapeOf({
+    name: str, state: nullable(str), wait_event_type: nullable(str), wait_event: nullable(str), share: num,
+  }))),
 })(v);
 
 export const isFinding = (v: unknown): v is Finding => shapeOf({
@@ -234,6 +252,7 @@ export const isResults = (v: unknown): v is Results => shapeOf({
   params: shapeOf({
     profile: str, seed: num, workers: num, worker_containers: opt(num), workers_total: opt(num),
     accounts: num, commands_per_day: num, shape: isShape,
+    api_replicas: opt(num), api_db_connections: opt(num), prepared_statements: opt(bool),
   }),
   ledger_rows_end: nullable(num),
   metrics: shapeOf({ on: bool, scrape_interval_s: nullable(num) }),
@@ -245,3 +264,125 @@ export const isResults = (v: unknown): v is Results => shapeOf({
 })(v);
 
 export const isApiError = (v: unknown): v is ApiError => shapeOf({ error: str, message: str, run_id: opt(str) })(v);
+
+// ---- the profile report (GET /runs/{id}/profile) ---------------------------
+// Written by hand from harness/src/profiling/report/{mod,sections}.rs at 3169416 and checked
+// against test/fixtures/profile.json, which the harness's own test serialises
+// (`WRITE_UI_FIXTURE=1 cargo test ui_fixture`). Only the parts the Profile view reads are typed.
+
+/** A part of the report: its data, or off and why. */
+export type Section<T> = { taken: T } | { off: string };
+
+/** A quantile, or `{above}` when it fell in the +Inf bucket (harness `Quantile`, untagged). */
+export type Quantile = number | { above: number };
+export interface StageRow {
+  stage: string; count: number; sum_s: number; mean_s: number | null;
+  p50_s: Quantile | null; p99_s: Quantile | null; share: number | null;
+}
+export interface StepStage { stage: string; share: number | null; mean_s: number | null }
+export interface DepthStep { t: number; depth: number | null; outer: StepStage[]; inner: StepStage[] }
+export interface WorkerSplit {
+  worker: string; wall_s: number; stages: StageRow[]; queue_wait: StageRow | null; unaccounted: number;
+}
+export interface WorkerContainer {
+  instance: string; host: string | null; workers: WorkerSplit[]; inner: StageRow[];
+  handle_s: number; handle_count: number; inner_coverage: number | null; decode_remainder: number | null;
+  over_depth: DepthStep[];
+}
+export interface Calls { per_command: number | null; calls: number; found: Record<string, number>; missing: string[] }
+export interface WorkerRoundTrips {
+  commands: number; total_per_command: number; workers: Calls; with_sweep: Calls;
+  sweep_rolls: number | null; sweep_catch_ups: number | null;
+}
+export interface ApiReplica { instance: string; host: string | null; stages: StageRow[]; requests: number }
+export interface ApiStages { replicas: ApiReplica[]; all: StageRow[]; round_trips_per_command: number | null }
+export interface ApiStatement {
+  name: string; query: string; calls: number; server_plan_ms_mean: number; server_exec_ms_mean: number;
+}
+export interface Spread {
+  replicas: number; shares: Record<string, number>; least: number | null; valid_for_q2: boolean; why_invalid: string | null;
+}
+export interface ConsumerLegs {
+  consumer: string; legs: StageRow[]; sum_of_means_s: number | null; accept_to_applied_mean_s: number | null; gap: number | null;
+}
+export interface ObserverLeg { stage: string; count: number; mean_ms: number; p50_ms: number; p99_ms: number }
+export interface Split {
+  ledger_to_kafka_mean_s: number; ledger_part_s: number; debezium_and_produce_s: number;
+  debezium_behind_ms_mean: number | null; debezium_behind_ms_max: number | null; estimate: boolean;
+}
+export interface ConsumerStages {
+  consumer: string; stages: StageRow[]; gauges: Record<string, number>;
+  mongo_calls_per_event: number | null; document_bytes_mean: number | null;
+}
+export interface ConsumeRate { consumer: string; events: number; seconds: number; per_s: number }
+export interface ReadstoreStep {
+  t: number; events: number; event_mean_s: number | null; mongo_calls_per_event: number | null; document_bytes_mean: number | null;
+}
+export interface WaitGroup {
+  name: string; instances: string[]; samples: number;
+  rows: Array<{ state: string | null; wait_event_type: string | null; wait_event: string | null; share: number }>;
+}
+export interface TopStatement {
+  database: string | null; queryid: number | null; query: string; calls: number;
+  total_exec_ms: number; mean_exec_ms: number; total_plan_ms: number; rows: number; share: number;
+}
+export interface SlowPlan {
+  query: string; plan: string; samples: number; duration_ms_mean: number; duration_ms_max: number;
+  first_at_ms: number; last_at_ms: number; depth_min: number | null; depth_max: number | null;
+}
+export interface ContainerSummary {
+  name: string; samples: number; cpu_mean_percent: number; cpu_peak_percent: number; mem_mean_bytes: number; mem_peak_bytes: number;
+}
+export interface FlameEntry { role: string; host: string | null; status: "taken" | "off" | "failed"; why?: string; file: string | null }
+
+export interface ProfileReport {
+  run_id: string;
+  build_failed: string | null;
+  state: unknown;
+  error: unknown;
+  window: { kind: string; from_ms: number; to_ms: number; seconds: number; note: string | null };
+  prometheus: { on: boolean; why_off: string | null; series: { hptp: number | null; all: number | null } | null };
+  settings: {
+    api_replicas: number; api_db_connections: number; prepared_statements: boolean; track_planning: boolean;
+    sampler: { on: boolean; hz: number; samples: number };
+    auto_explain: { on: boolean; log_min_duration_ms: number; sample_rate: number };
+  };
+  stage_names: string[];
+  summary: string[];
+  checks: Array<{ name: string; ok: boolean | null; detail: string }>;
+  workers: Section<WorkerContainer[]>;
+  worker_round_trips: Section<WorkerRoundTrips>;
+  api: {
+    stages: Section<ApiStages>;
+    statements: Section<ApiStatement[]>;
+    residual: { label: string; client_ms_per_statement: number | null; server_ms_per_statement: number | null; residual_ms: number | null; why_not: string | null };
+    accept: { harness_mean_ms: number | null; harness_run_mean_ms: number | null; request_mean_ms: number | null; minus_request_ms: number | null };
+    spread: Section<Spread>;
+    backend_active_share: Section<Record<string, number>>;
+    notes: string[];
+  };
+  legs: {
+    consumers: Section<ConsumerLegs[]>;
+    observer: Section<{ legs: ObserverLeg[]; sum_of_means_ms: number | null; accept_to_applied_mean_ms: number | null; gap: number | null }>;
+    split: Section<Split>;
+  };
+  drain: {
+    timeline: unknown; per_consumer: unknown; from_ms: number | null; to_ms: number | null;
+    rates: Section<ConsumeRate[]>; stages: Section<ConsumerStages[]>;
+  };
+  consumers: Section<ConsumerStages[]>;
+  readstore_over_run: Section<ReadstoreStep[]>;
+  db_waits: Section<WaitGroup[]>;
+  statements: Section<TopStatement[]>;
+  slow_plans: Section<SlowPlan[]>;
+  containers: Section<ContainerSummary[]>;
+  flames: Section<FlameEntry[]>;
+  harness: { accept: unknown; accept_mean_ms: number | null; max_queue_depth: number | null };
+  notes: string[];
+}
+
+/** A report has its run id, a window, settings and a list of notes; its parts are read defensively. */
+export const isProfileReport = (v: unknown): v is ProfileReport => shapeOf({
+  run_id: str, window: isRec, prometheus: isRec, settings: isRec, summary: arrOf(str), notes: arrOf(str),
+  api: isRec, legs: isRec, drain: isRec, harness: isRec,
+})(v);

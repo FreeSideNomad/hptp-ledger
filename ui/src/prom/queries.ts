@@ -24,6 +24,27 @@ const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`
 
 // The `worker` label repeats in every worker container (each labels its workers 1..W), so the
 // worker queries keep `instance`; `workers.busy` is unaggregated and carries it already.
+/** The consumers that export `hptp_<consumer>_events_total` and `hptp_<consumer>_stage_seconds`. */
+export const CONSUMERS = ["gl", "readstore", "archiver", "recon"] as const;
+
+/** Stage seconds per second over 30 s (a stage's share of time) and its p99, for each role (profiling spec, "The UI").
+ *  The workers' outer stages carry a `worker` label; the inner ones (per container) do not. */
+function stageQueries(): Query[] {
+  const sum = (role: string, by: string, sel = "") => `sum by (${by}) (rate(hptp_${role}_stage_seconds_sum${sel}[30s]))`;
+  const p99 = (role: string, by: string, sel = "") =>
+    `histogram_quantile(0.99, sum by (${by}, le) (rate(hptp_${role}_stage_seconds_bucket${sel}[30s])))`;
+  const out: Query[] = [
+    q("stages", "api", sum("api", "stage")), q("stages", "api_p99", p99("api", "stage")),
+    q("stages", "worker", sum("worker", "instance, stage", '{worker!=""}')),
+    q("stages", "worker_p99", p99("worker", "instance, stage", '{worker!=""}')),
+    q("stages", "worker_inner", sum("worker", "instance, stage", '{worker=""}')),
+    q("stages", "worker_inner_p99", p99("worker", "instance, stage", '{worker=""}')),
+    q("stages", "worker_count", 'count by (instance) (count by (instance, worker) (hptp_worker_stage_seconds_count{worker!=""}))'),
+  ];
+  for (const c of CONSUMERS) out.push(q("stages", c, sum(c, "stage")), q("stages", `${c}_p99`, p99(c, "stage")));
+  return out;
+}
+
 export const QUERIES: readonly Query[] = [
   q("intake", "by_status", "sum by (status) (rate(hptp_intake_requests_total[10s]))"),
   q("workers", "commands_per_s", "sum by (instance, worker) (rate(hptp_worker_commands_total[10s]))"),
@@ -46,6 +67,8 @@ export const QUERIES: readonly Query[] = [
   q("readstore", "writes", (d) => `sum by (collection) (increase(hptp_readstore_writes_total[${d}s]))`),
   q("recon", "reports", run("hptp_recon_reports_total")),
   q("recon", "checks", run("hptp_recon_checks_total")),
+  ...stageQueries(),
+  ...CONSUMERS.map((c) => q("consume", c, `sum(rate(hptp_${c}_events_total[10s]))`)),
 ];
 
 export const keyOf = (query: Query): string => `${query.node}.${query.field}`;

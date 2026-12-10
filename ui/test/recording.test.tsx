@@ -28,6 +28,8 @@ const { Findings } = await import("../src/ui/live/Findings");
 const { History } = await import("../src/ui/history/History");
 const { ControlPanel } = await import("../src/ui/control/ControlPanel");
 
+/** The profiling queries (stages, consume) postdate the recording: the UI sends them, the recording lacks them. */
+const PROFILING_NODES = ["stages", "consume"];
 const root = join(import.meta.dir, "fixtures");
 const recordings = readdirSync(root).filter((d) => statSync(join(root, d)).isDirectory());
 
@@ -143,8 +145,9 @@ for (const dir of recordings) describe(`recording ${dir}: structure against type
   test("prom: every answer is a successful vector, every recorded query is one the UI sends, and every UI query is recorded", () => {
     const norm = (q: string) => q.replace(/\[\d+s\]/g, "[Ns]");
     // a recording made before plan 11 holds the worker queries without `instance` (replay falls back to them)
+    // the profiling queries (stages, consume) postdate this recording: sent by the UI, not recorded
     const rec = new Set(P.map((r) => norm(r.query)));
-    const ui = new Set(QUERIES.map((q) => norm(buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })))
+    const ui = new Set(QUERIES.filter((q) => !PROFILING_NODES.includes(q.node)).map((q) => norm(buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })))
       .map((q) => (rec.has(q) ? q : preContainersQuery(q))));
     expect([...rec].filter((q) => !ui.has(q))).toEqual([]);
     expect([...ui].filter((q) => !rec.has(q))).toEqual([]);
@@ -209,7 +212,8 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     const run = ended("passed").run_id;
     const last = S.filter((r) => r.run === run && r.event === "snapshot").at(-1)!.data as t.Snapshot;
     const values = await poll(`http://127.0.0.1:${ui.port}/prom`, { runStartedAtMs: Date.parse("2026-12-09T19:52:55Z"), nowMs: Date.parse("2026-12-09T19:56:53Z") }, 5000);
-    expect(Object.values(values).every((v) => v !== null)).toBe(true);
+    const recorded = Object.entries(values).filter(([k]) => !PROFILING_NODES.includes(k.split(".")[0]!));
+    expect(recorded.every(([, v]) => v !== null)).toBe(true);
     runStore.setState({ runId: run, status: ended("passed"), snapshots: [last], findings: [], streaming: false, error: null });
     promStore.getState().set(values);
     const d = render(<><Diagram /><Kpis /><Findings /></>);

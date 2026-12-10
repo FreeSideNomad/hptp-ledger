@@ -11,6 +11,8 @@ const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)",
 const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--text-magenta)", amber: "var(--text-amber)", muted: "var(--text-muted)" };
 const W = 1240;
 const CONSUMER_X = [20, 270, 520, 770, 1020];
+/** A consumer node: title, sub, lag, consume rate and one more row. */
+const CONSUMER_H = 128;
 
 /** Height of a store node from its row count: padding, title and sub line, rows, and the "metrics off" line. */
 const storeH = (rows: number) => 18 + 36 + rows * 18 + 20;
@@ -26,7 +28,7 @@ export function Diagram() {
   // workers are (instance, worker) pairs: each worker container labels its workers 1..W
   const groups = workerGroups(v);
   const dy = tilesHeight(groups) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
-  const H = 640 + dy + storeH(4) + 20;
+  const H = 668 + dy + storeH(4) + 20;
 
   const acceptedRate = snap ? recentRate(snap.throughput.accepted_per_s) : null;
   const publishedRate = snap ? recentRate(snap.throughput.published_per_s) : null;
@@ -42,7 +44,7 @@ export function Diagram() {
   const pgBox: Box = { x: 1010, y: 20, w: 210, h: 298 + dy };
   const debBox: Box = { x: 1010, y: 354 + dy, w: 210, h: 110 };
   const kafkaBox: Box = { x: 560, y: 354 + dy, w: 350, h: 110 };
-  const consY = 500 + dy, storeY = 640 + dy;
+  const consY = 500 + dy, storeY = 668 + dy;
 
   const edges: Array<{ d: string; color: string; rate: number | null }> = [
     { d: "M210 90 L250 90", color: C.cyan, rate: acceptedRate },
@@ -53,7 +55,7 @@ export function Diagram() {
     { d: `M1115 ${318 + dy} L1115 ${354 + dy}`, color: C.magenta, rate: kafkaIn },
     { d: `M1010 ${409 + dy} L910 ${409 + dy}`, color: C.magenta, rate: kafkaIn },
     ...CONSUMER_X.map((x) => ({ d: `M735 ${464 + dy} C735 ${494 + dy}, ${x + 100} ${484 + dy}, ${x + 100} ${consY}`, color: C.magenta, rate: kafkaIn })),
-    ...CONSUMER_X.slice(0, 4).map((x) => ({ d: `M${x + 100} ${consY + 100} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
+    ...CONSUMER_X.slice(0, 4).map((x) => ({ d: `M${x + 100} ${consY + CONSUMER_H} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
   ];
 
   const label = (x: number, y: number, text: string, color: string): ReactNode => (
@@ -63,6 +65,7 @@ export function Diagram() {
   const rows3 = byLabel(v["postgres.live_rows"], "relname");
   const writes = byLabel(v["readstore.writes"], "collection");
   const q = (k: string) => v[k];
+  const rate = (consumer: string) => fmtRate(sum(v[`consume.${consumer}`]));
   const off = (...keys: string[]) => isNull(...keys.map(q));
   const val = (k: string, f: (n: number | null) => string) => f(sum(q(k)));
 
@@ -136,16 +139,17 @@ export function Diagram() {
           <Row k="in/s" v={q("kafka.in_per_s") ? fmtRate(sum(q("kafka.in_per_s"))) : DASH} />
         </Node>
 
-        <Consumer x={CONSUMER_X[0]!} y={consY} name="archiver" title="archiver" sub="hptp-archiver · group archiver" lag={lag?.archiver} />
-        <Consumer x={CONSUMER_X[1]!} y={consY} name="GL" title="GL" sub="hptp-gl · group gl" lag={lag?.gl}>
+        <Consumer x={CONSUMER_X[0]!} y={consY} name="archiver" title="archiver" sub="hptp-archiver · group archiver" lag={lag?.archiver} rate={rate("archiver")} />
+        <Consumer x={CONSUMER_X[1]!} y={consY} name="GL" title="GL" sub="hptp-gl · group gl" lag={lag?.gl} rate={rate("gl")}>
           <Row k="output lag" v={fmtSeconds(outLag?.gl)} />
         </Consumer>
-        <Consumer x={CONSUMER_X[2]!} y={consY} name="read store" title="read store" sub="hptp-readstore · group readstore" lag={lag?.readstore} />
-        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · own checkpoint" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: 100 }}>
+        <Consumer x={CONSUMER_X[2]!} y={consY} name="read store" title="read store" sub="hptp-readstore · group readstore" lag={lag?.readstore} rate={rate("readstore")} />
+        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · own checkpoint" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: CONSUMER_H }}>
+          <Row k="consume" v={rate("recon")} />
           <Row k="output lag report" v={fmtSeconds(outLag?.recon_report)} />
           <Row k="output lag checks" v={fmtSeconds(outLag?.recon_checks)} />
         </Node>
-        <Node name="harness observe" title="harness observe" sub="no group · assigns partitions" color={T.magenta} box={{ x: CONSUMER_X[4]!, y: consY, w: 200, h: 100 }}>
+        <Node name="harness observe" title="harness observe" sub="no group · assigns partitions" color={T.magenta} box={{ x: CONSUMER_X[4]!, y: consY, w: 200, h: CONSUMER_H }}>
           <Row k="expected" v={snap ? fmt(snap.findings.expected) : DASH} />
           <Row k="unexpected" v={snap ? fmt(snap.findings.unexpected) : DASH} color={snap && snap.findings.unexpected > 0 ? T.magenta : undefined} bold />
         </Node>
@@ -173,11 +177,12 @@ export function Diagram() {
 
 }
 
-function Consumer({ x, y, name, title, sub, lag, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | null | undefined; children?: ReactNode }) {
+function Consumer({ x, y, name, title, sub, lag, rate, children }: { x: number; y: number; name: string; title: string; sub: string; lag: number | null | undefined; rate: ReactNode; children?: ReactNode }) {
   const l = lag ?? null;
   return (
-    <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: 100 }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
+    <Node name={name} title={title} sub={sub} color={T.magenta} box={{ x, y, w: 200, h: CONSUMER_H }} borderColor={l !== null && l > 50000 ? C.magenta : undefined}>
       <Row k="lag" v={fmt(lag)} color={lagColor(l)} bold />
+      <Row k="consume" v={rate} />
       {children}
     </Node>
   );

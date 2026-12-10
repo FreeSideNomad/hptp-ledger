@@ -1,4 +1,4 @@
-import { workerShape, type Results, type Series } from "../../api/types";
+import { workerShape, type ProfileReport, type Results, type Series } from "../../api/types";
 import { fmt, fmtMs } from "../live/format";
 
 export type Axis = "workers" | "volume";
@@ -11,6 +11,8 @@ export type Comparable = Pick<Results, "params" | "metrics">;
  * workers axis: profile, accounts, k (commands per account per day), shape, metrics on, worker containers.
  * volume axis: profile, workers (per container), shape, metrics on, worker containers.
  * The workers axis plots workers in all, so 4 containers × 4 and 1 × 16 sit at one x on two lines.
+ * Both add the profiling experiments' switches: api_replicas, api_db_connections and
+ * prepared_statements (results written before them are the defaults: 1, 1, off).
  */
 export function comparableKey(run: Comparable, axis: Axis): string {
   const p = run.params;
@@ -18,8 +20,11 @@ export function comparableKey(run: Comparable, axis: Axis): string {
   const parts = axis === "workers"
     ? [p.profile, p.accounts, p.commands_per_day, JSON.stringify(p.shape), run.metrics.on, containers]
     : [p.profile, p.workers, JSON.stringify(p.shape), run.metrics.on, containers];
-  return parts.join("|");
+  return [...parts, ...switches(run)].join("|");
 }
+
+const switches = (run: Comparable): [number, number, boolean] =>
+  [run.params.api_replicas ?? 1, run.params.api_db_connections ?? 1, run.params.prepared_statements ?? false];
 
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
@@ -30,12 +35,29 @@ export function hasCompareFields(r: Results | undefined): r is Results {
     && !!r.headline && Array.isArray(r.published_per_s); // headline fields may be null (a short or stopped run)
 }
 
-export interface MetricDef { key: "published_per_s_median" | "published_per_s_p5" | "accept_p99_ms" | "publish_p99_ms"; label: string; format: (n: number) => string }
+export interface MetricDef {
+  key: string; label: string; format: (n: number) => string;
+  /** "results": `Results.headline[key]`. "profile": `pick` reads it from the run's profile.json. */
+  source?: "profile";
+  pick?: (p: ProfileReport) => number | null;
+}
+const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
+const taken = <T,>(s: { taken: T } | { off: string } | undefined): T | null => (s && "taken" in s ? s.taken : null);
+/** The mean of the workers' `read` shares of wall time (spec: the worker's `read` stage). */
+const workerReadShare = (p: ProfileReport): number | null => {
+  const shares = (taken(p.workers) ?? []).flatMap((c) => c.workers.flatMap((w) => w.stages.filter((s) => s.stage === "read" && s.share !== null).map((s) => s.share!)));
+  return shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : null;
+};
+/** The api's `prepare` time over its `request` time, all replicas. */
+const apiPrepareShare = (p: ProfileReport): number | null =>
+  taken(p.api?.stages)?.all.find((s) => s.stage === "prepare")?.share ?? null;
 export const METRICS: readonly MetricDef[] = [
   { key: "published_per_s_median", label: "median published/s", format: (n) => `${fmt(n)}/s` },
   { key: "published_per_s_p5", label: "p5 published/s", format: (n) => `${fmt(n)}/s` },
   { key: "accept_p99_ms", label: "p99 accept (ms)", format: fmtMs },
   { key: "publish_p99_ms", label: "p99 publish (ms)", format: fmtMs },
+  { key: "worker_read_share", label: "workers' read share", format: pct, source: "profile", pick: workerReadShare },
+  { key: "api_prepare_share", label: "api prepare share", format: pct, source: "profile", pick: apiPrepareShare },
 ];
 export const metricDef = (key: string): MetricDef => METRICS.find((m) => m.key === key) ?? METRICS[0]!;
 
@@ -86,11 +108,13 @@ const shapeText = (shape: Results["params"]["shape"]): string => {
 export function groupLabel(run: Comparable, axis: Axis): string {
   const p = run.params;
   const metrics = `metrics ${run.metrics.on ? "on" : "off"}`;
+  const [replicas, connections, prepared] = switches(run);
+  const experiment = [...(replicas !== 1 ? [`api×${replicas}`] : []), ...(connections !== 1 ? [`conn ${connections}`] : []), ...(prepared ? ["prepared"] : [])];
   const { containers } = workerShape(p);
   const ctr = containers === 1 ? [] : [`${containers} containers`]; // one container reads as before
   return (axis === "workers"
-    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics, ...ctr]
-    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics, ...ctr]).join(" · ");
+    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics, ...ctr, ...experiment]
+    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics, ...ctr, ...experiment]).join(" · ");
 }
 /** Colour of a dot that is in no selection: its group's. */
 export const GROUP_COLORS = ["#6f78c8", "#c88f6f", "#6fc8a2", "#c86fb0", "#a2c86f"] as const;

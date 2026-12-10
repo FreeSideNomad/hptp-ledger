@@ -291,6 +291,22 @@ async fn report() -> Report {
     .await
 }
 
+/// Writes the UI's fixture `profile.json` from this report's serialisation:
+/// `WRITE_UI_FIXTURE=1 cargo test -p hptp-harness ui_fixture`.
+#[tokio::test]
+async fn ui_fixture_is_this_reports_serialisation() {
+    let json = serde_json::to_string_pretty(&report().await).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ui/test/fixtures/profile.json"
+    );
+    if std::env::var("WRITE_UI_FIXTURE").is_ok() {
+        std::fs::write(path, json + "\n").unwrap();
+    } else if let Ok(have) = std::fs::read_to_string(path) {
+        assert_eq!(have.trim_end(), json, "regenerate with WRITE_UI_FIXTURE=1");
+    }
+}
+
 fn stage<'a>(rows: &'a [StageRow], s: &str) -> &'a StageRow {
     rows.iter()
         .find(|r| r.stage == s)
