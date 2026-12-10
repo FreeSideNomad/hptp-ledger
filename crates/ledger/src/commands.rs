@@ -125,12 +125,12 @@ pub async fn cancel(
     store::lock_command(tx, cmd.txn_id).await?;
     let command = canonical(cmd);
     let stored = store::outcome(tx, cmd.txn_id).await?;
-    if let Some((stored, outcome)) = &stored {
-        if *stored == command {
-            return Ok(Cancelled::AlreadyDecided(serde_json::from_value(
-                outcome.clone(),
-            )?));
-        }
+    if let Some((stored, outcome)) = &stored
+        && *stored == command
+    {
+        return Ok(Cancelled::AlreadyDecided(serde_json::from_value(
+            outcome.clone(),
+        )?));
     }
     let row = store::lock_account(tx, cmd.account_id)
         .await?

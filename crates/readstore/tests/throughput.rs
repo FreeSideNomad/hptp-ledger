@@ -106,7 +106,7 @@ async fn handle_and_store_rate() {
         let booked = first
             .checked_add(SignedDuration::from_hours(24 * (v / 10)))
             .unwrap();
-        let window_ends = v as usize % WINDOW == 0 || v == versions;
+        let window_ends = (v as usize).is_multiple_of(WINDOW) || v == versions;
         for id in 1..=accounts {
             let bytes = event(id, v, booked, txn);
             if !batched {
@@ -134,7 +134,7 @@ async fn handle_and_store_rate() {
             }
         }
         if window_ends {
-            let in_window = if v as usize % WINDOW == 0 {
+            let in_window = if (v as usize).is_multiple_of(WINDOW) {
                 WINDOW
             } else {
                 v as usize % WINDOW

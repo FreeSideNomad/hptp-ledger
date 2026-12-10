@@ -120,7 +120,7 @@ async fn handle_and_store_rate() {
         commit_t += c - b;
         window_n += chunk.len();
         let done = (n + 1) * batch;
-        if done % 20_000 == 0 || done >= total {
+        if done.is_multiple_of(20_000) || done >= total {
             let size = state
                 .held
                 .get(1)

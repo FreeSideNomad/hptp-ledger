@@ -595,9 +595,8 @@ impl Deployed {
                 }),
                 Err(_) => false,
             };
-            if running {
-                if let Ok(c) = ledger::db::connect(&self.admin_db_url()).await {
-                    let active = c
+            if running && let Ok(c) = ledger::db::connect(&self.admin_db_url()).await {
+                let active = c
                         .query_opt(
                             "SELECT 1 FROM pg_replication_slots WHERE slot_name = 'ledger_outbox' AND active",
                             &[],
@@ -606,9 +605,8 @@ impl Deployed {
                         .ok()
                         .flatten()
                         .is_some();
-                    if active {
-                        return Ok(());
-                    }
+                if active {
+                    return Ok(());
                 }
             }
             if start.elapsed() > HEALTH_LIMIT {

@@ -197,17 +197,17 @@ pub fn compare_read(
         .hashes
         .get(&s.version)
         .and_then(|k| k.hash.as_ref());
-    if let Some(h) = held {
-        if s.last_hash.as_ref() != Some(h) {
-            return Some(LedgerBreak {
-                account_id,
-                kind: LedgerBreakKind::Hash,
-                detail: format!(
-                    "version {}: ledger hash {:?}, received {h}",
-                    s.version, s.last_hash
-                ),
-            });
-        }
+    if let Some(h) = held
+        && s.last_hash.as_ref() != Some(h)
+    {
+        return Some(LedgerBreak {
+            account_id,
+            kind: LedgerBreakKind::Hash,
+            detail: format!(
+                "version {}: ledger hash {:?}, received {h}",
+                s.version, s.last_hash
+            ),
+        });
     }
     None
 }

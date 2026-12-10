@@ -177,19 +177,19 @@ impl Chain {
             if v["event_type"] == "account_opened" {
                 opened_on = Some(v["opened_on"].as_str().unwrap().parse().unwrap());
             }
-            if let Some(p) = recon::posting::Posting::from_event(r.payload.as_bytes()).unwrap() {
-                if p.booking_date >= from {
-                    postings.push(ledger::repair::SnapshotPosting {
-                        sequence: p.sequence,
-                        booking_date: p.booking_date,
-                        value_date: p.value_date,
-                        posting_type: p.posting_type,
-                        amount: p.amount,
-                        adjustment: p.adjustment,
-                        parent_sequence: None,
-                        txn_id: None,
-                    });
-                }
+            if let Some(p) = recon::posting::Posting::from_event(r.payload.as_bytes()).unwrap()
+                && p.booking_date >= from
+            {
+                postings.push(ledger::repair::SnapshotPosting {
+                    sequence: p.sequence,
+                    booking_date: p.booking_date,
+                    value_date: p.value_date,
+                    posting_type: p.posting_type,
+                    amount: p.amount,
+                    adjustment: p.adjustment,
+                    parent_sequence: None,
+                    txn_id: None,
+                });
             }
         }
         ledger::repair::AccountSnapshot {

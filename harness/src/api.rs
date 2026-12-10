@@ -300,14 +300,15 @@ async fn guard(State(access): State<Arc<Access>>, req: Request, next: Next) -> R
         );
     }
     let origin = header_str(headers, header::ORIGIN).map(str::to_string);
-    if let Some(o) = &origin {
-        if !access.own_origin(o) && !access.ui(o) {
-            return error(
-                StatusCode::FORBIDDEN,
-                "bad_origin",
-                format!("Origin {o} is neither this API's nor the UI's"),
-            );
-        }
+    if let Some(o) = &origin
+        && !access.own_origin(o)
+        && !access.ui(o)
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "bad_origin",
+            format!("Origin {o} is neither this API's nor the UI's"),
+        );
     }
     let ui = origin.filter(|o| access.ui(o));
     if req.method() == Method::OPTIONS {

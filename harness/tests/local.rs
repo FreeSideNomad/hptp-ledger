@@ -324,12 +324,12 @@ fn a_wrong_expectation_is_found(
     let mut log = outcome.log.clone();
     let mut altered = false;
     for op in &mut log {
-        if let ModelOp::Post { cmd, .. } = op {
-            if cmd.txn_id == deposit {
-                assert_eq!(cmd.kind, Kind::Deposit);
-                cmd.amount += Decimal::ONE;
-                altered = true;
-            }
+        if let ModelOp::Post { cmd, .. } = op
+            && cmd.txn_id == deposit
+        {
+            assert_eq!(cmd.kind, Kind::Deposit);
+            cmd.amount += Decimal::ONE;
+            altered = true;
         }
     }
     assert!(altered);

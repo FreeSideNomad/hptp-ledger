@@ -59,10 +59,8 @@ struct Held {
 
 async fn held(store: &ReadStore, a: i64, without_rev: bool) -> Held {
     let mut doc = store.account(a).await.unwrap();
-    if without_rev {
-        if let Some(d) = &mut doc {
-            d.rev = 0;
-        }
+    if without_rev && let Some(d) = &mut doc {
+        d.rev = 0;
     }
     Held {
         doc,
@@ -147,7 +145,7 @@ impl Stream {
 
     /// Pad with copies of `filler` up to the start of a slice.
     fn pad_to_slice(&mut self, key: i64, filler: &[u8]) {
-        while self.msgs.len() % SLICE != 0 {
+        while !self.msgs.len().is_multiple_of(SLICE) {
             self.push(key, filler);
         }
     }

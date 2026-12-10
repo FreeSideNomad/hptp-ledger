@@ -370,10 +370,10 @@ impl Schedule {
             for (i, (kill, when)) in placed.into_iter().enumerate() {
                 schedule.kill(at(i), kill, when);
             }
-            if faults.rewritten_event {
-                if let Some(x) = take(1).pop() {
-                    schedule.rewrite = Some((at(slots - 1), x));
-                }
+            if faults.rewritten_event
+                && let Some(x) = take(1).pop()
+            {
+                schedule.rewrite = Some((at(slots - 1), x));
             }
         }
         Ok(schedule)

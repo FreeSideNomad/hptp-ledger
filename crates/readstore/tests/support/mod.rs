@@ -112,12 +112,13 @@ pub async fn counted_store(uri: &str, database: &str) -> (ReadStore, Sent) {
     let mut options = mongodb::options::ClientOptions::parse(uri).await.unwrap();
     let (counter, name) = (sent.clone(), database.to_string());
     options.command_event_handler = Some(EventHandler::callback(move |e: CommandEvent| {
-        if let CommandEvent::Started(s) = e {
-            if s.command_name == "update" && s.db == name {
-                let collection = s.command.get_str("update").unwrap().to_string();
-                let n = s.command.get_array("updates").map_or(0, |u| u.len());
-                *counter.lock().unwrap().entry(collection).or_default() += n;
-            }
+        if let CommandEvent::Started(s) = e
+            && s.command_name == "update"
+            && s.db == name
+        {
+            let collection = s.command.get_str("update").unwrap().to_string();
+            let n = s.command.get_array("updates").map_or(0, |u| u.len());
+            *counter.lock().unwrap().entry(collection).or_default() += n;
         }
     }));
     let client = mongodb::Client::with_options(options).unwrap();

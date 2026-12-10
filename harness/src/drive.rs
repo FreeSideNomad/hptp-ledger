@@ -577,10 +577,10 @@ impl Driver {
             });
             let again = |s: u16| s == 429 || (500..600).contains(&s);
             if let Some(s) = status.filter(|s| !discarded && !again(*s)) {
-                if s == 202 {
-                    if let Some(m) = self.measure() {
-                        m.accepted(now_ms(), latency(due, Instant::now()));
-                    }
+                if s == 202
+                    && let Some(m) = self.measure()
+                {
+                    m.accepted(now_ms(), latency(due, Instant::now()));
                 }
                 return (Some(s), answers);
             }
@@ -635,10 +635,10 @@ impl Driver {
         let start = Instant::now();
         loop {
             let url = format!("{}/health", self.stack.intake_url());
-            if let Ok(r) = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await {
-                if r.status() == 200 {
-                    return Ok(());
-                }
+            if let Ok(r) = self.http.get(url).timeout(REQUEST_TIMEOUT).send().await
+                && r.status() == 200
+            {
+                return Ok(());
             }
             if start.elapsed() > STALL_LIMIT {
                 return Err(DriveError::Setup("the service is not healthy".into()));
@@ -1105,10 +1105,10 @@ impl Driver {
                         m.barrier(day, now_ms());
                     }
                     // a full-volume day's intake, to its barrier: the headline's window
-                    if let (Some(from), Some(m)) = (intake_from, self.measure()) {
-                        if self.profile.has_commands(day) {
-                            m.intake(day, from, now_ms());
-                        }
+                    if let (Some(from), Some(m)) = (intake_from, self.measure())
+                        && self.profile.has_commands(day)
+                    {
+                        m.intake(day, from, now_ms());
                     }
                 }
                 Step::Rewrite => self.rewrite(day).await?,
@@ -1507,10 +1507,10 @@ impl Driver {
             self.preflight(control, r)?;
         }
         // account X's messages are kept for its rewrite
-        if let Some((_, x)) = self.schedule.rewrite() {
-            if let Some(id) = self.observer.account_id(x.opening_txn) {
-                self.observer.record().watch(id);
-            }
+        if let Some((_, x)) = self.schedule.rewrite()
+            && let Some(id) = self.observer.account_id(x.opening_txn)
+        {
+            self.observer.record().watch(id);
         }
 
         // each account's commands in order, many accounts at once, on their own schedule from
@@ -1591,13 +1591,13 @@ impl Driver {
                             }
                         }
                         // the threshold deposit flags the account (the fault schedule)
-                        if let Some(txn) = flagged.get(&p.number) {
-                            if answered.get(txn).copied().flatten() == Some(202) {
-                                self.feed(ModelOp::Flag {
-                                    key: p.opening_txn,
-                                    day,
-                                });
-                            }
+                        if let Some(txn) = flagged.get(&p.number)
+                            && answered.get(txn).copied().flatten() == Some(202)
+                        {
+                            self.feed(ModelOp::Flag {
+                                key: p.opening_txn,
+                                day,
+                            });
                         }
                     }
                 })

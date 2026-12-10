@@ -495,12 +495,11 @@ async fn gl_day(store: &dyn ObjectStore, transit: i32, day: Date) -> Result<Opti
     if !m.files.contains_key(DETAILS) {
         out.damaged.push(format!("{DETAILS}: not in the manifest"));
     }
-    if out.damaged.is_empty() {
-        if let Some(b) = details_bytes {
-            if let Err(e) = details(b, transit, day, &mut out) {
-                out.errors.push(format!("{DETAILS}: {e}"));
-            }
-        }
+    if out.damaged.is_empty()
+        && let Some(b) = details_bytes
+        && let Err(e) = details(b, transit, day, &mut out)
+    {
+        out.errors.push(format!("{DETAILS}: {e}"));
     }
     Ok(Some(out))
 }

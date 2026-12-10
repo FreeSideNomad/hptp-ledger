@@ -283,10 +283,10 @@ async fn the_indexes_exist_and_children_expire_after_seven_years() {
         while cursor.advance().await.unwrap() {
             let i = cursor.deserialize_current().unwrap();
             let mut d = doc! { "keys": i.keys };
-            if let Some(o) = i.options {
-                if let Some(e) = o.expire_after {
-                    d.insert("expire", e.as_secs() as i64);
-                }
+            if let Some(o) = i.options
+                && let Some(e) = o.expire_after
+            {
+                d.insert("expire", e.as_secs() as i64);
             }
             out.insert(
                 d.get_document("keys")

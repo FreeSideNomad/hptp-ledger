@@ -225,13 +225,13 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         .or_else(|| std::env::var("HPTP_UI_DIR").ok().filter(|d| !d.is_empty()))
         .map(PathBuf::from);
     args.done()?;
-    if let Some(d) = &ui_dir {
-        if !d.join("index.html").is_file() {
-            return Err(format!(
-                "--ui-dir {}: no index.html there (build the UI: cd ui && bun run build)",
-                d.display()
-            ));
-        }
+    if let Some(d) = &ui_dir
+        && !d.join("index.html").is_file()
+    {
+        return Err(format!(
+            "--ui-dir {}: no index.html there (build the UI: cd ui && bun run build)",
+            d.display()
+        ));
     }
     // the UI's /prom and the API's metrics status ask the same Prometheus
     let prom_url = std::env::var("PROM_URL")

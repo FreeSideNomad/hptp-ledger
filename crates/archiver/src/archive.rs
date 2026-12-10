@@ -325,14 +325,14 @@ fn stopped(consumer: &StreamConsumer, partitions: i32, e: KafkaError) -> Archive
         return ArchiveError::Kafka(e);
     };
     for (p, c) in committed {
-        if let (Some(c), Ok(low)) = (c, low_watermark(consumer, p)) {
-            if c < low {
-                return ArchiveError::Lost {
-                    partition: p,
-                    committed: c,
-                    earliest: low,
-                };
-            }
+        if let (Some(c), Ok(low)) = (c, low_watermark(consumer, p))
+            && c < low
+        {
+            return ArchiveError::Lost {
+                partition: p,
+                committed: c,
+                earliest: low,
+            };
         }
     }
     ArchiveError::Kafka(e)

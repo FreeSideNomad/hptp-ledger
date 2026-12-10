@@ -49,22 +49,22 @@ pub fn check(rows: &[Row]) -> Vec<Finding> {
         }
         let mut broken = BTreeSet::new();
         for r in &rows {
-            if let (Some(p), Some(before)) = (&r.prev_hash, hashes.get(&(r.version - 1))) {
-                if !before.contains(p.as_str()) {
-                    broken.insert(r.version);
-                }
+            if let (Some(p), Some(before)) = (&r.prev_hash, hashes.get(&(r.version - 1)))
+                && !before.contains(p.as_str())
+            {
+                broken.insert(r.version);
             }
         }
         let mut previous = None;
         for (&version, hs) in &hashes {
-            if let Some(after) = previous {
-                if version > after + 1 {
-                    findings.push(Finding::Gap {
-                        account_id,
-                        after,
-                        next: version,
-                    });
-                }
+            if let Some(after) = previous
+                && version > after + 1
+            {
+                findings.push(Finding::Gap {
+                    account_id,
+                    after,
+                    next: version,
+                });
             }
             if hs.len() > 1 {
                 findings.push(Finding::Rewritten {

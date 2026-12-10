@@ -4,7 +4,7 @@ members = ["harness", "harness/model", "crates/hptp", "crates/ledger", "crates/i
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 publish = false
 license = "MIT"
 

@@ -243,11 +243,11 @@ impl Runner {
         while let Ok(a) = self.from_reader.try_recv() {
             self.answer(a);
         }
-        if let Some(marks) = &self.quiet_until {
-            if self.reached(marks) {
-                self.quiet_until = None;
-                self.recon.quiet = false;
-            }
+        if let Some(marks) = &self.quiet_until
+            && self.reached(marks)
+        {
+            self.quiet_until = None;
+            self.recon.quiet = false;
         }
         let now = (self.now)();
         for id in self.recon.repairs_due(now) {
@@ -287,15 +287,15 @@ impl Runner {
                 self.days.get_mut(&(t, d)).expect("held").requested = Some(counted);
             }
             let day = &self.days[&(t, d)];
-            if let Some(req) = &day.requested {
-                if req.keys().all(|id| day.reads.contains_key(id)) {
-                    let day = self.days.remove(&(t, d)).expect("held");
-                    let counted = self.recon.counted(t, d);
-                    if let Some(report) = self.recon.report(t, d, &day.reads) {
-                        let text = String::from_utf8(report.to_bytes()).expect("JSON is UTF-8");
-                        self.outbox.push((report.path(), text));
-                        self.checker.reported(Ours::of(&report, counted), now);
-                    }
+            if let Some(req) = &day.requested
+                && req.keys().all(|id| day.reads.contains_key(id))
+            {
+                let day = self.days.remove(&(t, d)).expect("held");
+                let counted = self.recon.counted(t, d);
+                if let Some(report) = self.recon.report(t, d, &day.reads) {
+                    let text = String::from_utf8(report.to_bytes()).expect("JSON is UTF-8");
+                    self.outbox.push((report.path(), text));
+                    self.checker.reported(Ours::of(&report, counted), now);
                 }
             }
         }
@@ -487,12 +487,12 @@ impl Runner {
 
 async fn partitions(kafka: &StreamConsumer, topic: &str) -> Result<Vec<i32>, ReconError> {
     for _ in 0..300 {
-        if let Ok(m) = kafka.fetch_metadata(Some(topic), KAFKA_TIMEOUT) {
-            if let Some(t) = m.topics().first() {
-                if t.error().is_none() && !t.partitions().is_empty() {
-                    return Ok(t.partitions().iter().map(|p| p.id()).collect());
-                }
-            }
+        if let Ok(m) = kafka.fetch_metadata(Some(topic), KAFKA_TIMEOUT)
+            && let Some(t) = m.topics().first()
+            && t.error().is_none()
+            && !t.partitions().is_empty()
+        {
+            return Ok(t.partitions().iter().map(|p| p.id()).collect());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

@@ -1007,10 +1007,10 @@ pub fn ledger(scope: &Scope, outputs: &Outputs) -> Vec<Finding> {
                 })
                 .collect();
             // postings for the sampled accounts only; positions and versions for every one
-            if scope.sample.holds(*key) {
-                if let Some(d) = bag_differ(&want, &got) {
-                    diffs.push(format!("postings: {d}"));
-                }
+            if scope.sample.holds(*key)
+                && let Some(d) = bag_differ(&want, &got)
+            {
+                diffs.push(format!("postings: {d}"));
             }
         }
         if !diffs.is_empty() {
@@ -1159,10 +1159,10 @@ pub fn read_store(truth: &Truth, rs: &ReadStoreRead, ledger: &LedgerRead) -> Vec
             .map(|p| key(p.booking_date, &p.posting_type, p.adjustment, p.amount))
             .collect();
         // one by one for the sampled accounts (spec, V6: "per-account postings as V4")
-        if a.sampled {
-            if let Some(d) = bag_differ(&want, &got) {
-                diffs.push(format!("postings: {d}"));
-            }
+        if a.sampled
+            && let Some(d) = bag_differ(&want, &got)
+        {
+            diffs.push(format!("postings: {d}"));
         }
         if let Some(p) = stored.iter().find(|p| p.transit_id != a.transit) {
             diffs.push(format!("a posting of transit {}", p.transit_id));

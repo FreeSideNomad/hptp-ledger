@@ -18,7 +18,7 @@ RUN bun install --frozen-lockfile
 COPY ui /ui
 RUN bun run build
 
-FROM rust:1.85-bookworm AS build
+FROM rust:1.100-bookworm AS build
 # the workspace's path dependency is ../transaction-rules-0.2: only what its build reads
 # (its manifest, its sources, and GUIDE.md, which its docs include), not its target directory
 COPY --from=engine Cargo.toml GUIDE.md /src/transaction-rules-0.2/

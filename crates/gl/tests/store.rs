@@ -79,13 +79,13 @@ impl ObjectStore for Recording {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        if let Some(s) = *self.refuse.lock().unwrap() {
-            if location.as_ref().ends_with(s) {
-                return Err(object_store::Error::Generic {
-                    store: "Recording",
-                    source: "refused".into(),
-                });
-            }
+        if let Some(s) = *self.refuse.lock().unwrap()
+            && location.as_ref().ends_with(s)
+        {
+            return Err(object_store::Error::Generic {
+                store: "Recording",
+                source: "refused".into(),
+            });
         }
         self.puts.lock().unwrap().push(location.to_string());
         self.inner.put_opts(location, payload, opts).await
