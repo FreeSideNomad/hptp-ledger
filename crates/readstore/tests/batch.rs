@@ -595,36 +595,46 @@ async fn a_conflict_in_an_exceptions_flush_redoes_before_the_exception() {
         })
     };
     p.reached.notified().await;
-    // another writer: version 5 is a gap for the stored x, so it is repaired, and x's rev and
-    // content both move
+    // another writer applies version 3 per event: x is stored at v3, rev and content moved,
+    // and the ledger's end is still ahead
     let mut other = handler_for(&env, env.store.clone()).await;
     assert_eq!(
-        other.handle(&xs, &ex[4], t0(), t0()).await.unwrap(),
-        Outcome::Repaired { reads: 1 }
+        other.handle(&xs, &ex[2], t0(), t0()).await.unwrap(),
+        Outcome::Applied
     );
     let interfering = rev(&env.store, x).await.unwrap();
+    assert_eq!(interfering, 3);
     p.resume.notify_one();
     let (hb, batch) = task.await.unwrap();
     let batch = batch.unwrap();
 
-    // the repaired x is at the ledger's end, so all three are duplicates; the redo of the two
-    // applies came before the exception was handled
+    // The redo of v3 and v4 comes before the exception's `handle`: v3 is a duplicate of what
+    // the other writer stored, v4 is applied, then v7 repairs x. Handled the other way round,
+    // v7's repair would bring x to v7 first and the redo would make v3 and v4 both duplicates.
     assert_eq!(batch.handled, 3);
-    assert_eq!(batch.outcomes, [Outcome::Duplicate; 3]);
+    assert_eq!(
+        batch.outcomes,
+        [
+            Outcome::Duplicate,
+            Outcome::Applied,
+            Outcome::Repaired { reads: 1 }
+        ]
+    );
     assert_eq!(
         hb.counts(),
         Counts {
-            applied: 0,
-            duplicates: 3,
-            repairs: 0
+            applied: 1,
+            duplicates: 1,
+            repairs: 1
         }
     );
-    assert_eq!(rev(&env.store, x).await, Some(interfering + 3));
+    // one commit each for v3 and v4, then the repair's mark and its final commit
+    assert_eq!(rev(&env.store, x).await, Some(interfering + 4));
 
     let reference = store_named(&env.mongo_uri, "reference").await;
     let mut hr = handler_for(&env, reference.clone()).await;
     hand(&mut hr, x, &ex[..2]).await;
-    hand(&mut hr, x, &ex[4..5]).await;
+    hand(&mut hr, x, &ex[2..3]).await;
     let outcomes = per_event(&mut hr, &msgs).await;
     assert_eq!(outcomes, batch.outcomes);
     assert_eq!(
