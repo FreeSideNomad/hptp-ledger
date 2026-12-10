@@ -203,21 +203,21 @@ fn index(name: &str, keys: Document) -> IndexModel {
 
 /// Check the reply of an `update` command of `sent` statements on `collection`.
 fn check_update(collection: &str, sent: usize, reply: &Document) -> Result<(), Error> {
-    if let Ok(errors) = reply.get_array("writeErrors")
-        && let Some(first) = errors.first()
-    {
-        let (index, code, msg) = match first {
-            Bson::Document(e) => (
-                e.get("index").cloned().unwrap_or(Bson::Null),
-                e.get("code").cloned().unwrap_or(Bson::Null),
-                e.get_str("errmsg").unwrap_or(""),
-            ),
-            _ => (Bson::Null, Bson::Null, ""),
-        };
-        return Err(Error::Data(format!(
-            "{collection}: {} write errors in {sent} statements; the first, statement {index}: code {code}: {msg}",
-            errors.len()
-        )));
+    if let Ok(errors) = reply.get_array("writeErrors") {
+        if let Some(first) = errors.first() {
+            let (index, code, msg) = match first {
+                Bson::Document(e) => (
+                    e.get("index").cloned().unwrap_or(Bson::Null),
+                    e.get("code").cloned().unwrap_or(Bson::Null),
+                    e.get_str("errmsg").unwrap_or(""),
+                ),
+                _ => (Bson::Null, Bson::Null, ""),
+            };
+            return Err(Error::Data(format!(
+                "{collection}: {} write errors in {sent} statements; the first, statement {index}: code {code}: {msg}",
+                errors.len()
+            )));
+        }
     }
     if let Some(e) = reply.get("writeConcernError") {
         return Err(Error::Data(format!(
