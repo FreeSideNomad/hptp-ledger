@@ -62,6 +62,10 @@ fn canned() -> Canned {
         ("count({__name__=~\"hptp_.+\"})", "series_hptp.json"),
         ("count({__name__=~\".+\"})", "series_all.json"),
         ("_events_total\"}[", "events_total.json"),
+        (
+            "hptp_worker_stage_seconds_count{stage=\"handle\"}",
+            "handles.json",
+        ),
     ];
     let range = [
         (
@@ -130,18 +134,11 @@ impl Prom for Down {
     }
 }
 
-fn statement(query: &str, calls: i64, exec: f64, plan: f64) -> db::Statement {
-    db::Statement {
-        database: Some("ledger".into()),
-        queryid: Some(1),
-        query: query.into(),
-        calls,
-        total_exec_ms: exec,
-        mean_exec_ms: exec / calls as f64,
-        total_plan_ms: plan,
-        rows: calls,
-        share: 0.1,
-    }
+/// A recorded top 20 of `pg_stat_statements` (`harness/tests/fixtures`).
+fn top20() -> Vec<db::Statement> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pg_stat_statements_top20.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 const PLAN_LOG: &str = "\
@@ -165,28 +162,11 @@ fn run() -> Run {
             },
         );
     }
+    // before the window (a setup day's fast accepts) and within it
+    m.accepted(FROM_MS - 60_000, Duration::from_millis(20));
     m.accepted(FROM_MS, Duration::from_millis(320));
     let p = run.profiler();
-    p.set_statements(vec![
-        statement(
-            "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id WHERE a.id = $1",
-            1000,
-            500.0,
-            100.0,
-        ),
-        statement(
-            "SELECT command FROM command_outcome WHERE txn_id = $1",
-            1000,
-            300.0,
-            100.0,
-        ),
-        statement(
-            "SELECT * FROM pgmq.read_grouped_head($1, $2, $3)",
-            5000,
-            9000.0,
-            0.0,
-        ),
-    ]);
+    p.set_statements(top20());
     let key = |name: &str, state: &str, wait: Option<(&str, &str)>| WaitKey {
         name: name.into(),
         state: Some(state.into()),
@@ -216,10 +196,15 @@ fn run() -> Run {
             mem_bytes: 64 * 1024 * 1024,
         }],
     );
+    // the worker container moved after a restart: both its addresses are kept
     p.add_hosts(BTreeMap::from([
-        ("abc123".to_string(), "10.0.0.5".to_string()),
-        ("def456".to_string(), "10.0.0.7".to_string()),
+        ("abc123".to_string(), ["10.0.0.4".to_string()].into()),
+        ("def456".to_string(), ["10.0.0.7".to_string()].into()),
     ]));
+    p.add_hosts(BTreeMap::from([(
+        "abc123".to_string(),
+        ["10.0.0.5".to_string()].into(),
+    )]));
     p.add_flame(flame::Flame {
         role: "api".into(),
         host: Some("def456".into()),
@@ -273,7 +258,12 @@ fn results(state: &str, error: Value) -> Value {
                 { "event": "gl_complete", "at_ms": TO_MS + 20_000 },
                 { "event": "drain_end", "at_ms": TO_MS + 60_000 },
             ],
-            "per_consumer": { "gl": TO_MS + 20_000 },
+            "per_consumer": {
+                "gl": TO_MS + 20_000, "readstore": TO_MS + 5_000, "archiver": null,
+                "recon": { "completed_ms": TO_MS + 50_000, "checks": {
+                    "gl": { "completed_ms": TO_MS + 25_000, "after_source_ms": 5_000 } } },
+                "last": ["recon"],
+            },
         },
         "profile": {
             "taken": ["auto_explain", "track_planning", "pg_stat_statements", "db_waits",
@@ -426,7 +416,8 @@ async fn the_api_residual_accept_and_spread() {
     let r = report().await;
     let st = r.api.stages.taken().unwrap();
     assert_eq!(st.replicas.len(), 3);
-    assert!(close(st.round_trips_per_command.unwrap(), 8.0));
+    // (3000 prepares + 3000 executes + 2 × 800 sends) over 800 submissions
+    assert!(close(st.round_trips_per_command.unwrap(), 9.5));
     assert!(close(stage(&st.all, "prepare").share.unwrap(), 0.2));
     // client 60 ms a statement, server 0.5 ms
     let res = &r.api.residual;
@@ -442,10 +433,22 @@ async fn the_api_residual_accept_and_spread() {
         assert!(res.label.contains(part), "{part}");
     }
     assert_eq!(r.api.statements.taken().unwrap().len(), 2);
-    // the harness's 320 ms less the api's 300 ms request
+    // the harness's 320 ms within the window less the api's 300 ms request; over the whole
+    // run (a 20 ms accept before the window) the mean would be 170 ms
     let a = &r.api.accept;
     assert!(close(a.request_mean_ms.unwrap(), 300.0));
+    assert!((a.harness_mean_ms.unwrap() - 320.0).abs() < 0.5, "{a:?}");
+    assert!(
+        (a.harness_run_mean_ms.unwrap() - 170.0).abs() < 0.5,
+        "{a:?}"
+    );
     assert!((a.minus_request_ms.unwrap() - 20.0).abs() < 0.5, "{a:?}");
+    assert!(
+        r.api
+            .notes
+            .iter()
+            .any(|n| n.contains("whole run and leaves the clock out"))
+    );
     // 500, 400 and 100 requests: the third replica's 10% is under 25%
     let sp = r.api.spread.taken().unwrap();
     assert!(close(sp.shares["10.0.0.9:9100"], 0.1));
@@ -512,7 +515,7 @@ async fn the_database_harness_and_flame_parts() {
         .iter()
         .find(|g| g.name == "worker-abc123 (all workers)")
         .unwrap();
-    assert_eq!(all.instance.as_deref(), Some("10.0.0.5:9100"));
+    assert_eq!(all.instances, ["10.0.0.4:9100", "10.0.0.5:9100"]);
     assert_eq!(all.samples, 20);
     let lock = all
         .rows
@@ -521,8 +524,8 @@ async fn the_database_harness_and_flame_parts() {
         .unwrap();
     assert!(close(lock.share, 0.2));
     let one = w.iter().find(|g| g.name == "worker-abc123-1").unwrap();
-    assert_eq!(one.instance.as_deref(), Some("10.0.0.5:9100"));
-    assert_eq!(r.statements.taken().unwrap().len(), 3);
+    assert_eq!(one.instances.len(), 2);
+    assert_eq!(r.statements.taken().unwrap().len(), 9);
     let p = r.slow_plans.taken().unwrap();
     assert_eq!(p[0].depth_min, Some(1_000));
     assert_eq!(r.containers.taken().unwrap()[0].name, "hptp-prof-api-1");
@@ -622,5 +625,115 @@ async fn the_files_are_written_with_the_flames_and_plans() {
         std::fs::read(dir.join("flame-api-def456.svg")).unwrap(),
         b"<svg/>"
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_workers_round_trips_per_command_from_the_top_statements() {
+    let r = report().await;
+    let w = r.worker_round_trips.taken().expect("worker round trips");
+    // lock, outcome, ledger, account, outbox: 5 × 1000 calls over 1000 handled commands
+    assert_eq!(w.calls, 5000);
+    assert!(close(w.commands, 1000.0));
+    assert!(close(w.per_command, 5.0));
+    assert!(w.missing.contains(&"lock_account".to_string()));
+    // the api's lookups and BEGIN are not the posting transaction's
+    assert!(!w.found.contains_key("outcome_lookup") || w.found["outcome_lookup"] == 1000);
+    let md = markdown::render(&r);
+    assert!(md.contains("api 9.50 per submission; workers 5.00"), "{md}");
+    // none found: not known
+    assert!(worker_round_trips(&top20()[..3], Some(1000.0)).is_err());
+    assert!(worker_round_trips(&top20(), Some(0.0)).is_err());
+}
+
+#[tokio::test]
+async fn the_drain_names_each_consumers_completion_and_the_last() {
+    let md = markdown::render(&report().await);
+    assert!(md.contains("**Finished last:** recon"), "{md}");
+    assert!(md.contains("- archiver: not complete"), "{md}");
+    assert!(
+        md.contains("recon's gl checks: 5.0 s after gl completed"),
+        "{md}"
+    );
+    assert!(md.contains("- gl: 2027-01-01T10:02:00Z (+20.0 s)"), "{md}");
+}
+
+#[tokio::test]
+async fn an_unmarked_quantile_past_the_top_fails_the_check() {
+    let mut r = report().await;
+    let q = |r: &Report| {
+        r.checks
+            .iter()
+            .find(|c| c.name == "quantiles")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(q(&r).ok, Some(true));
+    if let Section::Taken(a) = &mut r.api.stages {
+        a.replicas[0].stages[0].p99_s = Some(Quantile::Value(5000.0));
+    }
+    let c = checks(&r);
+    let c = c.iter().find(|c| c.name == "quantiles").unwrap();
+    assert_eq!(c.ok, Some(false));
+    assert!(c.detail.contains("api 10.0.0.7:9100"), "{}", c.detail);
+}
+
+/// A Prometheus that never answers, or panics.
+struct Stuck(bool);
+
+impl Prom for Stuck {
+    fn instant<'a>(&'a self, _: &'a str, _: i64) -> BoxFuture<'a, Result<Value, String>> {
+        let panics = self.0;
+        Box::pin(async move {
+            if panics {
+                panic!("a bug in the report");
+            }
+            futures::future::pending::<()>().await;
+            unreachable!()
+        })
+    }
+
+    fn range<'a>(
+        &'a self,
+        q: &'a str,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        self.instant(q, 0)
+    }
+}
+
+#[tokio::test]
+async fn a_build_that_hangs_or_panics_still_ends_with_a_report_saying_so() {
+    let res = results("passed", Value::Null);
+    let limit = Duration::from_millis(200);
+    let err = build_guarded(
+        std::sync::Arc::new(Stuck(false)),
+        std::sync::Arc::new(run()),
+        res.clone(),
+        limit,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("took over"), "{err}");
+    let err = build_guarded(
+        std::sync::Arc::new(Stuck(true)),
+        std::sync::Arc::new(run()),
+        res.clone(),
+        limit,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("failed"), "{err}");
+    let dir = std::env::temp_dir().join(format!("hptp-report-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(write_failed(&dir, &res, &err).is_empty());
+    let json: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("profile.json")).unwrap()).unwrap();
+    assert_eq!(json["run_id"], "20270101T100000Z-baseline");
+    assert!(json["report_failed"].as_str().unwrap().contains("failed"));
+    let md = std::fs::read_to_string(dir.join("profile.md")).unwrap();
+    assert!(md.contains("could not be built"), "{md}");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -147,12 +147,15 @@ pub async fn role(prom: &dyn Prom, family: &str, span: Span) -> Result<Vec<Stage
     }))
 }
 
-/// `address:port` to the container's hostname, from `hosts` (hostname to address).
-pub fn host_of(instance: &str, hosts: &BTreeMap<String, String>) -> Option<String> {
+/// Each container hostname and every address it had over the run.
+pub type Hosts = BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// `address:port` to the container's hostname: the one that had that address.
+pub fn host_of(instance: &str, hosts: &Hosts) -> Option<String> {
     let addr = instance.rsplit_once(':').map_or(instance, |(a, _)| a);
     hosts
         .iter()
-        .find(|(_, a)| a.as_str() == addr)
+        .find(|(_, a)| a.contains(addr))
         .map(|(h, _)| h.clone())
 }
 
@@ -220,7 +223,7 @@ pub async fn workers(
     prom: &dyn Prom,
     span: Span,
     depth_per_s: &BTreeMap<i64, i64>,
-    hosts: &BTreeMap<String, String>,
+    hosts: &Hosts,
 ) -> Result<Vec<WorkerContainer>, String> {
     let hs = prom::histograms(
         prom,
@@ -394,16 +397,13 @@ pub struct ApiStages {
     pub replicas: Vec<ApiReplica>,
     /// Every replica's together; each share is of `request`.
     pub all: Vec<StageRow>,
-    /// `prepare` count + `execute` count + 2 per `send`, over `request` count.
+    /// `prepare` count + `execute` count + 2 per `send`, over the submissions (`send` count:
+    /// a rejected or duplicate request submits nothing).
     pub round_trips_per_command: Option<f64>,
 }
 
 /// The api's stages and each replica's requests over `span`.
-pub async fn api(
-    prom: &dyn Prom,
-    span: Span,
-    hosts: &BTreeMap<String, String>,
-) -> Result<ApiStages, String> {
+pub async fn api(prom: &dyn Prom, span: Span, hosts: &Hosts) -> Result<ApiStages, String> {
     let hs = prom::histograms(
         prom,
         API_STAGE,
@@ -453,8 +453,8 @@ pub async fn api(
         .collect();
     let count = |s: &str| all.get(s).map_or(0.0, |h| h.count);
     let request = all.get("request").map(|h| h.sum);
-    let round_trips = (count("request") > 0.0)
-        .then(|| (count("prepare") + count("execute") + 2.0 * count("send")) / count("request"));
+    let round_trips = (count("send") > 0.0)
+        .then(|| (count("prepare") + count("execute") + 2.0 * count("send")) / count("send"));
     Ok(ApiStages {
         replicas,
         all: rows_of(all.iter().map(|(s, h)| (s.as_str(), h)), |_| request),
@@ -763,4 +763,16 @@ pub async fn series(prom: &dyn Prom, at_s: i64) -> Result<SeriesCount, String> {
         hptp: one("count({__name__=~\"hptp_.+\"})").await?,
         all: one("count({__name__=~\".+\"})").await?,
     })
+}
+
+/// The commands the workers handled over `span` (`handle` counts, every worker).
+pub async fn handles(prom: &dyn Prom, span: Span) -> Result<Option<f64>, String> {
+    let q = format!(
+        "sum(increase({WORKER_STAGE}_count{{stage=\"handle\"}}[{}s]))",
+        span.secs
+    );
+    Ok(prom::values(prom, &q, &[], span.at_s)
+        .await?
+        .into_values()
+        .next())
 }

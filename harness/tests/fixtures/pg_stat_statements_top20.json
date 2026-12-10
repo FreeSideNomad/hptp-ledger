@@ -1,0 +1,11 @@
+[
+ {"database":"ledger","queryid":1,"query":"SELECT * FROM pgmq.read_grouped_head($1, $2, $3)","calls":5000,"total_exec_ms":9000.0,"mean_exec_ms":1.8,"total_plan_ms":0.0,"rows":5000,"share":0.4},
+ {"database":"ledger","queryid":2,"query":"SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id\n                     WHERE a.id = $1","calls":1000,"total_exec_ms":500.0,"mean_exec_ms":0.5,"total_plan_ms":100.0,"rows":1000,"share":0.05},
+ {"database":"ledger","queryid":3,"query":"SELECT command FROM command_outcome WHERE txn_id = $1","calls":1000,"total_exec_ms":300.0,"mean_exec_ms":0.3,"total_plan_ms":100.0,"rows":0,"share":0.03},
+ {"database":"ledger","queryid":4,"query":"SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2))","calls":1000,"total_exec_ms":200.0,"mean_exec_ms":0.2,"total_plan_ms":0.0,"rows":1000,"share":0.02},
+ {"database":"ledger","queryid":5,"query":"SELECT command, outcome FROM command_outcome WHERE txn_id = $1","calls":1000,"total_exec_ms":250.0,"mean_exec_ms":0.25,"total_plan_ms":0.0,"rows":0,"share":0.02},
+ {"database":"ledger","queryid":6,"query":"INSERT INTO ledger_entry (account_id, sequence, booking_date, value_date, txn_type, amount, system_generated, parent_sequence, adjustment, txn_id) SELECT $1, s, $2::text::date","calls":1000,"total_exec_ms":800.0,"mean_exec_ms":0.8,"total_plan_ms":0.0,"rows":2000,"share":0.07},
+ {"database":"ledger","queryid":7,"query":"UPDATE account SET open_day = $2::text::date, engine_state = $3, pending = $4, version = $5","calls":1000,"total_exec_ms":700.0,"mean_exec_ms":0.7,"total_plan_ms":0.0,"rows":1000,"share":0.06},
+ {"database":"ledger","queryid":8,"query":"INSERT INTO outbox (event_id, account_id, transit_id, payload, accepted_at, handled_at) SELECT e, a, t, p","calls":1000,"total_exec_ms":600.0,"mean_exec_ms":0.6,"total_plan_ms":0.0,"rows":1000,"share":0.05},
+ {"database":"ledger","queryid":9,"query":"BEGIN","calls":3000,"total_exec_ms":10.0,"mean_exec_ms":0.003,"total_plan_ms":0.0,"rows":0,"share":0.001}
+]

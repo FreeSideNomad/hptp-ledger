@@ -1080,7 +1080,7 @@ impl RunControl {
     /// whatever its end); then it shows as ended.
     async fn finish(
         &self,
-        run: &Run,
+        run: &Arc<Run>,
         profile: &Profile,
         config: Value,
         outcome: Result<Summary, String>,
@@ -1195,14 +1195,25 @@ impl RunControl {
                 tracing::error!("run {}: writing {file}: {e}", status.run_id);
             }
         }
-        let prom = crate::profiling::prom::Http::new(&self.inner.prometheus);
-        let report = crate::profiling::report::build(
-            crate::profiling::report::Sources { prom: &prom },
-            run,
-            &results,
+        // the profile report, whatever happens to its build: a panic or a hung Prometheus
+        // still ends the run, with a report that says so
+        let prom: Arc<dyn crate::profiling::prom::Prom> =
+            Arc::new(crate::profiling::prom::Http::new(&self.inner.prometheus));
+        let report = crate::profiling::report::build_guarded(
+            prom,
+            run.clone(),
+            results.clone(),
+            crate::profiling::report::BUILD_LIMIT,
         )
         .await;
-        for e in crate::profiling::report::write(&dir, &report, &profiler) {
+        let errors = match report {
+            Ok(r) => crate::profiling::report::write_guarded(&dir, &r, &profiler, &results),
+            Err(why) => {
+                tracing::error!("run {}: the profile report: {why}", status.run_id);
+                crate::profiling::report::write_failed(&dir, &results, &why)
+            }
+        };
+        for e in errors {
             tracing::error!("run {}: writing {e}", status.run_id);
         }
         run.end(state, criteria, results);
@@ -1735,6 +1746,12 @@ async fn drive_profiled(
         let (run, profile) = (run.clone(), Arc::new(profile.clone()));
         move || profiling::in_window(settings.window, &profile, run.phase(), run.day())
     };
+    // the hostnames at the start (the stack reads them again after every restart)
+    if let Err(e) = stack.record_hosts().await {
+        profiler.note(format!(
+            "profile: the containers' hostnames were not read at the start: {e}"
+        ));
+    }
     let samplers = profiling::Samplers::start(
         plan,
         &profile.profiling,
@@ -1761,24 +1778,12 @@ async fn drive_profiled(
     samplers.stop(&profiler).await;
     // the report's inputs from the stack, before the observer is dropped
     profiler.set_legs(observer.legs());
-    match stack
-        .hosts(&[
-            "api",
-            "api-extra",
-            "worker",
-            "sweep",
-            "gl",
-            "readstore",
-            "archiver",
-            "recon",
-        ])
-        .await
-    {
-        Ok(h) => profiler.add_hosts(h),
-        Err(e) => profiler.note(format!(
-            "profile: the containers' hostnames were not read: {e}"
-        )),
+    if let Err(e) = stack.record_hosts().await {
+        profiler.note(format!(
+            "profile: the containers' hostnames were not read at the end: {e}"
+        ));
     }
+    profiler.add_hosts(stack.hosts_seen());
     if plan.extras {
         let since = run
             .measure()

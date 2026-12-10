@@ -421,6 +421,8 @@ struct Inner {
     /// What a figure could not be, said once each (a negative output lag or roll).
     notes: Vec<String>,
     accepted: BTreeMap<i64, u64>,
+    /// Per Unix second of the answer: the accept latencies' sum in µs and their count.
+    accept_us: BTreeMap<i64, (u64, u64)>,
     observed: Observed,
     /// Full-volume days' intake, (day, from, to) in Unix milliseconds: from the intake's start
     /// to its barrier.
@@ -480,6 +482,10 @@ impl Measure {
         let mut i = self.lock();
         i.accept.record(latency);
         *i.accepted.entry(at_ms.div_euclid(1000)).or_default() += 1;
+        let us = latency.as_micros().min(u128::from(u64::MAX)) as u64;
+        let s = i.accept_us.entry(at_ms.div_euclid(1000)).or_default();
+        s.0 += us;
+        s.1 += 1;
     }
 
     /// An accepted command's outcome published `ms` after it was sent.
@@ -587,6 +593,17 @@ impl Measure {
     /// The queue's depth each second it was sampled, by Unix second.
     pub fn depth_per_s(&self) -> BTreeMap<i64, i64> {
         self.lock().queue_series.clone()
+    }
+
+    /// The mean accept latency (the `202`, client side) of the answers from `from_ms` to
+    /// `to_ms` (to the second), in milliseconds; `None` when there were none.
+    pub fn accept_mean_ms_between(&self, from_ms: i64, to_ms: i64) -> Option<f64> {
+        let i = self.lock();
+        let (sum, n) = i
+            .accept_us
+            .range(from_ms.div_euclid(1000)..=to_ms.div_euclid(1000))
+            .fold((0u64, 0u64), |(s, n), (_, (a, b))| (s + a, n + b));
+        (n > 0).then(|| sum as f64 / n as f64 / 1000.0)
     }
 
     /// The mean accept latency (the `202`, client side) over the run, in milliseconds; `None`

@@ -136,9 +136,9 @@ pub struct Profiler {
     legs: Mutex<Option<crate::observe::ObserverLegs>>,
     /// `auto_explain`'s entries of the window, or why they were not read; `None`: not asked.
     plans: Mutex<Option<Result<Vec<plans::Entry>, String>>>,
-    /// Hostname to network address of the ledger's and consumers' containers (`docker
-    /// inspect`), to join `application_name` with Prometheus's `instance`.
-    hosts: Mutex<BTreeMap<String, String>>,
+    /// Hostname to every network address it had (`docker inspect` at the run's start and
+    /// after every restart), to join `application_name` with Prometheus's `instance`.
+    hosts: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -214,12 +214,15 @@ impl Profiler {
         lock(&self.plans).clone()
     }
 
-    /// Adds hostname to address pairs (a later address for a hostname replaces the earlier).
-    pub fn add_hosts(&self, hosts: BTreeMap<String, String>) {
-        lock(&self.hosts).extend(hosts);
+    /// Adds each hostname's addresses to those it had: none is dropped.
+    pub fn add_hosts(&self, hosts: BTreeMap<String, std::collections::BTreeSet<String>>) {
+        let mut all = lock(&self.hosts);
+        for (h, addrs) in hosts {
+            all.entry(h).or_default().extend(addrs);
+        }
     }
 
-    pub fn hosts(&self) -> BTreeMap<String, String> {
+    pub fn hosts(&self) -> BTreeMap<String, std::collections::BTreeSet<String>> {
         lock(&self.hosts).clone()
     }
 }

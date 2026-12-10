@@ -15,7 +15,7 @@
 //!
 //! Every `docker` call goes through a [`Runner`], which tests replace with a fake.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -313,6 +313,9 @@ pub struct Deployed {
     api_addresses: Mutex<Vec<String>>,
     /// Each consumer's Docker restart count when the run began.
     baseline: Mutex<BTreeMap<String, i64>>,
+    /// Every address each container hostname had ([`Deployed::record_hosts`]): at a run's
+    /// start and after every restart, so the profile report joins an `instance` that moved.
+    seen_hosts: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Deployed {
@@ -383,6 +386,7 @@ impl Deployed {
             }),
             api_addresses: Mutex::new(Vec::new()),
             baseline: Mutex::new(BTreeMap::new()),
+            seen_hosts: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -982,7 +986,34 @@ impl Deployed {
         self.check_shape(s.shape.workers, s.shape.containers)
             .await?;
         self.check_api_extra(s.api_extra).await?;
-        self.resolve_api_addresses().await
+        self.resolve_api_addresses().await?;
+        self.record_hosts_or_warn().await;
+        Ok(())
+    }
+
+    /// Reads the hostname and address of every running container the profile report joins
+    /// ([`PROFILED_SERVICES`]) and keeps them with those read before.
+    pub async fn record_hosts(&self) -> Result<(), String> {
+        let found = self.hosts(&PROFILED_SERVICES).await?;
+        let mut seen = self.seen_hosts.lock().unwrap_or_else(|p| p.into_inner());
+        for (host, addr) in found {
+            seen.entry(host).or_default().insert(addr);
+        }
+        Ok(())
+    }
+
+    async fn record_hosts_or_warn(&self) {
+        if let Err(e) = self.record_hosts().await {
+            tracing::warn!("the containers' hostnames: {e}");
+        }
+    }
+
+    /// Every address each hostname had, as [`Deployed::record_hosts`] read them.
+    pub fn hosts_seen(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.seen_hosts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     async fn restart_service(&self, name: &str) -> Result<(), String> {
@@ -1093,6 +1124,18 @@ impl crate::profiling::flame::Targets for Deployed {
         .boxed()
     }
 }
+
+/// The services whose containers the profile report joins by hostname.
+pub const PROFILED_SERVICES: [&str; 8] = [
+    "api",
+    "api-extra",
+    "worker",
+    "sweep",
+    "gl",
+    "readstore",
+    "archiver",
+    "recon",
+];
 
 /// The metrics listener's port in every ledger and consumer container (`METRICS_ADDR`).
 const METRICS_PORT: u16 = 9100;
@@ -1283,6 +1326,7 @@ impl Faults for Deployed {
                 return Err(format!("no consumer {name}"));
             }
             self.restart_service(name).await?;
+            self.record_hosts_or_warn().await;
             // a start by hand resets Docker's restart count
             self.rebaseline(&[name]).await
         }

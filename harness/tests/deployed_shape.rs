@@ -763,3 +763,46 @@ async fn a_flame_graph_target_is_a_container_of_the_role() {
     let err = dir.deployed(&fake).target("api").await.unwrap_err();
     assert!(err.contains("host mode"), "{err}");
 }
+
+/// Profiling plan, Task 13 fix: the hostnames are read at the start and again after every
+/// ledger restart, and a hostname keeps every address it had.
+#[tokio::test]
+async fn the_hostnames_are_read_again_after_a_restart_and_keep_every_address() {
+    let dir = Dir::new();
+    let mut e = api_env("1", "off");
+    e.retain(|v| !v.starts_with("PRODUCT_PATH"));
+    e.push(format!("PRODUCT_PATH={CORRECTED}"));
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("api-extra", "x0", &e),
+        ("worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ])
+    .host("a1", "api1 172.20.0.2 ")
+    .host("x0", "apix0 172.20.0.9 ")
+    .host("w1", "work1 172.20.0.3 ")
+    .host("s1", "sweep1 172.20.0.4 ");
+    let d = network(&dir, &fake);
+    d.set_api_extra(1);
+    d.resolve_api_addresses().await.unwrap();
+    d.record_hosts().await.unwrap();
+    assert_eq!(d.hosts_seen()["work1"].len(), 1);
+    // the restart moves the worker and the replica
+    for (id, line) in [("w1", "work1 172.20.0.30 "), ("x0", "apix0 172.20.0.77 ")] {
+        fake.hosts.lock().unwrap().insert(id.into(), line.into());
+    }
+    d.faults()
+        .restart_ledger(Some(&dir.0.join("products/corrected.json")), true)
+        .await
+        .unwrap();
+    let seen = d.hosts_seen();
+    assert_eq!(
+        seen["work1"].iter().cloned().collect::<Vec<_>>(),
+        ["172.20.0.3", "172.20.0.30"]
+    );
+    assert_eq!(
+        seen["apix0"].iter().cloned().collect::<Vec<_>>(),
+        ["172.20.0.77", "172.20.0.9"]
+    );
+    assert_eq!(seen["api1"].len(), 1);
+}

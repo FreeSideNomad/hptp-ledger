@@ -68,6 +68,95 @@ fn section<'a, T>(out: &mut String, s: &'a Section<T>) -> Option<&'a T> {
     }
 }
 
+/// The workers' round trips per command, or why not known.
+fn worker_trips(r: &Report) -> String {
+    match &r.worker_round_trips {
+        Section::Taken(w) => format!(
+            "{:.2} (posting statements' calls {} over {} commands, the whole run{})",
+            w.per_command,
+            w.calls,
+            thousands(w.commands),
+            if w.missing.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; not among the top statements, so not counted: {}",
+                    w.missing.join(", ")
+                )
+            }
+        ),
+        Section::Off(why) => format!("not known ({why})"),
+    }
+}
+
+/// Unix ms as an RFC 3339 time.
+fn stamp(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|t| t.to_string())
+        .unwrap_or_else(|_| ms.to_string())
+}
+
+/// Each consumer's completion, recon's check objects after their sources, and the consumer
+/// that finished last (Q3).
+fn render_per_consumer(o: &mut String, pc: &serde_json::Value, from_ms: Option<i64>) {
+    if !pc.is_object() {
+        o.push_str("_Off: no consumer completion (the run reached no drain)._\n\n");
+        return;
+    }
+    let after = |ms: i64| {
+        from_ms
+            .map(|f| format!(" (+{:.1} s)", (ms - f) as f64 / 1000.0))
+            .unwrap_or_default()
+    };
+    o.push_str("Each consumer's completion:\n\n");
+    for c in ["gl", "readstore", "archiver"] {
+        let v = pc[c].as_i64();
+        let _ = writeln!(
+            o,
+            "- {c}: {}",
+            v.map_or("not complete".into(), |ms| format!(
+                "{}{}",
+                stamp(ms),
+                after(ms)
+            ))
+        );
+    }
+    let recon = pc["recon"]["completed_ms"].as_i64();
+    let _ = writeln!(
+        o,
+        "- recon (day-end reports): {}",
+        recon.map_or("not complete".into(), |ms| format!(
+            "{}{}",
+            stamp(ms),
+            after(ms)
+        ))
+    );
+    if let Some(checks) = pc["recon"]["checks"].as_object() {
+        for (source, t) in checks {
+            let _ = writeln!(
+                o,
+                "- recon's {source} checks: {} after {source} completed",
+                t["after_source_ms"]
+                    .as_i64()
+                    .map_or("–".into(), |ms| format!("{:.1} s", ms as f64 / 1000.0))
+            );
+        }
+    }
+    let last: Vec<&str> = pc["last"]
+        .as_array()
+        .map(|l| l.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let _ = writeln!(
+        o,
+        "\n**Finished last:** {}\n",
+        if last.is_empty() {
+            "not known (a consumer did not finish)".to_string()
+        } else {
+            last.join(", ")
+        }
+    );
+}
+
 pub fn render(r: &Report) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "# Profile of run {}\n", r.run_id);
@@ -160,6 +249,7 @@ pub fn render(r: &Report) -> String {
     }
 
     o.push_str("\n## Workers (Q1)\n\n");
+    let _ = writeln!(o, "Round trips per command: {}\n", worker_trips(r));
     if let Some(cs) = section(&mut o, &r.workers) {
         for c in cs {
             let _ = writeln!(
@@ -234,9 +324,10 @@ pub fn render(r: &Report) -> String {
         stage_table(&mut o, &st.all);
         let _ = writeln!(
             o,
-            "Round trips per command: {}\n",
+            "Round trips per command: api {} per submission; workers {}\n",
             st.round_trips_per_command
-                .map_or("–".into(), |x| format!("{x:.2}"))
+                .map_or("–".into(), |x| format!("{x:.2}")),
+            worker_trips(r)
         );
         for rep in &st.replicas {
             let _ = writeln!(
@@ -358,18 +449,22 @@ pub fn render(r: &Report) -> String {
     o.push_str("### The drain\n\n");
     match r.drain.timeline.as_array() {
         Some(t) if !t.is_empty() => {
+            let first = t[0]["at_ms"].as_i64().unwrap_or(0);
             for e in t {
+                let at = e["at_ms"].as_i64().unwrap_or(0);
                 let _ = writeln!(
                     o,
-                    "- {} at {}",
+                    "- {} at {} (+{:.1} s)",
                     e["event"].as_str().unwrap_or(""),
-                    e["at_ms"]
+                    stamp(at),
+                    (at - first) as f64 / 1000.0
                 );
             }
             o.push('\n');
         }
         _ => o.push_str("_Off: the run reached no drain._\n\n"),
     }
+    render_per_consumer(&mut o, &r.drain.per_consumer, r.drain.from_ms);
     o.push_str("Consume rates over the drain:\n\n");
     if let Some(rs) = section(&mut o, &r.drain.rates) {
         for c in rs {
@@ -434,10 +529,11 @@ pub fn render(r: &Report) -> String {
                 o,
                 "{}{} ({} samples):",
                 g.name,
-                g.instance
-                    .as_ref()
-                    .map(|i| format!(" [{i}]"))
-                    .unwrap_or_default(),
+                if g.instances.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", g.instances.join(", "))
+                },
                 g.samples
             );
             for row in &g.rows {

@@ -134,6 +134,74 @@ pub const API_STATEMENTS: [(&str, &str); 3] = [
     ),
 ];
 
+/// The posting transaction's own statements (`ledger::store`), by a part of their text. The
+/// clock, `BEGIN` and `COMMIT` are left out: their texts are shared with other roles.
+pub const POSTING_STATEMENTS: [(&str, &str); 9] = [
+    ("lock_command", "pg_advisory_xact_lock(hashtextextended"),
+    (
+        "outcome_lookup",
+        "SELECT command, outcome FROM command_outcome",
+    ),
+    (
+        "lock_account",
+        "SELECT a.transit_id, t.time_zone, a.product",
+    ),
+    ("history", "FROM ledger_entry WHERE account_id"),
+    ("insert_ledger", "INSERT INTO ledger_entry"),
+    ("update_account", "UPDATE account SET open_day"),
+    ("insert_outbox", "INSERT INTO outbox"),
+    ("delete_outbox", "DELETE FROM outbox WHERE id = ANY"),
+    ("record_outcome", "INSERT INTO command_outcome"),
+];
+
+/// The workers' round trips per command: the posting transaction's statements' calls
+/// (`pg_stat_statements`, the whole run) over the commands handled over the same run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerRoundTrips {
+    pub per_command: f64,
+    pub calls: i64,
+    pub commands: f64,
+    /// Each posting statement found among the top statements, and its calls.
+    pub found: BTreeMap<String, i64>,
+    /// Those not among the top statements (not counted: the figure is a lower bound then).
+    pub missing: Vec<String>,
+}
+
+/// [`WorkerRoundTrips`] from the top statements and the commands handled.
+pub fn worker_round_trips(
+    top: &[db::Statement],
+    commands: Option<f64>,
+) -> Result<WorkerRoundTrips, String> {
+    let mut found = BTreeMap::new();
+    let mut missing = vec![];
+    for (name, needle) in POSTING_STATEMENTS {
+        let calls: i64 = top
+            .iter()
+            .filter(|s| s.query.contains(needle))
+            .map(|s| s.calls)
+            .sum();
+        if top.iter().any(|s| s.query.contains(needle)) {
+            found.insert(name.to_string(), calls);
+        } else {
+            missing.push(name.to_string());
+        }
+    }
+    if found.is_empty() {
+        return Err("the posting transaction's statements are not among the top 20".into());
+    }
+    let commands = commands
+        .filter(|n| *n > 0.0)
+        .ok_or("no command handled over the run")?;
+    let calls: i64 = found.values().sum();
+    Ok(WorkerRoundTrips {
+        per_command: calls as f64 / commands,
+        calls,
+        commands,
+        found,
+        missing,
+    })
+}
+
 /// The residual's label: what client time less server time holds. Never "connection wait"
 /// alone.
 pub const RESIDUAL_LABEL: &str = "client time less server time: the wait behind other \
@@ -178,8 +246,10 @@ pub struct Residual {
 /// The harness's accept latency against the api's `request`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Accept {
-    /// Client side, the whole run.
+    /// Client side, the answers within the window (the same population as `request`).
     pub harness_mean_ms: Option<f64>,
+    /// Client side, the whole run (for reference only).
+    pub harness_run_mean_ms: Option<f64>,
     pub harness: Value,
     /// Server side, every replica over the window.
     pub request_mean_ms: Option<f64>,
@@ -314,8 +384,9 @@ pub struct Drain {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WaitGroup {
     pub name: String,
-    /// Prometheus's `instance`, joined through the container's hostname.
-    pub instance: Option<String>,
+    /// Prometheus's `instance`s, joined through the container's hostname: every address it
+    /// had over the run (a restart may move it).
+    pub instances: Vec<String>,
     pub samples: u64,
     pub rows: Vec<WaitRow>,
 }
@@ -359,6 +430,8 @@ pub struct Report {
     pub summary: Vec<String>,
     pub checks: Vec<Check>,
     pub workers: Section<Vec<WorkerContainer>>,
+    /// The workers' round trips per command, beside the api's.
+    pub worker_round_trips: Section<WorkerRoundTrips>,
     pub api: Api,
     pub legs: Legs,
     pub drain: Drain,
@@ -424,7 +497,7 @@ fn ms_of(v: &Value) -> Option<i64> {
 
 /// The database waits by `application_name`, and each worker container's workers together
 /// (`worker-<host>`), each joined to its Prometheus instance through `hosts`.
-pub fn wait_groups(t: &WaitTotals, hosts: &BTreeMap<String, String>) -> Vec<WaitGroup> {
+pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
     type Key = (Option<String>, Option<String>, Option<String>);
     let mut by: BTreeMap<String, BTreeMap<Key, u64>> = BTreeMap::new();
     for c in &t.counts {
@@ -462,9 +535,10 @@ pub fn wait_groups(t: &WaitTotals, hosts: &BTreeMap<String, String>) -> Vec<Wait
                     .and_then(|r| r.rsplit_once('-'))
                     .map(|(h, _)| h.to_string()),
             };
-            let instance = host
-                .and_then(|h| hosts.get(&h).cloned())
-                .map(|a| format!("{a}:9100"));
+            let instances: Vec<String> = host
+                .and_then(|h| hosts.get(&h))
+                .map(|a| a.iter().map(|a| format!("{a}:9100")).collect())
+                .unwrap_or_default();
             let mut rows: Vec<WaitRow> = keys
                 .into_iter()
                 .map(|((state, wt, we), n)| WaitRow {
@@ -477,7 +551,7 @@ pub fn wait_groups(t: &WaitTotals, hosts: &BTreeMap<String, String>) -> Vec<Wait
             rows.sort_by(|a, b| b.share.total_cmp(&a.share));
             WaitGroup {
                 name,
-                instance,
+                instances,
                 samples: all,
                 rows,
             }
@@ -633,12 +707,14 @@ pub fn checks(r: &Report) -> Vec<Check> {
             format!("off by more than 1%: {}", bad.join("; "))
         },
     });
-    // quantiles: each one past the top bucket is marked
-    let clipped = clipped_quantiles(r);
+    // quantiles: each one past the top bucket is marked, and none above it is a plain value
+    let (clipped, unmarked) = quantile_audit(r);
     out.push(Check {
         name: "quantiles".into(),
-        ok: Some(true),
-        detail: if clipped.is_empty() {
+        ok: Some(unmarked.is_empty()),
+        detail: if !unmarked.is_empty() {
+            format!("past the top bucket, unmarked: {}", unmarked.join(", "))
+        } else if clipped.is_empty() {
             "no quantile past the top bucket".into()
         } else {
             format!(
@@ -651,40 +727,73 @@ pub fn checks(r: &Report) -> Vec<Check> {
     out
 }
 
-/// Every quantile of the report in the `+Inf` bucket, named.
-fn clipped_quantiles(r: &Report) -> Vec<String> {
-    let mut out = vec![];
-    let mut rows = |what: &str, rows: &[StageRow]| {
-        for row in rows {
-            for (q, v) in [("p50", row.p50_s), ("p99", row.p99_s)] {
-                if v.is_some_and(|v| v.clipped()) {
-                    out.push(format!("{what} {} {q}", row.stage));
+/// The top finite bucket of every `*_stage_seconds` histogram.
+fn top_bucket() -> f64 {
+    stages::STAGE_BUCKETS.last().copied().unwrap_or(3600.0)
+}
+
+/// Every reported quantile checked: those in the `+Inf` bucket (each must print as "> …"),
+/// and those unmarked (a plain value past the top bucket, or a marked one that does not print
+/// as above it).
+fn quantile_audit(r: &Report) -> (Vec<String>, Vec<String>) {
+    let mut clipped = vec![];
+    let mut unmarked = vec![];
+    let top = top_bucket();
+    for (what, row) in all_rows(r) {
+        for (q, v) in [("p50", row.p50_s), ("p99", row.p99_s)] {
+            let name = format!("{what} {} {q}", row.stage);
+            match v {
+                Some(Quantile::Above { .. }) => {
+                    if !quantile_text(v).starts_with("> ") {
+                        unmarked.push(name.clone());
+                    }
+                    clipped.push(name);
                 }
+                Some(Quantile::Value(x)) if x > top => unmarked.push(name),
+                _ => {}
             }
         }
-    };
+    }
+    (clipped, unmarked)
+}
+
+/// Every stage row of the report, named by where it is.
+fn all_rows(r: &Report) -> Vec<(String, &StageRow)> {
+    let mut out: Vec<(String, &StageRow)> = vec![];
+    fn push<'a>(out: &mut Vec<(String, &'a StageRow)>, what: String, rows: &'a [StageRow]) {
+        out.extend(rows.iter().map(|row| (what.clone(), row)));
+    }
     if let Some(cs) = r.workers.taken() {
         for c in cs {
             for w in &c.workers {
-                rows(&format!("worker {}", w.worker), &w.stages);
+                push(&mut out, format!("worker {}", w.worker), &w.stages);
                 if let Some(q) = &w.queue_wait {
-                    rows(&format!("worker {}", w.worker), std::slice::from_ref(q));
+                    push(
+                        &mut out,
+                        format!("worker {}", w.worker),
+                        std::slice::from_ref(q),
+                    );
                 }
             }
-            rows("inner", &c.inner);
+            push(&mut out, "inner".into(), &c.inner);
         }
     }
     if let Some(a) = r.api.stages.taken() {
-        rows("api", &a.all);
+        push(&mut out, "api".into(), &a.all);
+        for rep in &a.replicas {
+            push(&mut out, format!("api {}", rep.instance), &rep.stages);
+        }
     }
     if let Some(cs) = r.legs.consumers.taken() {
         for c in cs {
-            rows(&c.consumer, &c.legs);
+            push(&mut out, c.consumer.clone(), &c.legs);
         }
     }
-    if let Some(cs) = r.consumers.taken() {
-        for c in cs {
-            rows(&c.consumer, &c.stages);
+    for (when, s) in [("", &r.consumers), ("drain ", &r.drain.stages)] {
+        if let Some(cs) = s.taken() {
+            for c in cs {
+                push(&mut out, format!("{when}{}", c.consumer), &c.stages);
+            }
         }
     }
     out
@@ -855,7 +964,8 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         .and_then(|a| a.all.iter().find(|r| r.stage == "request"))
         .and_then(|r| r.mean_s)
         .map(|s| s * 1000.0);
-    let harness_mean_ms = measure.accept_mean_ms();
+    let harness_mean_ms = measure.accept_mean_ms_between(window.from_ms, window.to_ms);
+    let harness_run_mean_ms = measure.accept_mean_ms();
     let accept_p = results["figures"]["latency_ms"]["accept"].clone();
     let api_replicas = params.as_ref().map_or(1, |p| p.api_replicas);
     let spread_s = match api_stages.taken() {
@@ -889,6 +999,7 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         residual,
         accept: Accept {
             harness_mean_ms,
+            harness_run_mean_ms,
             harness: accept_p.clone(),
             request_mean_ms,
             minus_request_ms: harness_mean_ms.zip(request_mean_ms).map(|(h, r)| h - r),
@@ -904,8 +1015,11 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
             Section::Taken(api_active)
         },
         notes: vec![
-            "the harness's accept latency covers the whole run; the api's request covers the \
-             window"
+            "accept − request compares the harness's accepts answered within the window with \
+             the api's request over the same window"
+                .into(),
+            "the residual's client side covers the window and includes the clock statement; \
+             its server side (pg_stat_statements) covers the whole run and leaves the clock out"
                 .into(),
             "the clock statement's text is shared by the api, the workers and the sweep: its \
              server time cannot be split by role, so the api's client timings stand for it, and \
@@ -946,6 +1060,20 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         p => sections::consumers(p, span),
         "no consumer stages in the window"
     );
+    let worker_round_trips = if !taken(super::PG_STAT_STATEMENTS) {
+        Section::Off("pg_stat_statements was off".into())
+    } else {
+        match prom {
+            Some(p) => {
+                let run_span = Span::of(started, ended);
+                match sections::handles(p, run_span).await {
+                    Ok(n) => Section::of(worker_round_trips(&profiler.statements(), n)),
+                    Err(e) => Section::Off(e),
+                }
+            }
+            None => Section::Off(off("")),
+        }
+    };
     let readstore_over_run = match prom {
         Some(p) => listed(
             sections::readstore_over_run(p, started.div_euclid(1000), span.at_s.max(ended / 1000))
@@ -1057,6 +1185,7 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         summary: vec![],
         checks: vec![],
         workers,
+        worker_round_trips,
         api,
         legs: Legs {
             consumers: consumer_legs,
@@ -1080,7 +1209,7 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         flames,
         harness: Harness {
             accept: accept_p,
-            accept_mean_ms: harness_mean_ms,
+            accept_mean_ms: harness_run_mean_ms,
             max_queue_depth: depth.values().copied().max(),
         },
         notes,
@@ -1112,6 +1241,74 @@ pub fn write(dir: &Path, r: &Report, profiler: &Profiler) -> Vec<String> {
     if let Some(Ok(e)) = profiler.plans() {
         if !e.is_empty() {
             put("auto_explain.log", plans::to_log(&e).as_bytes());
+        }
+    }
+    errors
+}
+
+/// The longest a report's build may take (Prometheus's queries included) before the run
+/// ends with a report that says so.
+pub const BUILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// [`build`] on a task of its own, within `limit`: a panic or a timeout is an error (the
+/// run still ends, with [`write_failed`]'s report).
+pub async fn build_guarded(
+    prom: std::sync::Arc<dyn Prom>,
+    run: std::sync::Arc<Run>,
+    results: Value,
+    limit: std::time::Duration,
+) -> Result<Report, String> {
+    let task = tokio::spawn(async move {
+        build(
+            Sources {
+                prom: prom.as_ref(),
+            },
+            &run,
+            &results,
+        )
+        .await
+    });
+    let abort = task.abort_handle();
+    match tokio::time::timeout(limit, task).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(format!("the report's build failed: {e}")),
+        Err(_) => {
+            abort.abort();
+            Err(format!(
+                "the report's build took over {} s (Prometheus not answering?)",
+                limit.as_secs()
+            ))
+        }
+    }
+}
+
+/// [`write`], and if it panics (rendering), [`write_failed`].
+pub fn write_guarded(dir: &Path, r: &Report, profiler: &Profiler, results: &Value) -> Vec<String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(dir, r, profiler))) {
+        Ok(errors) => errors,
+        Err(_) => write_failed(dir, results, "writing the report panicked"),
+    }
+}
+
+/// A minimal report when the full one could not be built: the run, its state and why.
+pub fn write_failed(dir: &Path, results: &Value, why: &str) -> Vec<String> {
+    let json = serde_json::json!({
+        "run_id": results["run_id"],
+        "state": results["status"]["state"],
+        "error": results["error"],
+        "report_failed": why,
+    });
+    let md = format!(
+        "# Profile of run {}\n\nState: {}\n\n**The profile report could not be built:** \
+         {why}.\n",
+        results["run_id"].as_str().unwrap_or(""),
+        results["status"]["state"].as_str().unwrap_or("unknown")
+    );
+    let mut errors = vec![];
+    let pretty = serde_json::to_vec_pretty(&json).unwrap_or_default();
+    for (name, bytes) in [("profile.json", pretty), ("profile.md", md.into_bytes())] {
+        if let Err(e) = std::fs::write(dir.join(name), bytes) {
+            errors.push(format!("{name}: {e}"));
         }
     }
     errors
