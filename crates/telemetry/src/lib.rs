@@ -3,6 +3,9 @@
 //! run without a recorder and the counters do nothing. `ledger` and `intake` use the `metrics`
 //! facade alone; the consumer configs (archiver, gl, readstore, recon) call `addr_from`, so they
 //! depend on this crate.
+#[cfg(feature = "pprof")]
+pub mod pprof;
+
 use axum::Router;
 use axum::routing::get;
 use metrics_exporter_prometheus::{
@@ -72,6 +75,11 @@ pub fn install_on(
         }
     });
     let app = Router::new().route("/metrics", get(move || async move { handle.render() }));
+    // `PPROF=1` is read once, here; with the feature off the route does not exist.
+    #[cfg(feature = "pprof")]
+    let app = app.merge(pprof::router(
+        std::env::var("PPROF").is_ok_and(|v| v == "1"),
+    ));
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("metrics: {e}");

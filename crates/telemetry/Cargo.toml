@@ -6,7 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# `GET /debug/pprof/profile?seconds=N` (a CPU flame graph) on the metrics listener, served only
+# when `PPROF=1`. Off by default; the Dockerfile builds with it.
+pprof = ["dep:pprof"]
+
 [dependencies]
+pprof = { workspace = true, optional = true }
 metrics.workspace = true
 stages.workspace = true
 metrics-exporter-prometheus.workspace = true
@@ -16,3 +22,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
+tower.workspace = true

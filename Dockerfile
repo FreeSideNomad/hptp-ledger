@@ -25,6 +25,7 @@ COPY --from=engine Cargo.toml GUIDE.md /src/transaction-rules-0.2/
 COPY --from=engine src /src/transaction-rules-0.2/src
 COPY . /src/hptp-ledger
 WORKDIR /src/hptp-ledger
+# `--features telemetry/pprof` builds in the opt-in flame graph endpoint (served only with PPROF=1).
 # the registry and target directory are build caches: a source change rebuilds only the
 # workspace's own crates. COPY keeps the context's file times, which can be older than the
 # artifacts in the target cache: cargo would call the copied sources fresh and ship stale
@@ -34,7 +35,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/hptp-ledger/target \
     find crates harness /src/transaction-rules-0.2 \
          \( -name '*.rs' -o -name Cargo.toml -o -name build.rs \) -exec touch {} + \
-    && cargo build --release --locked --bins \
+    && cargo build --release --locked --bins --features telemetry/pprof \
     && roles="$(target/release/hptp help 2>&1)" \
     && svc="$(target/release/hptp-ledger nope 2>&1 || true)" \
     && for r in all migrate api worker sweep; do \
