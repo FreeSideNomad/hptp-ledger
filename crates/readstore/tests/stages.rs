@@ -1,8 +1,9 @@
-//! The read store's stage histograms, Mongo call counter, document sizes, events counter and
-//! event legs (profiling Task 6).
+//! The read store's stage histograms, MongoDB call counter, document sizes, events counter and
+//! event legs, on the batched path (profiling Task 6, re-applied to plan 12's batches).
 mod support;
 
 use ledger::commands::Kind;
+use readstore::handler::Outcome;
 use rust_decimal_macros::dec;
 use stages::EventStamps;
 use support::*;
@@ -21,7 +22,7 @@ fn count(text: &str, family: &str, labels: &[&str]) -> f64 {
 }
 
 #[tokio::test]
-async fn an_event_records_its_stages_mongo_calls_document_size_and_legs() {
+async fn a_batch_records_its_stages_mongo_calls_document_size_and_legs() {
     let (recorder, metrics) = telemetry::recorder(&[]);
     let _recording = ::metrics::set_default_local_recorder(&recorder);
     let mut env = start().await;
@@ -38,67 +39,82 @@ async fn an_event_records_its_stages_mongo_calls_document_size_and_legs() {
         handled_us: Some(before - 2_000),
         log_append_us: Some(before - 1_000),
     };
-    for e in &events {
-        let o = env
-            .handler
-            .handle_stamped(&a.to_string(), e, t0(), t0(), &stamps, stages::now_us())
-            .await
-            .unwrap();
-        assert_eq!(o, readstore::handler::Outcome::Applied);
-    }
-    // a message that is not an account's records an event but writes nothing and has no legs
-    env.handler
-        .handle_stamped(
-            "not-an-account",
-            b"{}",
-            t0(),
-            t0(),
-            &stamps,
-            stages::now_us(),
-        )
-        .await
-        .unwrap();
+    let mut msgs: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let mut m = msg(&a.to_string(), e, i);
+            m.stamps = stamps;
+            m.received_us = stages::now_us();
+            m
+        })
+        .collect();
+    // a message that is not an account's: the per-event path, counted, written nothing, no legs
+    let mut skipped = msg("not-an-account", b"{}", events.len());
+    skipped.stamps = stamps;
+    skipped.received_us = stages::now_us();
+    msgs.push(skipped);
+
+    let batch = env.handler.handle_batch(&msgs, t0()).await.unwrap();
+    assert_eq!(batch.handled, msgs.len());
+    assert_eq!(batch.outcomes.last(), Some(&Outcome::Skipped));
+    assert!(
+        batch.outcomes[..events.len()]
+            .iter()
+            .all(|o| *o == Outcome::Applied)
+    );
 
     let text = metrics.render();
     let stage = "hptp_readstore_stage_seconds";
     assert!(text.contains(&format!("{stage}_bucket{{")), "{text}");
-    // `event` and `events_total` count every message handled, the skipped one too (n + 1);
-    // `apply` once per event applied
-    assert_eq!(count(&text, stage, &["stage=\"event\""]), n + 1.0);
-    assert_eq!(count(&text, stage, &["stage=\"apply\""]), n);
+    // `load` and `apply` once per batch; `repair` once per message through `handle`
+    assert_eq!(count(&text, stage, &["stage=\"load\""]), 1.0, "{text}");
+    assert_eq!(count(&text, stage, &["stage=\"apply\""]), 1.0, "{text}");
+    assert_eq!(count(&text, stage, &["stage=\"repair\""]), 1.0, "{text}");
+    // `write` once per write command, by collection: the account written once, its postings
+    // in one command
+    assert_eq!(
+        count(
+            &text,
+            stage,
+            &["stage=\"write\"", "collection=\"accounts\""]
+        ),
+        1.0,
+        "{text}"
+    );
+    assert_eq!(
+        count(
+            &text,
+            stage,
+            &["stage=\"write\"", "collection=\"postings\""]
+        ),
+        1.0,
+        "{text}"
+    );
+    // the consumer's stages are not the handler's, and the per-event list is gone
+    for s in ["wait", "gather", "store_offset", "mongo", "event"] {
+        assert_eq!(
+            count(&text, stage, &[&format!("stage=\"{s}\"")]),
+            0.0,
+            "{s}"
+        );
+    }
+    // every message handled, the skipped one too
     assert_eq!(sum(&text, "hptp_readstore_events_total ", &[]), n + 1.0);
-    // `mongo` once per call, with its collection, and the counter equal to the calls
-    let calls = count(&text, stage, &["stage=\"mongo\""]);
-    assert!(calls >= 2.0 * n, "{calls} calls for {n} events");
-    assert_eq!(sum(&text, "hptp_readstore_mongo_calls_total ", &[]), calls);
-    assert!(
-        count(
-            &text,
-            stage,
-            &["stage=\"mongo\"", "collection=\"accounts\""]
-        ) >= 2.0 * n,
-        "{text}"
-    );
-    assert!(
-        count(
-            &text,
-            stage,
-            &["stage=\"mongo\"", "collection=\"postings\""]
-        ) >= 1.0,
-        "{text}"
-    );
+    // every round trip: at least the one `find` and the two write commands
+    let calls = sum(&text, "hptp_readstore_mongo_calls_total ", &[]);
+    assert!(calls >= 3.0, "{calls} calls");
     // the document's size, once per account write
     let bytes = "hptp_readstore_document_bytes";
-    assert!(text.contains(&format!("{bytes}_bucket{{")), "{text}");
     let writes = sum(
         &text,
         "hptp_readstore_writes_total{",
         &["collection=\"accounts\""],
     );
+    assert_eq!(writes, 1.0, "{text}");
     assert_eq!(sum(&text, &format!("{bytes}_count "), &[]), writes);
     assert!(sum(&text, &format!("{bytes}_sum "), &[]) > 0.0);
-    // the legs, once per durable event, after the write: `receive_to_durable` holds the
-    // event's MongoDB calls
+    // the legs, once per durable event, after the writes: `receive_to_durable` holds them
     let ev = "hptp_event_stage_seconds";
     for leg in [
         "queue_wait",
@@ -109,13 +125,13 @@ async fn an_event_records_its_stages_mongo_calls_document_size_and_legs() {
     ] {
         assert_eq!(count(&text, ev, &[&format!("stage=\"{leg}\"")]), n, "{leg}");
     }
-    let mongo_secs = sum(&text, &format!("{stage}_sum{{"), &["stage=\"mongo\""]);
+    let write_secs = sum(&text, &format!("{stage}_sum{{"), &["stage=\"write\""]);
     let durable = sum(
         &text,
         &format!("{ev}_sum{{"),
         &["stage=\"receive_to_durable\""],
     );
-    assert!(durable >= mongo_secs * 0.99, "{durable} < {mongo_secs}");
+    assert!(durable >= write_secs * 0.99, "{durable} < {write_secs}");
     assert!(
         telemetry::unexpected_label_values(&text).is_empty(),
         "{text}"

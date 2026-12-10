@@ -3,7 +3,7 @@
 //! committed by librdkafka every 5 s, on a rebalance, and synchronously on the way out; the
 //! rest is kept for the next batch.
 use crate::config::Config;
-use crate::handler::{Batch, Handler, Msg, is_repair};
+use crate::handler::{Batch, Handler, Msg, is_repair, stage};
 use crate::store;
 use completeness::REPAIR_RETRY;
 use jiff::Timestamp;
@@ -169,8 +169,9 @@ fn retry_is_due(
             || (gathered == Gathered::Nothing && since_retry >= IDLE_RETRY))
 }
 
-/// The parts of a Kafka message a batch needs, copied out of it.
-fn copy(m: &BorrowedMessage<'_>) -> Msg {
+/// The parts of a Kafka message a batch needs, copied out of it, with its stamps and the time
+/// it was received (`received_us`, microseconds since the epoch).
+fn copy(m: &BorrowedMessage<'_>, received_us: i64) -> Msg {
     let seen = m
         .timestamp()
         .to_millis()
@@ -182,6 +183,27 @@ fn copy(m: &BorrowedMessage<'_>) -> Msg {
         seen,
         partition: m.partition(),
         offset: m.offset(),
+        stamps: crate::stamps::stamps(m),
+        received_us,
+    }
+}
+
+/// The stages of one gather that ended at `end`: `wait` from its start (`began`) to its first
+/// record (`first`), when the batch had none carried over, and `gather` from the batch's first
+/// record (the start, when records were carried over) to the end. A gather that received no
+/// record and carried none over records nothing.
+fn gather_stages(
+    began: Instant,
+    first: Option<Instant>,
+    carried: bool,
+    end: Instant,
+) -> Vec<(&'static str, Duration)> {
+    if carried {
+        return vec![("gather", end - began)];
+    }
+    match first {
+        Some(at) => vec![("wait", at - began), ("gather", end - at)],
+        None => Vec::new(),
     }
 }
 
@@ -189,6 +211,23 @@ fn copy(m: &BorrowedMessage<'_>) -> Msg {
 /// `recv` is awaited at least once, with no wait when `pending` is already full, so that
 /// librdkafka is polled between batches however long they take; that gather is `Polled`.
 async fn gather(kafka: &StreamConsumer, pending: &mut Vec<Msg>, batch: usize) -> Gathered {
+    let began = Instant::now();
+    let carried = !pending.is_empty();
+    let mut first = None;
+    let got = gather_into(kafka, pending, batch, &mut first).await;
+    for (s, d) in gather_stages(began, first, carried, Instant::now()) {
+        stage(s, d);
+    }
+    got
+}
+
+/// [`gather`]'s loop; `first` is set to when the first record was received.
+async fn gather_into(
+    kafka: &StreamConsumer,
+    pending: &mut Vec<Msg>,
+    batch: usize,
+    first: &mut Option<Instant>,
+) -> Gathered {
     let start = tokio::time::Instant::now();
     let (deadline, mut got) = if pending.len() >= batch {
         (start, Gathered::Polled)
@@ -205,7 +244,9 @@ async fn gather(kafka: &StreamConsumer, pending: &mut Vec<Msg>, batch: usize) ->
                 return Gathered::Failed;
             }
             Ok(Ok(m)) => {
-                pending.push(copy(&m));
+                let received_us = stages::now_us();
+                first.get_or_insert_with(Instant::now);
+                pending.push(copy(&m, received_us));
                 if got == Gathered::Nothing {
                     got = Gathered::Some;
                 }
@@ -278,7 +319,12 @@ pub async fn run_with(
                 Ok(b) => b,
                 Err(e) => break Err(e.into()),
             };
-            if let Err(e) = store_offsets(&kafka, &config.topic, &msgs[..batch.handled]) {
+            let storing = Instant::now();
+            let stored = store_offsets(&kafka, &config.topic, &msgs[..batch.handled]);
+            if batch.handled > 0 {
+                stage("store_offset", storing.elapsed());
+            }
+            if let Err(e) = stored {
                 break Err(e.into());
             }
             let stop_now = after_batch(msgs, &batch);
@@ -311,8 +357,12 @@ pub async fn run_with(
                     }
                 }
             }
-            if let Err(e) = handler.retry_due(Timestamp::now()).await {
-                break Err(e.into());
+            let retrying = Instant::now();
+            match handler.retry_due(Timestamp::now()).await {
+                // a retry that repaired something is the per-event slow path's time too
+                Ok(done) if !done.is_empty() => stage("repair", retrying.elapsed()),
+                Ok(_) => {}
+                Err(e) => break Err(e.into()),
             }
             retried = Instant::now();
         }
@@ -377,6 +427,39 @@ mod tests {
             Gathered::Nothing,
             false
         ));
+    }
+
+    #[test]
+    fn a_gather_records_wait_to_the_first_record_and_gather_from_it_to_the_end() {
+        let began = Instant::now();
+        let first = began + Duration::from_millis(40);
+        let end = began + Duration::from_millis(100);
+        assert_eq!(
+            gather_stages(began, Some(first), false, end),
+            [
+                ("wait", Duration::from_millis(40)),
+                ("gather", Duration::from_millis(60))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gather_with_records_carried_over_has_no_wait() {
+        let began = Instant::now();
+        let end = began + Duration::from_millis(100);
+        let first = Some(began + Duration::from_millis(40));
+        for f in [None, first] {
+            assert_eq!(
+                gather_stages(began, f, true, end),
+                [("gather", Duration::from_millis(100))]
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_gather_records_nothing() {
+        let began = Instant::now();
+        assert!(gather_stages(began, None, false, began + GATHER).is_empty());
     }
 
     #[test]

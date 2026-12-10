@@ -69,10 +69,10 @@ pub async fn connect_as(url: &str, name: &str) -> Result<Client, Error> {
 /// This host's name in `application_name`s: `HOSTNAME` (a container's), else the system's
 /// host name; `unknown` if neither is known.
 pub fn host() -> String {
-    if let Ok(h) = std::env::var("HOSTNAME") {
-        if !h.is_empty() {
-            return h;
-        }
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.is_empty()
+    {
+        return h;
     }
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; on success it holds a NUL-terminated name
@@ -80,10 +80,10 @@ pub fn host() -> String {
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
     if rc == 0 {
         let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        if let Ok(h) = std::str::from_utf8(&buf[..len]) {
-            if !h.is_empty() {
-                return h.to_string();
-            }
+        if let Ok(h) = std::str::from_utf8(&buf[..len])
+            && !h.is_empty()
+        {
+            return h.to_string();
         }
     }
     "unknown".into()

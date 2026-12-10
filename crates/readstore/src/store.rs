@@ -12,7 +12,8 @@ use mongodb::{Collection, Database, IndexModel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::time::Duration;
+use std::future::IntoFuture;
+use std::time::{Duration, Instant};
 
 /// Children expire 7 years (with two leap days) after their booking date.
 pub const RETENTION: Duration = Duration::from_secs(2557 * 86_400);
@@ -183,6 +184,19 @@ pub enum Child {
     History(Document),
 }
 
+/// Run one MongoDB round trip: one more in `hptp_readstore_mongo_calls_total`.
+async fn call<T>(f: impl IntoFuture<Output = T>) -> T {
+    metrics::counter!("hptp_readstore_mongo_calls_total").increment(1);
+    f.into_future().await
+}
+
+/// Record `d` under stage `write`, with its `collection`: one MongoDB write command of the
+/// batched path (the per-event path's writes are inside `repair`).
+pub(crate) fn record_write(collection: &'static str, d: Duration) {
+    metrics::histogram!(stages::READSTORE_STAGE, "stage" => "write", "collection" => collection)
+        .record(d.as_secs_f64());
+}
+
 /// The most statements in one `update` command.
 const STATEMENTS: usize = 1_000;
 
@@ -303,7 +317,7 @@ impl ReadStore {
     }
 
     pub async fn account(&self, id: i64) -> Result<Option<AccountDoc>, Error> {
-        Ok(self.accounts.find_one(doc! { "_id": id }).await?)
+        Ok(call(self.accounts.find_one(doc! { "_id": id })).await?)
     }
 
     /// The stored accounts among `ids`, in one `find`.
@@ -311,15 +325,18 @@ impl ReadStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut cursor = self
-            .accounts
-            .find(doc! { "_id": { "$in": ids.to_vec() } })
-            .await?;
-        let mut out = Vec::new();
-        while cursor.advance().await? {
-            out.push(cursor.deserialize_current()?);
-        }
-        Ok(out)
+        call(async {
+            let mut cursor = self
+                .accounts
+                .find(doc! { "_id": { "$in": ids.to_vec() } })
+                .await?;
+            let mut out = Vec::new();
+            while cursor.advance().await? {
+                out.push(cursor.deserialize_current()?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Write `doc` with `rev = rev_read + 1` if the stored account still has `rev_read` (0: not
@@ -327,15 +344,21 @@ impl ReadStore {
     pub async fn commit(&self, doc: &AccountDoc, rev_read: i64) -> Result<(), Error> {
         let mut new = doc.clone();
         new.rev = rev_read + 1;
-        let r = self
-            .accounts
-            .replace_one(doc! { "_id": doc.id, "rev": rev_read }, &new)
-            .upsert(rev_read == 0)
-            .await;
+        let r = call(
+            self.accounts
+                .replace_one(doc! { "_id": doc.id, "rev": rev_read }, &new)
+                .upsert(rev_read == 0),
+        )
+        .await;
         match r {
             Ok(r) if r.matched_count == 1 || r.upserted_id.is_some() => {
                 metrics::counter!("hptp_readstore_writes_total", "collection" => "accounts")
                     .increment(1);
+                // the size of the document written, for the growth of the records
+                if let Ok(bytes) = bson::to_vec(&new) {
+                    metrics::histogram!(stages::READSTORE_DOCUMENT_BYTES)
+                        .record(bytes.len() as f64);
+                }
                 Ok(())
             }
             Ok(_) => Err(Error::Conflict),
@@ -346,10 +369,12 @@ impl ReadStore {
 
     async fn upsert(&self, collection: &'static str, d: Document) -> Result<(), Error> {
         let id = d.get("_id").cloned().unwrap_or(Bson::Null);
-        self.child(collection)
-            .replace_one(doc! { "_id": id }, d)
-            .upsert(true)
-            .await?;
+        call(
+            self.child(collection)
+                .replace_one(doc! { "_id": id }, d)
+                .upsert(true),
+        )
+        .await?;
         metrics::counter!("hptp_readstore_writes_total", "collection" => collection).increment(1);
         Ok(())
     }
@@ -385,11 +410,14 @@ impl ReadStore {
                         Bson::Document(doc! { "q": { "_id": id }, "u": d.clone(), "upsert": true })
                     })
                     .collect::<Vec<_>>();
-                let reply = self
-                    .db
-                    .run_command(doc! { "update": name, "updates": updates, "ordered": true })
-                    .await?;
-                check_update(name, chunk.len(), &reply)?;
+                let started = Instant::now();
+                let reply = call(
+                    self.db
+                        .run_command(doc! { "update": name, "updates": updates, "ordered": true }),
+                )
+                .await;
+                record_write(name, started.elapsed());
+                check_update(name, chunk.len(), &reply?)?;
                 metrics::counter!("hptp_readstore_writes_total", "collection" => name)
                     .increment(chunk.len() as u64);
             }
@@ -414,7 +442,7 @@ impl ReadStore {
     /// Delete every child of the account.
     pub async fn delete_children(&self, id: i64) -> Result<(), Error> {
         for c in CHILDREN {
-            self.child(c).delete_many(doc! { "account_id": id }).await?;
+            call(self.child(c).delete_many(doc! { "account_id": id })).await?;
         }
         Ok(())
     }
@@ -422,30 +450,36 @@ impl ReadStore {
     /// Delete the account's postings booked on or after `from`: a repair's snapshot replaces
     /// them (contract 4).
     pub async fn delete_postings_from(&self, id: i64, from: Date) -> Result<(), Error> {
-        self.child("postings")
-            .delete_many(doc! { "account_id": id, "booking_date": { "$gte": from.to_string() } })
-            .await?;
+        call(
+            self.child("postings").delete_many(
+                doc! { "account_id": id, "booking_date": { "$gte": from.to_string() } },
+            ),
+        )
+        .await?;
         Ok(())
     }
 
     /// Delete the account and every child of it.
     pub async fn delete_account(&self, id: i64) -> Result<(), Error> {
         self.delete_children(id).await?;
-        self.accounts.delete_one(doc! { "_id": id }).await?;
+        call(self.accounts.delete_one(doc! { "_id": id })).await?;
         Ok(())
     }
 
     async fn all(&self, c: &str, id: i64, by: &str) -> Result<Vec<Document>, Error> {
-        let mut cursor = self
-            .child(c)
-            .find(doc! { "account_id": id })
-            .sort(doc! { by: 1 })
-            .await?;
-        let mut out = Vec::new();
-        while cursor.advance().await? {
-            out.push(cursor.deserialize_current()?);
-        }
-        Ok(out)
+        call(async {
+            let mut cursor = self
+                .child(c)
+                .find(doc! { "account_id": id })
+                .sort(doc! { by: 1 })
+                .await?;
+            let mut out = Vec::new();
+            while cursor.advance().await? {
+                out.push(cursor.deserialize_current()?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// The account's postings, in sequence order.
@@ -465,15 +499,18 @@ impl ReadStore {
 
     /// Every diverged account, by the `diverged` index.
     pub async fn diverged(&self) -> Result<Vec<AccountDoc>, Error> {
-        let mut cursor = self
-            .accounts
-            .find(doc! { "progress.diverged": { "$type": "object" } })
-            .sort(doc! { "_id": 1 })
-            .await?;
-        let mut out = Vec::new();
-        while cursor.advance().await? {
-            out.push(cursor.deserialize_current()?);
-        }
-        Ok(out)
+        call(async {
+            let mut cursor = self
+                .accounts
+                .find(doc! { "progress.diverged": { "$type": "object" } })
+                .sort(doc! { "_id": 1 })
+                .await?;
+            let mut out = Vec::new();
+            while cursor.advance().await? {
+                out.push(cursor.deserialize_current()?);
+            }
+            Ok(out)
+        })
+        .await
     }
 }

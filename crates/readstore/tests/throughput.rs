@@ -122,6 +122,8 @@ async fn handle_and_store_rate() {
                 seen,
                 partition: 0,
                 offset,
+                stamps: stages::EventStamps::default(),
+                received_us: 0,
             });
             offset += 1;
             // full batches as they fill; at a window's end, the rest too

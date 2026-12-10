@@ -141,6 +141,8 @@ pub fn msg(key: &str, value: &[u8], offset: usize) -> Msg {
         seen: t0(),
         partition: 0,
         offset: offset as i64,
+        stamps: stages::EventStamps::default(),
+        received_us: 0,
     }
 }
 

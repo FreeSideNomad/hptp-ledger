@@ -10,15 +10,59 @@ use ledger::LedgerError;
 use ledger::repair::AccountSnapshot;
 use mongodb::bson::{Document, doc};
 use rust_decimal::Decimal;
+use stages::EventStamps;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_postgres::Client;
 use transaction_rules::AccountType;
 
 /// The first day a whole-history read asks for: PostgreSQL rejects `Date::MIN`.
 pub const EARLIEST: Date = jiff::civil::date(1, 1, 1);
+
+/// The `application_name` of the read store's connection to the ledger (the profiling spec's
+/// list).
+pub const APPLICATION_NAME: &str = "readstore";
+
+/// The settings of the repair connection to `url`: named [`APPLICATION_NAME`], with a
+/// connect timeout, keepalives and a statement timeout.
+pub fn connection(url: &str) -> Result<tokio_postgres::Config, tokio_postgres::Error> {
+    let mut config: tokio_postgres::Config = url.parse()?;
+    config
+        .application_name(APPLICATION_NAME)
+        .connect_timeout(Duration::from_secs(5))
+        .keepalives(true)
+        .keepalives_idle(Duration::from_secs(30))
+        .options("-c statement_timeout=10000");
+    Ok(config)
+}
+
+/// Record `d` under `stage` in `hptp_readstore_stage_seconds`.
+pub(crate) fn stage(stage: &'static str, d: Duration) {
+    stages::record(stages::READSTORE_STAGE, stage, d);
+}
+
+/// Whether an event handled with outcome `o` is durable in the store, so that its legs are
+/// recorded: its effect written (applied, a duplicate's progress, or a repair).
+fn legs_due(o: Outcome) -> bool {
+    matches!(
+        o,
+        Outcome::Applied | Outcome::Duplicate | Outcome::Repaired { .. }
+    )
+}
+
+/// What a batch handled, once its writes are durable at `durable_us`: every message of
+/// `msgs[..outcomes.len()]` in `hptp_readstore_events_total` (a skipped one too), and the five
+/// legs of each one whose outcome is durable.
+fn record_handled(msgs: &[Msg], outcomes: &[Outcome], durable_us: i64) {
+    for (m, o) in msgs.iter().zip(outcomes) {
+        if legs_due(*o) {
+            stages::record_durable(&m.stamps, m.received_us, durable_us);
+        }
+    }
+    metrics::counter!("hptp_readstore_events_total").increment(outcomes.len() as u64);
+}
 
 /// A pass that conflicts this many times in a row stops the process.
 const PASSES: u32 = 3;
@@ -52,6 +96,10 @@ pub struct Msg {
     pub seen: Timestamp,
     pub partition: i32,
     pub offset: i64,
+    /// The event's stamps, kept until its batch is durable.
+    pub stamps: EventStamps,
+    /// When the consumer received the message, in microseconds since the epoch.
+    pub received_us: i64,
 }
 
 /// What [`Handler::handle_batch`] did: it handled `msgs[..handled]`, and `outcomes[i]` is what
@@ -572,12 +620,7 @@ impl Handler {
     /// One read of the account, connecting first if needed.
     async fn read(&mut self, id: i64, from: Date) -> Result<Option<AccountSnapshot>, LedgerError> {
         if self.ledger.is_none() {
-            let mut config: tokio_postgres::Config = self.repair_url.parse()?;
-            config
-                .connect_timeout(Duration::from_secs(5))
-                .keepalives(true)
-                .keepalives_idle(Duration::from_secs(30))
-                .options("-c statement_timeout=10000");
+            let config = connection(&self.repair_url)?;
             self.ledger = Some(ledger::db::connect_with(&config).await?);
         }
         let client = self.ledger.as_mut().expect("connected");
@@ -607,29 +650,42 @@ impl Handler {
     /// A conflict redo at the end of the batch does not count the repairs it makes, so it may add
     /// repairs beyond the two that stop the call. That happens only when another writer moved
     /// the account, as on a rebalance.
+    ///
+    /// Stages: `load` (the account reads, once per batch), `apply` (the in-memory steps, once
+    /// per batch that made one), `write` (each write command, in `write` and
+    /// `ReadStore::put_children`) and `repair` (each call of `handle`). Once the batch's writes
+    /// are done, its handled messages are counted and the durable ones' legs recorded.
     pub async fn handle_batch(&mut self, msgs: &[Msg], now: Timestamp) -> Result<Batch, Error> {
+        let loading = Instant::now();
         let mut held = self.load(msgs).await?;
+        let mut load = loading.elapsed();
+        let mut apply: Option<Duration> = None;
         let mut outcomes = Vec::with_capacity(msgs.len());
         let mut repairs = 0;
         let mut handled = msgs.len();
         for (i, m) in msgs.iter().enumerate() {
             let Ok(account) = m.key.parse::<i64>() else {
                 // nothing of any account to flush
-                outcomes.push(self.handle(&m.key, &m.value, m.seen, now).await?);
+                outcomes.push(self.slow(m, now).await?);
                 continue;
             };
             let h = match held.entry(account) {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => {
+                    let loading = Instant::now();
                     let doc = self
                         .store
                         .account(account)
                         .await?
                         .unwrap_or_else(|| AccountDoc::new(account));
+                    load += loading.elapsed();
                     v.insert(Held::new(doc))
                 }
             };
-            if let Some(o) = self.step(h, i, m, now).await? {
+            let stepping = Instant::now();
+            let stepped = self.step(h, i, m, now).await?;
+            *apply.get_or_insert_default() += stepping.elapsed();
+            if let Some(o) = stepped {
                 outcomes.push(o);
                 continue;
             }
@@ -645,7 +701,7 @@ impl Handler {
                 handled = i;
                 break;
             }
-            let o = self.handle(&m.key, &m.value, m.seen, now).await?;
+            let o = self.slow(m, now).await?;
             repairs += u32::from(is_repair(o));
             outcomes.push(o);
             if repairs >= BATCH_REPAIRS {
@@ -665,7 +721,20 @@ impl Handler {
         for h in held.values_mut() {
             self.write(h, msgs, &mut outcomes, now).await?;
         }
+        stage("load", load);
+        if let Some(d) = apply {
+            stage("apply", d);
+        }
+        record_handled(msgs, &outcomes, stages::now_us());
         Ok(Batch { handled, outcomes })
+    }
+
+    /// `m` through the per-event path, [`Handler::handle`], its time under stage `repair`.
+    async fn slow(&mut self, m: &Msg, now: Timestamp) -> Result<Outcome, Error> {
+        let started = Instant::now();
+        let o = self.handle(&m.key, &m.value, m.seen, now).await;
+        stage("repair", started.elapsed());
+        o
     }
 
     /// The batch's accounts, in one `find`; an account not stored yet is new, at `rev` 0.
@@ -746,7 +815,10 @@ impl Handler {
         if h.since.is_empty() {
             return Ok(0);
         }
-        match self.store.commit(&h.doc, h.rev_read).await {
+        let started = Instant::now();
+        let committed = self.store.commit(&h.doc, h.rev_read).await;
+        store::record_write("accounts", started.elapsed());
+        match committed {
             Ok(()) => {
                 h.rev_read += 1;
                 h.doc.rev = h.rev_read;
@@ -766,8 +838,7 @@ impl Handler {
                 h.children.clear();
                 let mut repairs = 0;
                 for j in std::mem::take(&mut h.since) {
-                    let m = &msgs[j];
-                    let o = self.handle(&m.key, &m.value, m.seen, now).await?;
+                    let o = self.slow(&msgs[j], now).await?;
                     repairs += u32::from(is_repair(o));
                     outcomes[j] = o;
                 }
@@ -808,5 +879,82 @@ impl Handler {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(offset: i64, stamps: EventStamps) -> Msg {
+        Msg {
+            key: "1".into(),
+            value: Vec::new(),
+            seen: Timestamp::UNIX_EPOCH,
+            partition: 0,
+            offset,
+            stamps,
+            received_us: 1_000_000,
+        }
+    }
+
+    fn count(text: &str, prefix: &str) -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with(prefix))
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+            .sum()
+    }
+
+    #[test]
+    fn only_a_durable_outcome_records_legs() {
+        assert!(legs_due(Outcome::Applied));
+        assert!(legs_due(Outcome::Duplicate));
+        assert!(legs_due(Outcome::Repaired { reads: 1 }));
+        assert!(!legs_due(Outcome::Dropped));
+        assert!(!legs_due(Outcome::Failed { reads: 0 }));
+        assert!(!legs_due(Outcome::Failed { reads: 2 }));
+        assert!(!legs_due(Outcome::Skipped));
+    }
+
+    #[test]
+    fn a_batch_counts_every_handled_message_and_the_legs_of_the_durable_ones() {
+        let (recorder, metrics) = telemetry::recorder(&[]);
+        let stamped = EventStamps {
+            accepted_us: Some(997_000),
+            handled_us: Some(998_000),
+            log_append_us: Some(999_000),
+        };
+        // the fourth message was not handled (the batch stopped): no outcome, not counted
+        let msgs = [
+            msg(0, stamped),
+            msg(1, stamped),
+            msg(2, EventStamps::default()),
+            msg(3, stamped),
+        ];
+        let outcomes = [Outcome::Applied, Outcome::Skipped, Outcome::Duplicate];
+        ::metrics::with_local_recorder(&recorder, || record_handled(&msgs, &outcomes, 1_002_000));
+        let text = metrics.render();
+        assert_eq!(count(&text, "hptp_readstore_events_total "), 3.0, "{text}");
+        let ev = "hptp_event_stage_seconds";
+        // one durable message with stamps: the skipped one is not durable, the unstamped one
+        // has no legs
+        for leg in [
+            "queue_wait",
+            "ledger_to_kafka",
+            "kafka_to_consumer",
+            "receive_to_durable",
+            "accept_to_applied",
+        ] {
+            let c = count(&text, &format!("{ev}_count{{stage=\"{leg}\"}}"));
+            assert_eq!(c, 1.0, "{leg}: {text}");
+        }
+        assert_eq!(
+            count(&text, &format!("{ev}_sum{{stage=\"receive_to_durable\"}}")),
+            0.002
+        );
+        assert!(
+            telemetry::unexpected_label_values(&text).is_empty(),
+            "{text}"
+        );
     }
 }

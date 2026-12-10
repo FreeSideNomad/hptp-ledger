@@ -47,9 +47,7 @@ pub const STAGES: &[&str] = &[
     "apply",
     "store",
     "write_days",
-    // read store (`apply`, `write` above)
-    "mongo",
-    "event",
+    // read store (`wait`, `gather`, `apply`, `write` above)
     "load",
     "repair",
     "store_offset",
