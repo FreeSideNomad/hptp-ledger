@@ -335,6 +335,28 @@ pub async fn ranges(
         .collect())
 }
 
+/// A Prometheus not asked: every query fails with `why` (the report's fallback, when its
+/// build with Prometheus failed or ran out of time).
+pub struct Unavailable(pub String);
+
+impl Prom for Unavailable {
+    fn instant<'a>(&'a self, _: &'a str, _: i64) -> BoxFuture<'a, Result<Value, String>> {
+        let why = self.0.clone();
+        Box::pin(async move { Err(why) })
+    }
+
+    fn range<'a>(
+        &'a self,
+        _: &'a str,
+        _: i64,
+        _: i64,
+        _: i64,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        let why = self.0.clone();
+        Box::pin(async move { Err(why) })
+    }
+}
+
 /// Canned answers for tests: each query is answered by the first fixture whose needle it
 /// contains (instant and range kept apart); a query no needle matches gets an empty result.
 #[derive(Default)]

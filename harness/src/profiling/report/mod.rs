@@ -134,71 +134,96 @@ pub const API_STATEMENTS: [(&str, &str); 3] = [
     ),
 ];
 
-/// The posting transaction's own statements (`ledger::store`), by a part of their text. The
-/// clock, `BEGIN` and `COMMIT` are left out: their texts are shared with other roles.
-pub const POSTING_STATEMENTS: [(&str, &str); 9] = [
+/// The posting transaction's statements that only the workers run (`ledger::store`), by a
+/// part of their text.
+pub const WORKER_ONLY_STATEMENTS: [(&str, &str); 4] = [
     ("lock_command", "pg_advisory_xact_lock(hashtextextended"),
     (
         "outcome_lookup",
         "SELECT command, outcome FROM command_outcome",
     ),
+    ("history", "FROM ledger_entry WHERE account_id"),
+    ("record_outcome", "INSERT INTO command_outcome"),
+];
+
+/// The posting transaction's statements the sweep's catch-up also runs (`ledger::catch_up`:
+/// `lock_account`, `dayend::book`'s `insert_ledger`, `update_account`, `insert_outbox` and its
+/// delete). `pg_stat_statements` cannot split them by role. The clock, `BEGIN` and `COMMIT`
+/// are left out of both lists: other roles share those texts too.
+pub const SHARED_STATEMENTS: [(&str, &str); 5] = [
     (
         "lock_account",
         "SELECT a.transit_id, t.time_zone, a.product",
     ),
-    ("history", "FROM ledger_entry WHERE account_id"),
     ("insert_ledger", "INSERT INTO ledger_entry"),
     ("update_account", "UPDATE account SET open_day"),
     ("insert_outbox", "INSERT INTO outbox"),
     ("delete_outbox", "DELETE FROM outbox WHERE id = ANY"),
-    ("record_outcome", "INSERT INTO command_outcome"),
 ];
 
-/// The workers' round trips per command: the posting transaction's statements' calls
-/// (`pg_stat_statements`, the whole run) over the commands handled over the same run.
+/// Some statements' calls over the run, by name, and those not among the top statements.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkerRoundTrips {
-    pub per_command: f64,
+pub struct Calls {
+    pub per_command: Option<f64>,
     pub calls: i64,
-    pub commands: f64,
-    /// Each posting statement found among the top statements, and its calls.
     pub found: BTreeMap<String, i64>,
-    /// Those not among the top statements (not counted: the figure is a lower bound then).
+    /// Not among the top statements, so not counted (the figure is a lower bound then).
     pub missing: Vec<String>,
 }
 
-/// [`WorkerRoundTrips`] from the top statements and the commands handled.
+/// The workers' round trips per command (`pg_stat_statements` over the run, the commands
+/// handled over the same run). `workers` counts the statements only workers run: the round
+/// trips per command. `with_sweep` counts those the sweep's catch-up also runs, as they are
+/// (nothing is subtracted), beside the sweep's own rolls and passes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerRoundTrips {
+    pub commands: f64,
+    pub workers: Calls,
+    pub with_sweep: Calls,
+    pub sweep_rolls: Option<f64>,
+    pub sweep_catch_ups: Option<f64>,
+}
+
+fn calls_of(top: &[db::Statement], list: &[(&str, &str)], commands: f64) -> Calls {
+    let mut found = BTreeMap::new();
+    let mut missing = vec![];
+    for (name, needle) in list {
+        let hits: Vec<&db::Statement> = top.iter().filter(|s| s.query.contains(needle)).collect();
+        if hits.is_empty() {
+            missing.push(name.to_string());
+        } else {
+            found.insert(name.to_string(), hits.iter().map(|s| s.calls).sum());
+        }
+    }
+    let calls: i64 = found.values().sum();
+    Calls {
+        per_command: (!found.is_empty()).then(|| calls as f64 / commands),
+        calls,
+        found,
+        missing,
+    }
+}
+
+/// [`WorkerRoundTrips`] from the top statements, the commands handled and the sweep's counts.
 pub fn worker_round_trips(
     top: &[db::Statement],
     commands: Option<f64>,
+    sweep: (Option<f64>, Option<f64>),
 ) -> Result<WorkerRoundTrips, String> {
-    let mut found = BTreeMap::new();
-    let mut missing = vec![];
-    for (name, needle) in POSTING_STATEMENTS {
-        let calls: i64 = top
-            .iter()
-            .filter(|s| s.query.contains(needle))
-            .map(|s| s.calls)
-            .sum();
-        if top.iter().any(|s| s.query.contains(needle)) {
-            found.insert(name.to_string(), calls);
-        } else {
-            missing.push(name.to_string());
-        }
-    }
-    if found.is_empty() {
-        return Err("the posting transaction's statements are not among the top 20".into());
-    }
     let commands = commands
         .filter(|n| *n > 0.0)
         .ok_or("no command handled over the run")?;
-    let calls: i64 = found.values().sum();
+    let workers = calls_of(top, &WORKER_ONLY_STATEMENTS, commands);
+    let with_sweep = calls_of(top, &SHARED_STATEMENTS, commands);
+    if workers.found.is_empty() && with_sweep.found.is_empty() {
+        return Err("the posting transaction's statements are not among the top 20".into());
+    }
     Ok(WorkerRoundTrips {
-        per_command: calls as f64 / commands,
-        calls,
         commands,
-        found,
-        missing,
+        workers,
+        with_sweep,
+        sweep_rolls: sweep.0,
+        sweep_catch_ups: sweep.1,
     })
 }
 
@@ -420,6 +445,9 @@ pub struct Harness {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub run_id: String,
+    /// Why the full build failed, when this is the fallback without Prometheus.
+    #[serde(default)]
+    pub build_failed: Option<String>,
     pub state: Value,
     pub error: Value,
     pub window: WindowInfo,
@@ -1066,8 +1094,12 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         match prom {
             Some(p) => {
                 let run_span = Span::of(started, ended);
-                match sections::handles(p, run_span).await {
-                    Ok(n) => Section::of(worker_round_trips(&profiler.statements(), n)),
+                match sections::run_counts(p, run_span).await {
+                    Ok((n, rolls, passes)) => Section::of(worker_round_trips(
+                        &profiler.statements(),
+                        n,
+                        (rolls, passes),
+                    )),
                     Err(e) => Section::Off(e),
                 }
             }
@@ -1172,6 +1204,7 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
     };
     let mut r = Report {
         run_id: results["run_id"].as_str().unwrap_or_default().to_string(),
+        build_failed: None,
         state: results["status"]["state"].clone(),
         error: results["error"].clone(),
         prometheus: PromInfo {
@@ -1281,6 +1314,38 @@ pub async fn build_guarded(
         }
     }
 }
+
+/// The report within `limit`; if that build panics or runs out of time, the report again
+/// without Prometheus (its database, harness and observer parts, built from what the run
+/// holds) saying why. `Err` only when that fails too.
+pub async fn build_with_fallback(
+    prom: std::sync::Arc<dyn Prom>,
+    run: std::sync::Arc<Run>,
+    results: Value,
+    limit: std::time::Duration,
+) -> Result<Report, String> {
+    let why = match build_guarded(prom, run.clone(), results.clone(), limit).await {
+        Ok(r) => return Ok(r),
+        Err(why) => why,
+    };
+    let off = std::sync::Arc::new(super::prom::Unavailable(format!("not asked: {why}")));
+    match build_guarded(off, run, results, FALLBACK_LIMIT).await {
+        Ok(mut r) => {
+            r.notes.insert(
+                0,
+                format!(
+                    "the full report could not be built ({why}): this one leaves out Prometheus"
+                ),
+            );
+            r.build_failed = Some(why);
+            Ok(r)
+        }
+        Err(again) => Err(format!("{why}; without Prometheus too: {again}")),
+    }
+}
+
+/// The fallback's own limit: it asks nothing over the network.
+pub const FALLBACK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// [`write`], and if it panics (rendering), [`write_failed`].
 pub fn write_guarded(dir: &Path, r: &Report, profiler: &Profiler, results: &Value) -> Vec<String> {

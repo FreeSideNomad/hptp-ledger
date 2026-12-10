@@ -66,6 +66,14 @@ fn canned() -> Canned {
             "hptp_worker_stage_seconds_count{stage=\"handle\"}",
             "handles.json",
         ),
+        (
+            "hptp_sweep_stage_seconds_count{stage=\"roll\"}",
+            "sweep_rolls.json",
+        ),
+        (
+            "hptp_sweep_stage_seconds_count{stage=\"catch_up\"}",
+            "sweep_catch_ups.json",
+        ),
     ];
     let range = [
         (
@@ -632,18 +640,37 @@ async fn the_files_are_written_with_the_flames_and_plans() {
 async fn the_workers_round_trips_per_command_from_the_top_statements() {
     let r = report().await;
     let w = r.worker_round_trips.taken().expect("worker round trips");
-    // lock, outcome, ledger, account, outbox: 5 × 1000 calls over 1000 handled commands
-    assert_eq!(w.calls, 5000);
     assert!(close(w.commands, 1000.0));
-    assert!(close(w.per_command, 5.0));
-    assert!(w.missing.contains(&"lock_account".to_string()));
-    // the api's lookups and BEGIN are not the posting transaction's
-    assert!(!w.found.contains_key("outcome_lookup") || w.found["outcome_lookup"] == 1000);
+    // workers only: the lock and the outcome lookup, 2 × 1000 calls over 1000 commands
+    assert_eq!(w.workers.calls, 2000);
+    assert!(close(w.workers.per_command.unwrap(), 2.0));
+    assert!(w.workers.missing.contains(&"record_outcome".to_string()));
+    // workers + sweep: the ledger, account and outbox writes, the sweep's calls included
+    assert_eq!(w.with_sweep.calls, 3000);
+    assert!(close(w.with_sweep.per_command.unwrap(), 3.0));
+    assert!(w.with_sweep.missing.contains(&"lock_account".to_string()));
+    assert_eq!(
+        (w.sweep_rolls, w.sweep_catch_ups),
+        (Some(200.0), Some(10.0))
+    );
+    // the api's lookups and BEGIN are in neither
+    assert!(!w.workers.found.contains_key("lock_account"));
     let md = markdown::render(&r);
-    assert!(md.contains("api 9.50 per submission; workers 5.00"), "{md}");
-    // none found: not known
-    assert!(worker_round_trips(&top20()[..3], Some(1000.0)).is_err());
-    assert!(worker_round_trips(&top20(), Some(0.0)).is_err());
+    assert!(
+        md.contains("api 9.50 per submission; workers only 2.00"),
+        "{md}"
+    );
+    assert!(
+        md.contains(
+            "workers + sweep (statements the sweep's catch-up also runs, nothing \
+             subtracted) 3.00"
+        ),
+        "{md}"
+    );
+    assert!(md.contains("the sweep's 200 rolls in 10 passes"), "{md}");
+    // none found, or no command: not known
+    assert!(worker_round_trips(&top20()[..3], Some(1000.0), (None, None)).is_err());
+    assert!(worker_round_trips(&top20(), Some(0.0), (None, None)).is_err());
 }
 
 #[tokio::test]
@@ -736,4 +763,41 @@ async fn a_build_that_hangs_or_panics_still_ends_with_a_report_saying_so() {
     let md = std::fs::read_to_string(dir.join("profile.md")).unwrap();
     assert!(md.contains("could not be built"), "{md}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_fallback_keeps_the_database_harness_and_observer_parts() {
+    let r = build_with_fallback(
+        std::sync::Arc::new(Stuck(false)),
+        std::sync::Arc::new(run()),
+        results("passed", Value::Null),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert!(r.build_failed.as_ref().unwrap().contains("took over"));
+    assert!(!r.prometheus.on);
+    assert!(r.workers.taken().is_none());
+    assert!(r.db_waits.taken().is_some());
+    assert!(r.statements.taken().is_some());
+    assert!(r.slow_plans.taken().is_some());
+    assert!(r.containers.taken().is_some());
+    assert!(r.legs.observer.taken().is_some());
+    assert!(r.harness.accept_mean_ms.is_some());
+    let md = markdown::render(&r);
+    assert!(
+        md.contains("**The full report could not be built**"),
+        "{md}"
+    );
+    // a build that panics falls back the same way
+    let r = build_with_fallback(
+        std::sync::Arc::new(Stuck(true)),
+        std::sync::Arc::new(run()),
+        results("passed", Value::Null),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert!(r.build_failed.unwrap().contains("failed"));
+    assert!(r.db_waits.taken().is_some());
 }

@@ -765,14 +765,27 @@ pub async fn series(prom: &dyn Prom, at_s: i64) -> Result<SeriesCount, String> {
     })
 }
 
-/// The commands the workers handled over `span` (`handle` counts, every worker).
-pub async fn handles(prom: &dyn Prom, span: Span) -> Result<Option<f64>, String> {
-    let q = format!(
-        "sum(increase({WORKER_STAGE}_count{{stage=\"handle\"}}[{}s]))",
-        span.secs
-    );
-    Ok(prom::values(prom, &q, &[], span.at_s)
-        .await?
-        .into_values()
-        .next())
+/// Over `span`: the commands the workers handled (`handle` counts), the sweep's rolls
+/// (`roll`) and its passes (`catch_up`).
+pub async fn run_counts(
+    prom: &dyn Prom,
+    span: Span,
+) -> Result<(Option<f64>, Option<f64>, Option<f64>), String> {
+    let count = |family: &'static str, stage: &'static str| async move {
+        let q = format!(
+            "sum(increase({family}_count{{stage=\"{stage}\"}}[{}s]))",
+            span.secs
+        );
+        Ok::<_, String>(
+            prom::values(prom, &q, &[], span.at_s)
+                .await?
+                .into_values()
+                .next(),
+        )
+    };
+    Ok((
+        count(WORKER_STAGE, "handle").await?,
+        count(SWEEP_STAGE, "roll").await?,
+        count(SWEEP_STAGE, "catch_up").await?,
+    ))
 }

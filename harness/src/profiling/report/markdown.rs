@@ -68,22 +68,34 @@ fn section<'a, T>(out: &mut String, s: &'a Section<T>) -> Option<&'a T> {
     }
 }
 
+fn calls_text(c: &crate::profiling::report::Calls) -> String {
+    format!(
+        "{} ({} calls{})",
+        c.per_command.map_or("–".into(), |x| format!("{x:.2}")),
+        c.calls,
+        if c.missing.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; not among the top statements, so not counted: {}",
+                c.missing.join(", ")
+            )
+        }
+    )
+}
+
 /// The workers' round trips per command, or why not known.
 fn worker_trips(r: &Report) -> String {
     match &r.worker_round_trips {
         Section::Taken(w) => format!(
-            "{:.2} (posting statements' calls {} over {} commands, the whole run{})",
-            w.per_command,
-            w.calls,
+            "workers only {} over {} commands; workers + sweep (statements the sweep's \
+             catch-up also runs, nothing subtracted) {}, beside the sweep's {} rolls in {} \
+             passes (the whole run)",
+            calls_text(&w.workers),
             thousands(w.commands),
-            if w.missing.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; not among the top statements, so not counted: {}",
-                    w.missing.join(", ")
-                )
-            }
+            calls_text(&w.with_sweep),
+            opt(w.sweep_rolls.map(thousands)),
+            opt(w.sweep_catch_ups.map(thousands))
         ),
         Section::Off(why) => format!("not known ({why})"),
     }
@@ -169,6 +181,13 @@ pub fn render(r: &Report) -> String {
             .map(|e| format!(" (error: {e})"))
             .unwrap_or_default()
     );
+    if let Some(why) = &r.build_failed {
+        let _ = writeln!(
+            o,
+            "**The full report could not be built** ({why}): Prometheus's sections are left \
+             out; the database, harness and observer sections stay.\n"
+        );
+    }
     let w = &r.window;
     let _ = writeln!(
         o,
@@ -324,7 +343,7 @@ pub fn render(r: &Report) -> String {
         stage_table(&mut o, &st.all);
         let _ = writeln!(
             o,
-            "Round trips per command: api {} per submission; workers {}\n",
+            "Round trips per command: api {} per submission; {}\n",
             st.round_trips_per_command
                 .map_or("–".into(), |x| format!("{x:.2}")),
             worker_trips(r)

@@ -1199,7 +1199,7 @@ impl RunControl {
         // still ends the run, with a report that says so
         let prom: Arc<dyn crate::profiling::prom::Prom> =
             Arc::new(crate::profiling::prom::Http::new(&self.inner.prometheus));
-        let report = crate::profiling::report::build_guarded(
+        let report = crate::profiling::report::build_with_fallback(
             prom,
             run.clone(),
             results.clone(),
