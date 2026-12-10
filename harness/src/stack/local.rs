@@ -219,6 +219,7 @@ async fn run_readstore(s: Settings, stop: watch::Receiver<bool>) -> Result<(), S
         ledger_repair_url: s.repair_db_url,
         product_path: product_path().display().to_string(),
         metrics_addr: None,
+        batch: readstore::config::DEFAULT_BATCH,
     };
     readstore::consumer::run(&mut handler, &config, stop)
         .await

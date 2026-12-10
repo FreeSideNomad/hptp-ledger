@@ -180,13 +180,13 @@ async fn the_loop_reads_in_batches_and_commits_each_partition_to_its_end() {
     support::produce_all(&brokers, TOPIC, None, &stream).await;
 
     let config = config(&env, &brokers, "batches", 4);
-    let largest = Arc::new(Mutex::new(0));
-    let seen = largest.clone();
+    let lengths = Arc::new(Mutex::new(Vec::new()));
+    // every batch's length
+    let seen = lengths.clone();
     let (stop, stopped) = watch::channel(false);
     let handler = support::handler_for(&env, env.store.clone()).await;
     let running = spawn(handler, config, stopped, move |msgs, _| {
-        let mut l = seen.lock().unwrap();
-        *l = (*l).max(msgs.len());
+        seen.lock().unwrap().push(msgs.len());
         false
     });
     let last = [
@@ -197,9 +197,14 @@ async fn the_loop_reads_in_batches_and_commits_each_partition_to_its_end() {
     stop.send(true).unwrap();
     let handler = running.await.unwrap();
 
+    let lengths = lengths.lock().unwrap().clone();
     assert!(
-        *largest.lock().unwrap() <= 4,
-        "a batch over READSTORE_BATCH"
+        lengths.iter().all(|l| *l <= 4),
+        "a batch over READSTORE_BATCH: {lengths:?}"
+    );
+    assert!(
+        lengths.iter().any(|l| *l > 1),
+        "no batch held more than one message: {lengths:?}"
     );
     assert_eq!(handler.counts().applied, n as u64);
     let (committed, ends) = (
@@ -216,23 +221,22 @@ async fn the_loop_reads_in_batches_and_commits_each_partition_to_its_end() {
     }
 }
 
-#[tokio::test]
-async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
-    let mut env = support::start().await;
-    let (_kafka, brokers) = support::kafka().await;
+/// The carry-over tests' stream, all on partition 0: two accounts' events, x's then y's, with a
+/// malformed event of x (each repaired at once from the ledger) before each of y's first three,
+/// so that the second repair ends a batch with y's events after it left over. Returns x, y,
+/// their events, and the stream.
+async fn carry_stream(env: &mut Env, brokers: &str) -> CarryStream {
     support::at(&env.client, "2027-01-04T10:00").await;
-    let x = support::open_account(&mut env).await;
-    let y = support::open_account(&mut env).await;
-    support::post(&mut env, x, Kind::Deposit, dec!(10), "2027-01-04").await;
+    let x = support::open_account(env).await;
+    let y = support::open_account(env).await;
+    support::post(env, x, Kind::Deposit, dec!(10), "2027-01-04").await;
     for _ in 0..3 {
-        support::post(&mut env, y, Kind::Deposit, dec!(7), "2027-01-04").await;
+        support::post(env, y, Kind::Deposit, dec!(7), "2027-01-04").await;
     }
     let (ex, ey) = (
         support::outbox(&env.client, x).await,
         support::outbox(&env.client, y).await,
     );
-    // x's events, then a malformed event of x (each repaired at once from the ledger) before
-    // each of y's first three: the second ends a batch, with y's events after it left over
     let bad = b"{ not json".to_vec();
     let mut stream: Vec<(String, Vec<u8>)> =
         ex.iter().map(|e| (x.to_string(), e.clone())).collect();
@@ -242,8 +246,40 @@ async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
         }
         stream.push((y.to_string(), e.clone()));
     }
-    support::create_topic(&brokers, TOPIC).await;
-    support::produce_all(&brokers, TOPIC, Some(0), &stream).await;
+    support::create_topic(brokers, TOPIC).await;
+    support::produce_all(brokers, TOPIC, Some(0), &stream).await;
+    CarryStream {
+        x,
+        y,
+        ex,
+        ey,
+        stream,
+    }
+}
+
+struct CarryStream {
+    x: i64,
+    y: i64,
+    ex: Vec<Vec<u8>>,
+    ey: Vec<Vec<u8>>,
+    stream: Vec<(String, Vec<u8>)>,
+}
+
+/// Why a carry-over test saw no batch cut short.
+const NOT_CUT: &str = "no batch was cut short by its second repair: the gather probably split \
+     the stream, so that no one batch held both repairs";
+
+#[tokio::test]
+async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
+    let mut env = support::start().await;
+    let (_kafka, brokers) = support::kafka().await;
+    let CarryStream {
+        x,
+        y,
+        ex,
+        ey,
+        stream,
+    } = carry_stream(&mut env, &brokers).await;
 
     // the first run stops right after the first batch with a remainder
     let config = config(&env, &brokers, "carry", 50);
@@ -262,9 +298,9 @@ async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
         }),
     )
     .await
-    .expect("no batch was cut short")
+    .unwrap_or_else(|_| panic!("{NOT_CUT} within {READ_ALL:?}"))
     .unwrap();
-    let (p, first) = rest.lock().unwrap().expect("a batch was cut short");
+    let (p, first) = rest.lock().unwrap().expect(NOT_CUT);
     assert_eq!(p, 0);
     let committed = support::committed(&brokers, "carry", TOPIC, PARTITIONS);
     assert!(
@@ -291,6 +327,67 @@ async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
     assert_eq!(before.repairs + after.repairs, 3);
     let (committed, ends) = (
         support::committed(&brokers, "carry", TOPIC, PARTITIONS),
+        support::ends(&brokers, TOPIC, PARTITIONS),
+    );
+    assert_eq!(ends, [stream.len() as i64, 0, 0]);
+    assert_eq!(committed, [Some(ends[0]), None, None]);
+}
+
+#[tokio::test]
+async fn the_loop_drains_a_batch_cut_short_in_the_same_process() {
+    let mut env = support::start().await;
+    let (_kafka, brokers) = support::kafka().await;
+    let CarryStream {
+        x,
+        y,
+        ex,
+        ey,
+        stream,
+    } = carry_stream(&mut env, &brokers).await;
+
+    // each batch's first message, length and handled prefix, in order
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let record = batches.clone();
+    let config = config(&env, &brokers, "drain", 50);
+    let (stop, stopped) = watch::channel(false);
+    let handler = support::handler_for(&env, env.store.clone()).await;
+    let running = spawn(handler, config, stopped, move |msgs, b| {
+        let m = &msgs[0];
+        record.lock().unwrap().push((
+            (m.partition, m.offset),
+            msgs.len(),
+            b.handled,
+            msgs.get(b.handled).map(|r| (r.partition, r.offset)),
+        ));
+        false
+    });
+    until_read(
+        &env,
+        &[(x, last_version(&ex)), (y, last_version(&ey))],
+        &running,
+    )
+    .await;
+    stop.send(true).unwrap();
+    let counts = running.await.unwrap().counts();
+
+    let batches = batches.lock().unwrap().clone();
+    let cut = batches
+        .iter()
+        .position(|(_, len, handled, _)| handled < len)
+        .unwrap_or_else(|| panic!("{NOT_CUT}: {batches:?}"));
+    let rest = batches[cut].3.expect("a cut batch has a rest");
+    assert_eq!(rest.0, 0);
+    let next = batches
+        .get(cut + 1)
+        .unwrap_or_else(|| panic!("no batch after the cut: {batches:?}"));
+    assert_eq!(
+        next.0, rest,
+        "the batch after the cut starts at its rest: {batches:?}"
+    );
+    assert_eq!(counts.applied, (ex.len() + ey.len()) as u64);
+    assert_eq!(counts.duplicates, 0, "replayed");
+    let (committed, ends) = (
+        support::committed(&brokers, "drain", TOPIC, PARTITIONS),
         support::ends(&brokers, TOPIC, PARTITIONS),
     );
     assert_eq!(ends, [stream.len() as i64, 0, 0]);
