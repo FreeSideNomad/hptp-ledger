@@ -47,6 +47,7 @@ fn canned() -> Canned {
         ),
         ("hptp_readstore_stage_seconds_sum[", "readstore_sum.json"),
         ("hptp_readstore_mongo_calls_total[", "mongo_calls.json"),
+        ("hptp_readstore_events_total[", "readstore_events.json"),
         (
             "hptp_readstore_document_bytes_count[",
             "document_bytes_count.json",
@@ -93,12 +94,12 @@ fn canned() -> Canned {
             "worker_range_inner_count.json",
         ),
         (
-            "hptp_readstore_stage_seconds_sum{stage=\"event\"}",
-            "readstore_range_event_sum.json",
+            "hptp_readstore_stage_seconds_sum{stage=~\"load|apply|write|repair|store_offset\"}",
+            "readstore_range_busy_sum.json",
         ),
         (
-            "hptp_readstore_stage_seconds_count{stage=\"event\"}",
-            "readstore_range_event_count.json",
+            "hptp_readstore_events_total[10s]",
+            "readstore_range_events.json",
         ),
         (
             "hptp_readstore_mongo_calls_total[10s]",
@@ -511,14 +512,31 @@ async fn the_read_store_over_the_run_and_the_consumers() {
     let steps = r.readstore_over_run.taken().unwrap();
     // the step without events is left out
     assert_eq!(steps.len(), 2);
-    assert!(close(steps[0].event_mean_s.unwrap(), 0.01));
-    assert!(close(steps[1].event_mean_s.unwrap(), 0.03));
+    // the batch stages but `wait` and `gather`, over the events handled
+    assert!(close(steps[0].cost_per_event_s.unwrap(), 0.01));
+    assert!(close(steps[1].cost_per_event_s.unwrap(), 0.03));
     assert!(close(steps[0].mongo_calls_per_event.unwrap(), 3.0));
     assert!(close(steps[0].document_bytes_mean.unwrap(), 8_000.0));
     assert!(close(steps[1].document_bytes_mean.unwrap(), 40_000.0));
     let cs = r.consumers.taken().unwrap();
     let rs = cs.iter().find(|c| c.consumer == "readstore").unwrap();
+    // round trips over `hptp_readstore_events_total`
     assert!(close(rs.mongo_calls_per_event.unwrap(), 3.0));
+    let mut names: Vec<&str> = rs.stages.iter().map(|r| r.stage.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "apply",
+            "gather",
+            "load",
+            "repair",
+            "store_offset",
+            "wait",
+            "write"
+        ]
+    );
+    assert!(close(stage(&rs.stages, "write").share.unwrap(), 0.06));
     assert!(close(rs.document_bytes_mean.unwrap(), 8_000.0));
     let recon = cs.iter().find(|c| c.consumer == "recon").unwrap();
     assert_eq!(recon.gauges["hptp_recon_reader_queue"], 12.0);

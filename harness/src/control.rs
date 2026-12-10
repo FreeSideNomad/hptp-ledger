@@ -1355,12 +1355,12 @@ impl RunControl {
 
     /// `GET /runs/{id}/profile`: the profile report, once the run has ended.
     pub fn profile(&self, id: &str) -> Result<Value, ControlError> {
-        if let Found::Live(r) = self.find(id)? {
-            if !r.state().ended() {
-                return Err(ControlError::NoReport(format!(
-                    "run {id} has not ended: its profile report is written at its end"
-                )));
-            }
+        if let Found::Live(r) = self.find(id)?
+            && !r.state().ended()
+        {
+            return Err(ControlError::NoReport(format!(
+                "run {id} has not ended: its profile report is written at its end"
+            )));
         }
         let path = self.inner.runs.join(id).join("profile.json");
         if !path.is_file() {

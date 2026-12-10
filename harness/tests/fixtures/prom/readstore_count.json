@@ -5,11 +5,65 @@
   "result": [
    {
     "metric": {
-     "stage": "event"
+     "stage": "wait"
     },
     "value": [
      1798797700,
-     "1000"
+     "20"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "gather"
+    },
+    "value": [
+     1798797700,
+     "100"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "load"
+    },
+    "value": [
+     1798797700,
+     "100"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "apply"
+    },
+    "value": [
+     1798797700,
+     "100"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "write"
+    },
+    "value": [
+     1798797700,
+     "200"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "repair"
+    },
+    "value": [
+     1798797700,
+     "2"
+    ]
+   },
+   {
+    "metric": {
+     "stage": "store_offset"
+    },
+    "value": [
+     1798797700,
+     "100"
     ]
    }
   ]

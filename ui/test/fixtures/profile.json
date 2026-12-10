@@ -92,8 +92,6 @@
     "apply",
     "store",
     "write_days",
-    "mongo",
-    "event",
     "load",
     "repair",
     "store_offset",
@@ -896,13 +894,67 @@
           "consumer": "readstore",
           "stages": [
             {
-              "stage": "event",
-              "count": 1000.0,
-              "sum_s": 10.0,
+              "stage": "write",
+              "count": 200.0,
+              "sum_s": 6.0,
+              "mean_s": 0.03,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.1
+            },
+            {
+              "stage": "wait",
+              "count": 20.0,
+              "sum_s": 1.0,
+              "mean_s": 0.05,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.016666666666666666
+            },
+            {
+              "stage": "gather",
+              "count": 100.0,
+              "sum_s": 8.0,
+              "mean_s": 0.08,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.13333333333333333
+            },
+            {
+              "stage": "apply",
+              "count": 100.0,
+              "sum_s": 1.0,
               "mean_s": 0.01,
               "p50_s": null,
               "p99_s": null,
-              "share": 0.16666666666666666
+              "share": 0.016666666666666666
+            },
+            {
+              "stage": "load",
+              "count": 100.0,
+              "sum_s": 2.0,
+              "mean_s": 0.02,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.03333333333333333
+            },
+            {
+              "stage": "repair",
+              "count": 2.0,
+              "sum_s": 0.5,
+              "mean_s": 0.25,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.008333333333333333
+            },
+            {
+              "stage": "store_offset",
+              "count": 100.0,
+              "sum_s": 0.5,
+              "mean_s": 0.005,
+              "p50_s": null,
+              "p99_s": null,
+              "share": 0.008333333333333333
             }
           ],
           "gauges": {},
@@ -944,13 +996,67 @@
         "consumer": "readstore",
         "stages": [
           {
-            "stage": "event",
-            "count": 1000.0,
-            "sum_s": 10.0,
+            "stage": "write",
+            "count": 200.0,
+            "sum_s": 6.0,
+            "mean_s": 0.03,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.06
+          },
+          {
+            "stage": "wait",
+            "count": 20.0,
+            "sum_s": 1.0,
+            "mean_s": 0.05,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.01
+          },
+          {
+            "stage": "gather",
+            "count": 100.0,
+            "sum_s": 8.0,
+            "mean_s": 0.08,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.08
+          },
+          {
+            "stage": "apply",
+            "count": 100.0,
+            "sum_s": 1.0,
             "mean_s": 0.01,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.1
+            "share": 0.01
+          },
+          {
+            "stage": "load",
+            "count": 100.0,
+            "sum_s": 2.0,
+            "mean_s": 0.02,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.02
+          },
+          {
+            "stage": "repair",
+            "count": 2.0,
+            "sum_s": 0.5,
+            "mean_s": 0.25,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.005
+          },
+          {
+            "stage": "store_offset",
+            "count": 100.0,
+            "sum_s": 0.5,
+            "mean_s": 0.005,
+            "p50_s": null,
+            "p99_s": null,
+            "share": 0.005
           }
         ],
         "gauges": {},
@@ -973,14 +1079,14 @@
       {
         "t": 1798797610,
         "events": 100.0,
-        "event_mean_s": 0.01,
+        "cost_per_event_s": 0.01,
         "mongo_calls_per_event": 3.0,
         "document_bytes_mean": 8000.0
       },
       {
         "t": 1798797620,
         "events": 100.0,
-        "event_mean_s": 0.03,
+        "cost_per_event_s": 0.03,
         "mongo_calls_per_event": 3.0,
         "document_bytes_mean": 40000.0
       }

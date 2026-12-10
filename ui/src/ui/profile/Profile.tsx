@@ -164,15 +164,15 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
           <div key={c.consumer}>
             <Table head={[c.consumer, ...STAGE_HEAD.slice(1)]} rows={stageRows(c.stages)} label={`${c.consumer} stages`} />
             {c.mongo_calls_per_event !== null || c.document_bytes_mean !== null
-              ? <p className="mono-muted">{num(c.mongo_calls_per_event)} mongo calls per event · document {fmtBytes(c.document_bytes_mean)}</p> : null}
+              ? <p className="mono-muted">{num(c.mongo_calls_per_event)} mongo round trips per event · document {fmtBytes(c.document_bytes_mean)}</p> : null}
             {Object.keys(c.gauges).length ? <p className="mono-muted">{Object.entries(c.gauges).map(([k, v]) => `${k} ${num(v)}`).join(" · ")}</p> : null}
           </div>
         ))}
       </Part>
       <Part name="Read store over the run" of={r.readstore_over_run}>
         {(steps) => (
-          <Table head={["until", "events", "event mean ms", "mongo calls / event", "document"]}
-            rows={steps.map((s) => [when(s.t * 1000), num(s.events, 0), num(s.event_mean_s === null ? null : s.event_mean_s * 1000), num(s.mongo_calls_per_event), fmtBytes(s.document_bytes_mean)])} />
+          <Table head={["until", "events", "cost per event ms", "mongo calls / event", "document"]}
+            rows={steps.map((s) => [when(s.t * 1000), num(s.events, 0), num(s.cost_per_event_s === null ? null : s.cost_per_event_s * 1000), num(s.mongo_calls_per_event), fmtBytes(s.document_bytes_mean)])} />
         )}
       </Part>
       <Part name="Database waits" of={r.db_waits}>

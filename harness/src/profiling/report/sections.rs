@@ -592,7 +592,9 @@ pub struct ConsumerStages {
     pub stages: Vec<StageRow>,
     /// Gauges at their most over the interval (recon's).
     pub gauges: BTreeMap<String, f64>,
-    /// The read store's MongoDB calls per event, and its mean document size in bytes.
+    /// The read store's MongoDB round trips per event handled
+    /// (`hptp_readstore_mongo_calls_total` over `hptp_readstore_events_total`), and its mean
+    /// document size in bytes.
     pub mongo_calls_per_event: Option<f64>,
     pub document_bytes_mean: Option<f64>,
 }
@@ -624,18 +626,19 @@ pub async fn consumers(prom: &dyn Prom, span: Span) -> Result<Vec<ConsumerStages
             }
         }
         if *c == "readstore" {
-            let q = format!(
-                "sum(increase(hptp_readstore_mongo_calls_total[{}s]))",
-                span.secs
-            );
-            let n = prom::values(prom, &q, &[], span.at_s)
-                .await?
-                .into_values()
-                .next();
-            let events = stages
-                .iter()
-                .find(|r| r.stage == "event")
-                .map_or(0.0, |r| r.count);
+            let total = |name: &str| {
+                let q = format!("sum(increase({name}[{}s]))", span.secs);
+                async move {
+                    Ok::<_, String>(
+                        prom::values(prom, &q, &[], span.at_s)
+                            .await?
+                            .into_values()
+                            .next(),
+                    )
+                }
+            };
+            let n = total("hptp_readstore_mongo_calls_total").await?;
+            let events = total("hptp_readstore_events_total").await?.unwrap_or(0.0);
             calls = n.filter(|_| events > 0.0).map(|n| n / events);
             let doc = prom::histograms(
                 prom,
@@ -667,12 +670,17 @@ pub async fn consumers(prom: &dyn Prom, span: Span) -> Result<Vec<ConsumerStages
 pub struct ReadstoreStep {
     /// The step's end (Unix second).
     pub t: i64,
+    /// The messages handled (`hptp_readstore_events_total`).
     pub events: f64,
-    /// `event`'s mean: the cost per event.
-    pub event_mean_s: Option<f64>,
+    /// The cost per event: the time of [`READSTORE_BUSY`] over the events.
+    pub cost_per_event_s: Option<f64>,
     pub mongo_calls_per_event: Option<f64>,
     pub document_bytes_mean: Option<f64>,
 }
+
+/// The batched read store's stages that handle a batch: all of its loop but `wait` and
+/// `gather`, which receive one.
+pub const READSTORE_BUSY: [&str; 5] = ["load", "apply", "write", "repair", "store_offset"];
 
 /// The read store from `from_s` to `to_s` in [`STEP_S`] steps: its cost per event against
 /// its mean document size; steps without events are left out.
@@ -694,13 +702,13 @@ pub async fn readstore_over_run(
     let inc = |name: &str, suffix: &str, selector: &str| {
         format!("sum(increase({name}{suffix}{selector}[{STEP_S}s]))")
     };
-    let sel = "{stage=\"event\"}";
-    let event_sum = one(inc(READSTORE_STAGE, "_sum", sel)).await?;
-    let event_count = one(inc(READSTORE_STAGE, "_count", sel)).await?;
+    let sel = format!("{{stage=~\"{}\"}}", READSTORE_BUSY.join("|"));
+    let busy_sum = one(inc(READSTORE_STAGE, "_sum", &sel)).await?;
+    let events = one(inc("hptp_readstore_events_total", "", "")).await?;
     let calls = one(inc("hptp_readstore_mongo_calls_total", "", "")).await?;
     let bytes_sum = one(inc(READSTORE_DOCUMENT_BYTES, "_sum", "")).await?;
     let bytes_count = one(inc(READSTORE_DOCUMENT_BYTES, "_count", "")).await?;
-    Ok(event_count
+    Ok(events
         .iter()
         .filter(|(_, n)| **n > 0.0)
         .map(|(t, n)| {
@@ -712,7 +720,7 @@ pub async fn readstore_over_run(
             ReadstoreStep {
                 t: *t,
                 events: *n,
-                event_mean_s: per(&event_sum),
+                cost_per_event_s: per(&busy_sum),
                 mongo_calls_per_event: per(&calls),
                 document_bytes_mean: bytes,
             }

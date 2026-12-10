@@ -252,7 +252,7 @@ fn key(l: &Labels, by: &[&str]) -> Vec<String> {
 }
 
 /// The histogram family `name` (`_sum`, `_count`, `_bucket`) over the `secs` seconds to `at_s`,
-/// grouped `by`, restricted by `selector` (`{stage="event"}`, or empty).
+/// grouped `by`, restricted by `selector` (`{stage="apply"}`, or empty).
 pub async fn histograms(
     prom: &dyn Prom,
     name: &str,
@@ -295,10 +295,10 @@ pub async fn histograms(
     }
     // a series with buckets but no count line: its count is its `+Inf` bucket
     for h in out.values_mut() {
-        if h.count == 0.0 {
-            if let Some((_, n)) = h.buckets.iter().find(|(le, _)| *le == f64::INFINITY) {
-                h.count = *n;
-            }
+        if h.count == 0.0
+            && let Some((_, n)) = h.buckets.iter().find(|(le, _)| *le == f64::INFINITY)
+        {
+            h.count = *n;
         }
     }
     Ok(out)

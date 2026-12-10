@@ -13,8 +13,8 @@ export interface StageBar { id: string; segments: Seg[]; nested: Seg[] }
 export const WORKER_OUTER = ["read", "handle", "ack", "tsq_unread", "read_empty", "idle", "reconnect"] as const;
 const GL = ["wait", "gather", "apply", "store", "commit", "write_days"];
 const ARCHIVER = ["batch_open", "put", "commit"];
-/** The batched read store's list (readstore spec), when `event` is not recorded. */
-const READSTORE_BATCHED = ["wait", "gather", "load", "apply", "write", "repair", "store_offset"];
+/** The batched read store's loop (readstore spec): `write` sums its collections. */
+const READSTORE = ["wait", "gather", "load", "apply", "write", "repair", "store_offset"];
 const RECON_NESTED = ["check", "audit", "checkpoint", "write", "day"];
 const API_TOP = ["prepare", "execute", "send"];
 
@@ -65,12 +65,7 @@ export function stageBars(v: PollResult): StageBar[] {
   if (gl.size) bars.push({ id: "GL", segments: pick(gl, one(v["stages.gl_p99"]), GL), nested: [] });
 
   const rs = one(v["stages.readstore"]), rsP = one(v["stages.readstore_p99"]);
-  if (rs.has("event")) {
-    const top = pick(rs, rsP, ["apply", "mongo"]);
-    bars.push({ id: "read store", segments: [...top, rest("rest of event", rs.get("event")!, top, rsP)], nested: [seg("event", rs.get("event")!, rsP)] });
-  } else if (rs.size) {
-    bars.push({ id: "read store", segments: pick(rs, rsP, READSTORE_BATCHED), nested: [] });
-  }
+  if (rs.size) bars.push({ id: "read store", segments: pick(rs, rsP, READSTORE), nested: [] });
 
   const ar = one(v["stages.archiver"]);
   if (ar.size) bars.push({ id: "archiver", segments: pick(ar, one(v["stages.archiver_p99"]), ARCHIVER), nested: [] });

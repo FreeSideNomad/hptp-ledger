@@ -57,8 +57,10 @@ describe("Stages", () => {
   });
   test("each consumer stacks its own top-level stages", () => {
     expect(bar("GL").segments.map((s) => s.stage)).toEqual(["wait", "gather", "apply", "store", "commit", "write_days"]);
-    expect(bar("read store").segments.map((s) => s.stage)).toEqual(["apply", "mongo", "rest of event"]);
-    expect(bar("read store").segments.find((s) => s.stage === "rest of event")!.share).toBeCloseTo(0.2, 5);
+    // the batched loop; `repair` made no sample, and `write`'s collections add up
+    expect(bar("read store").segments.map((s) => s.stage)).toEqual(["wait", "gather", "load", "apply", "write", "store_offset"]);
+    expect(bar("read store").segments.find((s) => s.stage === "write")!.share).toBeCloseTo(0.5, 5);
+    expect(bar("read store").segments.find((s) => s.stage === "write")!.p99).toBe(0.004);
     expect(bar("archiver").segments.map((s) => s.stage)).toEqual(["batch_open", "put", "commit"]);
   });
   test("recon stacks handle, settle and the time between; settle's parts are nested; the reader has a bar of its own", () => {

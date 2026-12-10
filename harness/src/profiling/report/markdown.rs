@@ -12,7 +12,7 @@ pub fn thousands(x: f64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -516,7 +516,7 @@ pub fn render(r: &Report) -> String {
                 let _ = writeln!(o, "- {g}: at most {v}");
             }
             if let Some(x) = c.mongo_calls_per_event {
-                let _ = writeln!(o, "- MongoDB calls per event: {x:.2}");
+                let _ = writeln!(o, "- MongoDB round trips per event: {x:.2}");
             }
             if let Some(x) = c.document_bytes_mean {
                 let _ = writeln!(o, "- mean document size: {} bytes", thousands(x));
@@ -527,14 +527,14 @@ pub fn render(r: &Report) -> String {
 
     o.push_str("## The read store over the run\n\n");
     if let Some(steps) = section(&mut o, &r.readstore_over_run) {
-        o.push_str("| t | events | per event | mongo calls/event | document bytes |\n|---|---:|---:|---:|---:|\n");
+        o.push_str("| t | events | cost per event | mongo calls/event | document bytes |\n|---|---:|---:|---:|---:|\n");
         for s in steps {
             let _ = writeln!(
                 o,
                 "| {} | {} | {} | {} | {} |",
                 s.t,
                 thousands(s.events),
-                s.event_mean_s.map_or("–".into(), secs),
+                s.cost_per_event_s.map_or("–".into(), secs),
                 opt(s.mongo_calls_per_event.map(|x| format!("{x:.2}"))),
                 opt(s.document_bytes_mean.map(thousands))
             );

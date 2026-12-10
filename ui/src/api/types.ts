@@ -316,7 +316,7 @@ export interface ConsumerStages {
 }
 export interface ConsumeRate { consumer: string; events: number; seconds: number; per_s: number }
 export interface ReadstoreStep {
-  t: number; events: number; event_mean_s: number | null; mongo_calls_per_event: number | null; document_bytes_mean: number | null;
+  t: number; events: number; cost_per_event_s: number | null; mongo_calls_per_event: number | null; document_bytes_mean: number | null;
 }
 export interface WaitGroup {
   name: string; instances: string[]; samples: number;

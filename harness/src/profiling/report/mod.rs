@@ -862,14 +862,14 @@ pub fn summary(r: &Report) -> Vec<String> {
                 ));
             }
         }
-    } else if let Some(o) = r.legs.observer.taken() {
-        if let Some(t) = o.accept_to_applied_mean_ms {
-            out.push(format!(
-                "observer: accept → read {:.1} ms mean (Prometheus off: the consumers' legs are \
-                 not known)",
-                t
-            ));
-        }
+    } else if let Some(o) = r.legs.observer.taken()
+        && let Some(t) = o.accept_to_applied_mean_ms
+    {
+        out.push(format!(
+            "observer: accept → read {:.1} ms mean (Prometheus off: the consumers' legs are \
+             not known)",
+            t
+        ));
     }
     if let Some(cs) = r.workers.taken() {
         let mut by: BTreeMap<String, f64> = BTreeMap::new();
@@ -1285,10 +1285,10 @@ pub fn write(dir: &Path, r: &Report, profiler: &Profiler) -> Vec<String> {
             put(&name, &f.svg);
         }
     }
-    if let Some(Ok(e)) = profiler.plans() {
-        if !e.is_empty() {
-            put("auto_explain.log", plans::to_log(&e).as_bytes());
-        }
+    if let Some(Ok(e)) = profiler.plans()
+        && !e.is_empty()
+    {
+        put("auto_explain.log", plans::to_log(&e).as_bytes());
     }
     errors
 }
