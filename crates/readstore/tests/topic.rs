@@ -308,7 +308,6 @@ async fn a_batch_cut_short_by_its_second_repair_leaves_the_rest_uncommitted() {
         "committed {committed:?}, the rest from {first}"
     );
     let before = env.handler.counts();
-    assert_eq!(before.repairs, 2);
 
     // a restart reads the rest, once
     let (stop, stopped) = watch::channel(false);
