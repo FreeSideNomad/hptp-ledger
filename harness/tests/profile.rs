@@ -1,4 +1,6 @@
-use harness::profile::{FaultSet, Load, Profile, ProfileError, Profiling, StackKind, Window};
+use harness::profile::{
+    FaultSet, Load, Profile, ProfileError, Profiling, StackKind, Window, api_defaults,
+};
 use jiff::civil::date;
 
 fn profile_path(name: &str) -> String {
@@ -143,12 +145,46 @@ fn the_profiling_settings_default_when_left_out() {
     assert_eq!(p.api_replicas, 1);
     assert_eq!(p.api_db_connections, 1);
     assert!(!p.prepared_statements);
-    // every profile in the repository still loads, with the defaults
+    // every profile in the repository still loads, with the defaults: the api's settings by
+    // its stack (ci is local: 1 and off; the others deployed: 8 and on)
     for name in ["ci", "smoke", "soak", "throughput", "baseline"] {
         let p = Profile::load(profile_path(name)).unwrap();
         assert_eq!(p.profiling, Profiling::default(), "{name}");
         assert_eq!(p.api_replicas, 1, "{name}");
+        let want = if name == "ci" { (1, false) } else { (8, true) };
+        assert_eq!(
+            (p.api_db_connections, p.prepared_statements),
+            want,
+            "{name}"
+        );
     }
+}
+
+/// The api's settings left out are the stack's defaults: deployed 8 connections and the
+/// statement cache on (the profiling runs' winners), local 1 and off; set, the file's own.
+#[test]
+fn the_api_settings_default_by_stack_and_a_set_value_wins() {
+    let local = text("America/Toronto", "2027-01-05", "2027-01-20");
+    let deployed = local.replacen("stack = \"local\"", "stack = \"deployed\"", 1);
+    assert_ne!(local, deployed);
+    let p = Profile::parse(&local).unwrap();
+    assert_eq!((p.api_db_connections, p.prepared_statements), (1, false));
+    let p = Profile::parse(&deployed).unwrap();
+    assert_eq!((p.api_db_connections, p.prepared_statements), (8, true));
+    assert_eq!(api_defaults(StackKind::Deployed), (8, true));
+    assert_eq!(api_defaults(StackKind::Local), (1, false));
+    // set in the file: kept, on either stack
+    let set = |t: &str, extra: &str| format!("{extra}\n{t}");
+    let p = Profile::parse(&set(
+        &deployed,
+        "api_db_connections = 1\nprepared_statements = false",
+    ))
+    .unwrap();
+    assert_eq!((p.api_db_connections, p.prepared_statements), (1, false));
+    let p = Profile::parse(&set(&deployed, "api_db_connections = 16")).unwrap();
+    assert_eq!((p.api_db_connections, p.prepared_statements), (16, true));
+    let p = Profile::parse(&set(&local, "prepared_statements = false")).unwrap();
+    assert_eq!((p.api_db_connections, p.prepared_statements), (1, false));
 }
 
 #[test]

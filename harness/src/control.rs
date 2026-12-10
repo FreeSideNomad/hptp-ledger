@@ -2178,17 +2178,17 @@ mod tests {
     #[test]
     fn the_profiling_overrides_reach_the_profile_and_the_params() {
         let profile = Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap();
-        // nothing overridden: the profile's (its defaults)
+        // nothing overridden: the profile's (its defaults: the deployed stack's 8 and on)
         let (p, params) = Overrides::default().apply(profile.clone(), None, SHAPE);
         assert_eq!(
             (p.api_replicas, p.api_db_connections, p.prepared_statements),
-            (1, 1, false)
+            (1, 8, true)
         );
         assert_eq!(params.profiling, Profiling::default());
         let v = serde_json::to_value(&params).unwrap();
         assert_eq!(v["api_replicas"], 1);
-        assert_eq!(v["api_db_connections"], 1);
-        assert_eq!(v["prepared_statements"], false);
+        assert_eq!(v["api_db_connections"], 8);
+        assert_eq!(v["prepared_statements"], true);
         assert_eq!(v["profiling"]["enabled"], false);
         assert_eq!(v["profiling"]["window"], "full_volume");
 

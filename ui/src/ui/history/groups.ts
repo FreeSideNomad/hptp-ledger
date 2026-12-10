@@ -12,7 +12,7 @@ export type Comparable = Pick<Results, "params" | "metrics">;
  * volume axis: profile, workers (per container), shape, metrics on, worker containers.
  * The workers axis plots workers in all, so 4 containers × 4 and 1 × 16 sit at one x on two lines.
  * Both add the profiling experiments' switches: api_replicas, api_db_connections and
- * prepared_statements (results written before them are the defaults: 1, 1, off).
+ * prepared_statements (results written before them ran 1, 1, off; a deployed run now defaults to 1, 8, on).
  */
 export function comparableKey(run: Comparable, axis: Axis): string {
   const p = run.params;

@@ -14,8 +14,9 @@
 //! postings_sample = 0.01              # optional, default 1: V4's and V6's per-account postings
 //! full_volume_days = [{ from = "2027-01-01", to = "2027-01-02" }]   # optional, inclusive
 //! api_replicas = 1                    # optional (profiling plan): 1–8, the api's replicas
-//! api_db_connections = 1              # optional: 1–64, each api's database connections
-//! prepared_statements = false         # optional: the service's statement cache
+//! api_db_connections = 8              # optional: 1–64, each api's database connections
+//!                                     #   (default: deployed 8, local 1)
+//! prepared_statements = true          # optional: the statement cache (deployed on, local off)
 //! [[transits]]
 //! id = 1
 //! zone = "America/Toronto"
@@ -276,9 +277,11 @@ pub struct Profile {
     pub postings_sample: f64,
     /// The api's replicas (profiling spec, "Capacity: `API_REPLICAS`"), 1 to 8.
     pub api_replicas: u32,
-    /// Each api's database connections (`API_DB_CONNECTIONS`), 1 to 64.
+    /// Each api's database connections (`API_DB_CONNECTIONS`), 1 to 64; left out, the stack's
+    /// default ([`api_defaults`]: deployed 8, local 1).
     pub api_db_connections: u32,
-    /// The service's statement cache (`PREPARED_STATEMENTS` on or off).
+    /// The service's statement cache (`PREPARED_STATEMENTS` on or off); left out, the stack's
+    /// default ([`api_defaults`]: deployed on, local off).
     pub prepared_statements: bool,
     pub profiling: Profiling,
 }
@@ -367,16 +370,26 @@ struct Raw {
     postings_sample: f64,
     #[serde(default = "one")]
     api_replicas: u32,
-    #[serde(default = "one")]
-    api_db_connections: u32,
-    #[serde(default)]
-    prepared_statements: bool,
+    /// Left out: the stack's default ([`api_defaults`]).
+    api_db_connections: Option<u32>,
+    prepared_statements: Option<bool>,
     #[serde(default)]
     profiling: Profiling,
 }
 
 fn one() -> u32 {
     1
+}
+
+/// The api's settings a profile gets when it leaves them out: `(api_db_connections,
+/// prepared_statements)`. The deployed stack's are the service's defaults, the profiling runs'
+/// winners (8 connections, the statement cache on); the local stack runs the ledger in-process
+/// with one connection and no cache, and refuses anything else.
+pub fn api_defaults(stack: StackKind) -> (u32, bool) {
+    match stack {
+        StackKind::Deployed => (8, true),
+        StackKind::Local => (1, false),
+    }
 }
 
 fn default_postings_sample() -> f64 {
@@ -435,8 +448,8 @@ impl Profile {
             thresholds: raw.thresholds,
             postings_sample: raw.postings_sample,
             api_replicas: raw.api_replicas,
-            api_db_connections: raw.api_db_connections,
-            prepared_statements: raw.prepared_statements,
+            api_db_connections: raw.api_db_connections.unwrap_or(api_defaults(raw.stack).0),
+            prepared_statements: raw.prepared_statements.unwrap_or(api_defaults(raw.stack).1),
             profiling: raw.profiling,
         };
         profile.validate()?;
