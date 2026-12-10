@@ -7,7 +7,7 @@ import { baseSnapshot, baseStatus, promContainers, promOff, promOn } from "./liv
 import { fixture } from "./fixtures";
 import { edgeState } from "../src/ui/live/Edge";
 import { busyShare } from "../src/ui/live/WorkerTiles";
-import { lastValue } from "../src/ui/live/format";
+import { recentRate } from "../src/ui/live/format";
 import { Diagram } from "../src/ui/live/Diagram";
 import { Kpis } from "../src/ui/live/Kpis";
 import { Findings } from "../src/ui/live/Findings";
@@ -148,7 +148,7 @@ describe("Diagram", () => {
   });
   test("an animated edge carries the animationDuration of edgeState for its rate", async () => {
     const snap = await baseSnapshot();
-    const rate = lastValue(snap.throughput.accepted_per_s);
+    const rate = recentRate(snap.throughput.accepted_per_s);
     expect(rate).not.toBeNull();
     const { container } = render(<Diagram />);
     const edge = container.querySelector<SVGPathElement>('path.flow[d="M210 90 L250 90"]')!;
@@ -289,59 +289,75 @@ describe("Kpis", () => {
   });
 });
 
-describe("lastValue", () => {
-  test("the last value of a series, null when empty or missing", () => {
-    expect(lastValue([[1, 5], [2, 7]])).toBe(7);
-    expect(lastValue([])).toBeNull();
-    expect(lastValue(undefined)).toBeNull();
+describe("recentRate", () => {
+  const ser = (...v: number[]): Array<[number, number]> => v.map((x, i) => [100 + i, x]);
+  test("the mean of the 5 complete seconds before the newest 2 buckets", () => {
+    expect(recentRate(ser(1000, 1000, 100, 200, 300, 400, 500, 7, 9))).toBe(300);
+  });
+  test("the partial newest buckets are ignored", () => {
+    expect(recentRate(ser(400, 400, 400, 400, 400, 0, 0))).toBe(400);
+    expect(recentRate(ser(400, 400, 400, 400, 400, 55, 0))).toBe(400);
+  });
+  test("barrier zeros inside the window are averaged in", () => {
+    expect(recentRate(ser(286, 0, 287, 1, 290, 0, 0))).toBeCloseTo(172.8, 5); // (286+0+287+1+290)/5
+  });
+  test("a short series averages what is complete; fewer than 1 complete second is null", () => {
+    expect(recentRate(ser(10, 20, 30, 0, 0))).toBe(20);
+    expect(recentRate(ser(10, 0, 0))).toBe(10);
+    expect(recentRate(ser(10, 0))).toBeNull();
+    expect(recentRate([])).toBeNull();
+    expect(recentRate(undefined)).toBeNull();
   });
 });
 
-describe("chartData gaps", () => {
-  const iso = (t: number) => new Date(t * 1000 + 418).toISOString().replace("Z", "093Z");
-  const snapAt = (b: Snapshot, t: number, v: number): Snapshot => ({ ...b, at: iso(t), throughput: { ...b.throughput, published_per_s: [[t, v]] }, queue: { depth: v, parked: 0 } });
-  test("seconds with no snapshot become a null point, so uPlot draws a gap", async () => {
+describe("chartData", () => {
+  const iso = (t: number) => new Date(t * 1000 + 418).toISOString();
+  const snapAt = async (t: number, depth: number | null, series: Array<[number, number]>): Promise<Snapshot> => {
     const b = await baseSnapshot();
-    const [xs, pub, depth] = chartData([snapAt(b, 100, 1), snapAt(b, 101, 2), snapAt(b, 110, 3)]);
-    expect(xs).toEqual([100, 101, 102, 110]);
-    expect(pub).toEqual([1, 2, null, 3]);
-    expect(depth).toEqual([1, 2, null, 3]);
+    return { ...b, at: iso(t), throughput: { ...b.throughput, published_per_s: series }, queue: { depth, parked: 0 } };
+  };
+  test("published/s is the newest series without its 2 partial buckets", async () => {
+    const [xs, pub] = chartData([await snapAt(105, 1, [[100, 5], [101, 6], [102, 7], [103, 8], [104, 9], [105, 0]])]);
+    expect(xs).toEqual([100, 101, 102, 103]);
+    expect(pub).toEqual([5, 6, 7, 8]);
   });
-  test("a gap of 2 s or less is not a gap", async () => {
-    const b = await baseSnapshot();
-    const [xs, pub] = chartData([snapAt(b, 100, 1), snapAt(b, 102, 2)]);
-    expect(xs).toEqual([100, 102]);
-    expect(pub).toEqual([1, 2]);
+  test("queue depth is aligned by the second of each snapshot, null where none fell", async () => {
+    const series: Array<[number, number]> = [[100, 1], [101, 1], [102, 1], [103, 1], [104, 1], [105, 1], [106, 0], [107, 0]];
+    const [xs, , depth] = chartData([await snapAt(101, 11, []), await snapAt(103, 13, []), await snapAt(105, null, []), await snapAt(107, 17, series)]);
+    expect(xs).toEqual([100, 101, 102, 103, 104, 105]);
+    expect(depth).toEqual([null, 11, null, 13, null, null]); // 105 sampled as null; 107 is beyond the plotted seconds
   });
-  test("with no published series the point's second is the whole second of Snapshot.at, an RFC 3339 string", async () => {
-    const b = await baseSnapshot();
-    const s = { ...b, at: "2026-12-09T10:21:52.418093Z", throughput: { ...b.throughput, published_per_s: [] } } as Snapshot;
-    expect(chartData([s])[0]).toEqual([1796811712]);
+  test("no snapshots, or an empty series, is an empty chart", async () => {
+    expect(chartData([])).toEqual([[], [], []]);
+    expect(chartData([await snapAt(100, 1, [])])[0]).toEqual([]);
   });
-  test("a queue depth not yet sampled (null) is a null point", async () => {
-    const b = await baseSnapshot();
-    expect(chartData([{ ...b, queue: { depth: null, parked: null } }])[2]).toEqual([null]);
+  test("only the last 300 s are kept", async () => {
+    const series: Array<[number, number]> = Array.from({ length: 310 }, (_, i) => [1000 + i, i]);
+    const [xs] = chartData([await snapAt(1309, 1, series)]);
+    expect(xs.length).toBe(300);
+    expect(xs.at(-1)).toBe(1307);
   });
 });
 
 describe("RecentChart", () => {
-  test("it draws the last 300 s of published/s and queue depth", async () => {
+  test("it draws the last 300 s of complete-second published/s and queue depth", async () => {
     const base = await baseSnapshot();
-    const snaps: Snapshot[] = Array.from({ length: 305 }, (_, i) => ({
-      ...base, at: new Date((1000 + i) * 1000).toISOString(),
-      throughput: { ...base.throughput, published_per_s: [[1000 + i, 10 + i]] },
-      queue: { depth: i * 2, parked: 0 },
-    }));
-    runStore.setState({ snapshots: snaps.slice(-300) });
-    render(<RecentChart />);
-    const first = uplotCalls[0]!;
-    const [xs, pub, depth] = first.data as number[][];
-    expect(xs!.length).toBe(300);
-    expect(xs![0]).toBe(1005);
-    expect(xs!.at(-1)).toBe(1304);
-    expect(pub![0]).toBe(15);
-    expect(pub!.at(-1)).toBe(314);
-    expect(depth!.at(-1)).toBe(608);
+    const series: Array<[number, number]> = Array.from({ length: 300 }, (_, i) => [1000 + i, 10 + i]);
+    const at = (t: number) => new Date(t * 1000).toISOString();
+    runStore.setState({ snapshots: [
+      { ...base, at: at(1100), throughput: { ...base.throughput, published_per_s: series }, queue: { depth: 7, parked: 0 } },
+      { ...base, at: at(1297), throughput: { ...base.throughput, published_per_s: series }, queue: { depth: 608, parked: 0 } },
+    ] });
+    const { getByLabelText } = render(<RecentChart />);
+    const [xs, pub, depth] = uplotCalls[0]!.data as number[][];
+    expect(xs!.length).toBe(298);
+    expect(xs![0]).toBe(1000);
+    expect(xs!.at(-1)).toBe(1297);
+    expect(pub!.at(-1)).toBe(307);
+    expect(depth![100]).toBe(7);
+    expect(depth![297]).toBe(608);
+    expect(depth![5]).toBeNull();
+    expect(getByLabelText("Recent throughput").textContent).toContain("307");
   });
   test("a new snapshot goes through setData, not a new chart", async () => {
     render(<RecentChart />);

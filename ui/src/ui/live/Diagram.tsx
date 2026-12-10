@@ -5,7 +5,7 @@ import type { Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
 import { TILE_GRID, WorkerTiles, tilesHeight, workerCount, workerGroups } from "./WorkerTiles";
-import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, lastValue, sum, where, type Samples } from "./format";
+import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, recentRate, sum, where, type Samples } from "./format";
 
 const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
 const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--text-magenta)", amber: "var(--text-amber)", muted: "var(--text-muted)" };
@@ -28,8 +28,8 @@ export function Diagram() {
   const dy = tilesHeight(groups) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
   const H = 640 + dy + storeH(4) + 20;
 
-  const acceptedRate = snap ? lastValue(snap.throughput.accepted_per_s) : null;
-  const publishedRate = snap ? lastValue(snap.throughput.published_per_s) : null;
+  const acceptedRate = snap ? recentRate(snap.throughput.accepted_per_s) : null;
+  const publishedRate = snap ? recentRate(snap.throughput.published_per_s) : null;
   const status = v["intake.by_status"];
   const r202 = where(status, "status", "202");
   const workerRate = sum(v["workers.commands_per_s"]);

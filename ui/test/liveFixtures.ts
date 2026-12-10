@@ -2,7 +2,17 @@ import { QUERIES, keyOf, type PollResult, type Sample } from "../src/prom/querie
 import type { Snapshot, Status } from "../src/api/types";
 import { fixture } from "./fixtures";
 
-export const baseSnapshot = () => fixture<Snapshot>("runs-id-metrics.json");
+/**
+ * The recorded snapshot with its two rate series widened to 8 s ending in the two partial buckets
+ * the harness always sends (current second, broker lag): 5 complete seconds of 830 published/s and
+ * 841 accepted/s, then [.., 0, 0].
+ */
+export const baseSnapshot = async (): Promise<Snapshot> => {
+  const b = await fixture<Snapshot>("runs-id-metrics.json");
+  const t0 = 1796811705;
+  const series = (v: number): Array<[number, number]> => Array.from({ length: 8 }, (_, i) => [t0 + i, i < 6 ? v : 0]);
+  return { ...b, throughput: { ...b.throughput, published_per_s: series(830), accepted_per_s: series(841) } };
+};
 export const baseStatus = () => fixture<Status>("runs-id.json");
 
 const s = (value: number, labels: Record<string, string> = {}): Sample => ({ labels, value });

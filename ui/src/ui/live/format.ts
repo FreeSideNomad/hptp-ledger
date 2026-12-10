@@ -25,8 +25,16 @@ export const fmtBytes = (n: number | null | undefined): string => {
   return `${i === 0 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
 };
 
-/** The newest value of a per-second series; null when it is empty or missing. */
-export const lastValue = (s: Array<[number, number]> | undefined): number | null => s?.at(-1)?.[1] ?? null;
+/**
+ * The rate of a harness per-second series: the mean of the 5 complete seconds before its newest 2
+ * buckets. The newest bucket is the current, partial second; published/s is bucketed by broker
+ * time, which lags a second or two behind. Zeros inside the window (simulated-day barriers) count.
+ * Fewer than 5 complete seconds average what there is; none at all is null.
+ */
+export function recentRate(s: Array<[number, number]> | undefined): number | null {
+  const w = (s ?? []).slice(0, -2).slice(-5);
+  return w.length === 0 ? null : w.reduce((a, x) => a + x[1], 0) / w.length;
+}
 
 export type Samples = Sample[] | null | undefined;
 /** The sum of a query's samples; null when the query failed or has not answered. */

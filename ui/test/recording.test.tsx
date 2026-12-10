@@ -219,6 +219,18 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     expect(within(d.getByRole("region", { name: "KPI p99 accept" })).getByText(/ms$/)).toBeTruthy();
   });
 
+  test("the KPI tiles read complete seconds: published/s is non-zero mid-run although the newest bucket is partial", async () => {
+    const run = ended("passed").run_id;
+    const mid = S.filter((r) => r.run === run && r.event === "snapshot").map((r) => r.data as t.Snapshot).find((x) => x.at.startsWith("2026-12-09T19:53:09"))!;
+    const ser = mid.throughput.published_per_s;
+    expect(ser.at(-1)![1]).toBe(0); // the recorded newest bucket is partial
+    runStore.setState({ runId: run, status: ended("passed"), snapshots: [mid], findings: [], streaming: false, error: null });
+    const d = render(<Kpis />);
+    // (276 + 276 + 0 + 433 + 395) / 5, the 5 seconds before the newest 2 buckets
+    expect(within(d.getByRole("region", { name: "KPI published/s" })).getByText("276")).toBeTruthy();
+    expect(within(d.getByRole("region", { name: "KPI accepted/s" })).queryByText("—")).toBeNull();
+  });
+
   test("the history screen lists every recorded run and charts the ones with comparison fields", async () => {
     const h = createHistoryStore({ runs: () => harness.runs(), results: (id) => harness.results(id) });
     await h.getState().loadRuns();

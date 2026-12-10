@@ -5,29 +5,28 @@ import { useRun } from "../../store/run";
 import { epochSeconds, type Snapshot } from "../../api/types";
 import { fmt } from "./format";
 
-/** A gap of more than this many seconds between two snapshots is drawn as a gap. */
-const GAP_S = 2;
+/** The window the chart shows, in seconds. */
+const WINDOW_S = 300;
+/** The newest buckets of a harness series that are not complete: the current second and the broker-time lag. */
+const PARTIAL = 2;
 
 /**
- * [seconds, published/s, queue depth] for the stored snapshots, one point per second. Where more
- * than 2 s pass between two snapshots a null point follows the earlier one, so uPlot draws a gap.
+ * [seconds, published/s, queue depth], one point per second. Published/s is the newest snapshot's
+ * `published_per_s` series without its last 2 (partial) buckets, so it is continuous. Queue depth
+ * is each stored snapshot's `queue.depth` at its second (`Snapshot.at`); null where no snapshot
+ * fell in that second, or where the depth was not yet sampled, so uPlot draws a gap.
  */
 export function chartData(snaps: Snapshot[]): [number[], Array<number | null>, Array<number | null>] {
-  const xs: number[] = [], pub: Array<number | null> = [], depth: Array<number | null> = [];
-  for (const s of snaps) {
-    const p = s.throughput.published_per_s.at(-1);
-    const x = p ? p[0] : epochSeconds(s.at);
-    const prev = xs[xs.length - 1];
-    if (prev !== undefined && x <= prev) continue; // one point per second, in order
-    if (prev !== undefined && x - prev > GAP_S) { xs.push(prev + 1); pub.push(null); depth.push(null); }
-    xs.push(x); pub.push(p ? p[1] : 0); depth.push(s.queue.depth);
-  }
-  return [xs, pub, depth];
+  const newest = snaps.at(-1);
+  const series = (newest?.throughput.published_per_s ?? []).slice(0, -PARTIAL).slice(-WINDOW_S);
+  const depthAt = new Map<number, number | null>();
+  for (const s of snaps) depthAt.set(epochSeconds(s.at), s.queue.depth);
+  return [series.map(([t]) => t), series.map(([, v]) => v), series.map(([t]) => depthAt.get(t) ?? null)];
 }
 
 const axis = { stroke: "#9a9fcc", grid: { stroke: "#23234a", width: 1 }, ticks: { stroke: "#23234a" } };
 
-/** The last 300 s of published/s (cyan, left) and queue depth (amber dashed, right). */
+/** The last 300 s of complete-second published/s (cyan, left) and queue depth (amber dashed, right). */
 export function RecentChart() {
   const snaps = useRun((s) => s.snapshots);
   const data = useMemo(() => chartData(snaps), [snaps]);
@@ -69,7 +68,7 @@ export function RecentChart() {
     <section className="card chart-card" aria-label="Recent throughput">
       <div className="cap"><span>published/s and queue depth (last 300 s)</span><span style={{ color: "var(--text-cyan)" }}>{last === undefined ? "—" : fmt(last)}</span></div>
       <div ref={host} role="img" aria-label="published per second and queue depth over the last 300 seconds" />
-      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Gaps are seconds with no snapshot.</div>
+      <div className="mono-muted"><span style={{ color: "var(--text-cyan)" }}>━</span> published/s (left) <span style={{ color: "var(--text-amber)" }}>┅</span> queue depth (right). Published/s is complete seconds only; queue depth has gaps where no snapshot fell in a second.</div>
     </section>
   );
 }

@@ -1,5 +1,5 @@
 import { useRun } from "../../store/run";
-import { DASH, fmt, fmtMs, lastValue } from "./format";
+import { DASH, fmt, fmtMs, recentRate } from "./format";
 
 function Tile({ label, value, color, source }: { label: string; value: string; color: string; source: string }) {
   return (
@@ -19,8 +19,8 @@ export function Kpis() {
   const depth = snap?.queue.depth ?? null;
   return (
     <div className="kpis">
-      <Tile label="published/s" value={snap ? fmt(lastValue(snap.throughput.published_per_s)) : DASH} color="var(--text-cyan)" source="harness Snapshot.throughput.published_per_s" />
-      <Tile label="accepted/s" value={snap ? fmt(lastValue(snap.throughput.accepted_per_s)) : DASH} color="var(--text-cyan)" source="harness Snapshot.throughput.accepted_per_s" />
+      <Tile label="published/s" value={snap ? fmt(recentRate(snap.throughput.published_per_s)) : DASH} color="var(--text-cyan)" source="harness Snapshot.throughput.published_per_s, 5 s mean" />
+      <Tile label="accepted/s" value={snap ? fmt(recentRate(snap.throughput.accepted_per_s)) : DASH} color="var(--text-cyan)" source="harness Snapshot.throughput.accepted_per_s, 5 s mean" />
       <Tile label="p99 accept" value={fmtMs(snap?.latency_ms.accept.p99)} color="var(--text-lime)" source="harness Snapshot.latency_ms.accept" />
       <Tile label="p99 publish" value={fmtMs(snap?.latency_ms.publish.p99)} color="var(--text-lime)" source="harness Snapshot.latency_ms.publish" />
       <Tile label="queue depth" value={fmt(depth)} color={depth !== null && depth > 2000 ? "var(--text-magenta)" : depth !== null && depth > 300 ? "var(--text-amber)" : "var(--text-cyan)"} source="harness Snapshot.queue (pgmq.metrics)" />
