@@ -603,6 +603,8 @@ pub struct Summary {
     pub faults: Vec<String>,
     /// Rows of `ledger_entry` at the end.
     pub ledger_rows_end: Option<i64>,
+    /// The drain's timeline and per-consumer completion (`results.json`'s `drain`).
+    pub drain: Option<crate::outputs::DrainReport>,
 }
 
 /// A stack reset's progress (`GET /stack`'s `reset`).
@@ -1158,6 +1160,7 @@ impl RunControl {
             "sent": summary.sent,
             "accepted": summary.accepted,
             "faults": summary.faults,
+            "drain": summary.drain.as_ref().map(crate::outputs::DrainReport::to_json),
             "findings": { "expected": counts.expected, "unexpected": counts.unexpected },
             "error": error,
             "snapshot": snapshot,
@@ -1650,7 +1653,9 @@ impl Backend for DeployedBackend {
                             )
                             .await?;
                         stack.begin_run().await?;
-                        let observer = Arc::new(Observer::start(&stack.brokers()).await?);
+                        let observer = Arc::new(
+                            Observer::start_with(&stack.brokers(), stack.observer_legs()).await?,
+                        );
                         drive_profiled(profile, stack, run, observer).await
                     }),
                     Err(e) => Err(format!("the run's runtime: {e}")),
@@ -1764,6 +1769,7 @@ pub async fn drive_sampled(
         accepted: o.accepted,
         faults: o.faults,
         ledger_rows_end: o.ledger_rows,
+        drain: o.drain,
     })
 }
 

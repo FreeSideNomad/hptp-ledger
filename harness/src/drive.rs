@@ -260,6 +260,8 @@ pub struct RunOutcome {
     pub rewritten: Option<(i64, i64)>,
     /// Rows of `ledger_entry` at the end.
     pub ledger_rows: Option<i64>,
+    /// The drain's timeline and per-consumer completion, when the run drained.
+    pub drain: Option<outputs::DrainReport>,
 }
 
 impl RunOutcome {
@@ -787,6 +789,8 @@ impl Driver {
         }
 
         let mut last_closed = false;
+        // the drain's timeline (profiling spec, "The drain, per consumer"), once it ran
+        let mut drain: Option<outputs::DrainReport> = None;
         if !stopped {
             // the last day: the clock moves once more, and every account closes the last day
             control.set(RunState::Draining);
@@ -809,12 +813,13 @@ impl Driver {
             })
             .await?;
             last_closed = true;
+            let closes_ms = now_ms();
             let new = self.verify_day(last, &mut recorded);
             self.found(control, &mut findings, new);
             let new = self.verify_day(after, &mut recorded);
             self.found(control, &mut findings, new);
             control.set_phase(Phase::Drain);
-            let new = outputs::drain(
+            let drained = outputs::drain(
                 self.stack.as_ref(),
                 &self.observer,
                 &self.transits(),
@@ -823,7 +828,10 @@ impl Driver {
                 self.profile.drain_timeout,
             )
             .await;
-            self.found(control, &mut findings, new);
+            self.found(control, &mut findings, drained.findings);
+            let mut report = drained.report;
+            report.timeline.last_day_closes_ms = Some(closes_ms);
+            drain = Some(report);
         }
 
         control.set(RunState::Verifying);
@@ -917,6 +925,10 @@ impl Driver {
                 kept = Some(read);
             }
         }
+        if let Some(report) = &mut drain {
+            report.timeline.verify_end_ms = Some(now_ms());
+            report.timeline.queue_empty_ms = self.measure().and_then(|m| m.queue_emptied_ms());
+        }
         let queued: i64 = admin
             .query_one(
                 "SELECT total_messages FROM pgmq.metrics($1)",
@@ -958,6 +970,7 @@ impl Driver {
             faults: std::mem::take(&mut *self.applied.lock().expect("the faults")),
             rewritten,
             ledger_rows,
+            drain,
         })
     }
 

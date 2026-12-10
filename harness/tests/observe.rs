@@ -217,3 +217,127 @@ fn the_record_counts_outcomes_per_second_and_by_type() {
     assert_eq!(o.published.get(&1_700_000_000), Some(&1));
     assert_eq!(o.by_type.get("deposited"), Some(&1));
 }
+
+// The observer's own event legs (profiling spec, "The event legs"; Decisions: the observer's
+// legs are kept in HDR histograms, and left out in host mode).
+
+mod legs {
+    use harness::observe::{Record, stamps};
+    use rdkafka::Timestamp;
+    use rdkafka::message::{Header, OwnedHeaders, OwnedMessage};
+    use stages::{ACCEPTED_AT_HEADER, HANDLED_AT_HEADER};
+
+    /// Accepted at T, handled 2 ms later, appended to the log 3 ms after that.
+    const T_US: i64 = 1_800_000_000_000_000;
+
+    fn stamped(accepted: Option<&str>, handled: Option<&str>, append_ms: i64) -> OwnedMessage {
+        let mut h = OwnedHeaders::new();
+        if let Some(a) = accepted {
+            h = h.insert(Header {
+                key: ACCEPTED_AT_HEADER,
+                value: Some(a),
+            });
+        }
+        if let Some(v) = handled {
+            h = h.insert(Header {
+                key: HANDLED_AT_HEADER,
+                value: Some(v),
+            });
+        }
+        OwnedMessage::new(
+            Some(b"{}".to_vec()),
+            Some(b"7".to_vec()),
+            "events".into(),
+            Timestamp::LogAppendTime(append_ms),
+            0,
+            1,
+            Some(h),
+        )
+    }
+
+    fn a_stamped_message() -> OwnedMessage {
+        stamped(
+            Some(&T_US.to_string()),
+            Some(&(T_US + 2_000).to_string()),
+            (T_US + 5_000) / 1000,
+        )
+    }
+
+    /// One value in an HDR histogram, within its 3 significant digits.
+    fn one(h: &hdrhistogram::Histogram<u64>, us: u64) {
+        assert_eq!(h.len(), 1);
+        assert!(h.equivalent(h.max(), us), "{} is not {us}", h.max());
+    }
+
+    #[test]
+    fn a_stamped_message_gives_the_four_observer_legs() {
+        let mut r = Record::with_legs();
+        // observed 4 ms after the append
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        let legs = r.legs().expect("legs on");
+        one(legs.queue_wait.histogram(), 2_000);
+        one(legs.ledger_to_kafka.histogram(), 3_000);
+        one(legs.kafka_to_consumer.histogram(), 4_000);
+        one(legs.accept_to_applied.histogram(), 9_000);
+        let names: Vec<&str> = legs.all().iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "queue_wait",
+                "ledger_to_kafka",
+                "kafka_to_consumer",
+                "accept_to_applied"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_stamps_in_debeziums_timestamp_form_are_read() {
+        let mut r = Record::with_legs();
+        let m = stamped(
+            Some("2027-01-15T12:00:00.000000Z"),
+            Some("2027-01-15T12:00:00.001500Z"),
+            0,
+        );
+        // no LogAppendTime: no legs
+        r.stamped(&stamps(&m), T_US);
+        assert_eq!(r.legs().unwrap().queue_wait.histogram().len(), 0);
+        let append_ms = "2027-01-15T12:00:00.004Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let m = stamped(
+            Some("2027-01-15T12:00:00.000000Z"),
+            Some("2027-01-15T12:00:00.001500Z"),
+            append_ms,
+        );
+        r.stamped(&stamps(&m), append_ms * 1000 + 1_000);
+        let legs = r.legs().unwrap();
+        one(legs.queue_wait.histogram(), 1_500);
+        one(legs.ledger_to_kafka.histogram(), 2_500);
+        one(legs.kafka_to_consumer.histogram(), 1_000);
+        one(legs.accept_to_applied.histogram(), 5_000);
+    }
+
+    #[test]
+    fn an_unstamped_message_records_no_leg() {
+        // a sweep's roll, a day-end event: no stamps
+        let mut r = Record::with_legs();
+        r.stamped(&stamps(&stamped(None, None, T_US / 1000)), T_US + 1_000);
+        r.stamped(
+            &stamps(&stamped(Some(&T_US.to_string()), None, T_US / 1000)),
+            T_US + 1_000,
+        );
+        for (_, h) in r.legs().unwrap().all() {
+            assert_eq!(h.histogram().len(), 0);
+        }
+    }
+
+    #[test]
+    fn in_host_mode_there_are_no_observer_legs() {
+        // the observer's clock is the host's, not the Docker VM's: legs are off
+        let mut r = Record::new();
+        r.stamped(&stamps(&a_stamped_message()), T_US + 9_000);
+        assert!(r.legs().is_none());
+    }
+}

@@ -9,7 +9,7 @@
 //! plan 9's types. What is read is plain data, so a check can be given a corrupted copy.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Decimal128Type, Int32Type, Int64Type};
@@ -17,6 +17,7 @@ use arrow_array::{Array, RecordBatch};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use ledger::repair::AccountSnapshot;
@@ -28,8 +29,9 @@ use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Offset, TopicPartitionList};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::observe::{Copy, Observer, TOPIC, hex};
 use crate::stack::{ARCHIVE_BUCKET, GL_BUCKET, GROUPS, RECON_BUCKET, Stack, product_path};
@@ -561,7 +563,7 @@ pub async fn read_recon(store: &dyn ObjectStore, keys: &[(i32, Date)]) -> ReconR
 
 /// Each consumer group's lag in messages (high watermark minus committed offset, summed over
 /// the partitions; a partition with no commit counts whole), and the topic's message count.
-pub fn lags(brokers: &str) -> Result<(BTreeMap<String, i64>, i64), String> {
+pub fn lags(brokers: &str) -> Result<Lags, String> {
     let probe: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .create()
@@ -612,56 +614,98 @@ pub fn lags(brokers: &str) -> Result<(BTreeMap<String, i64>, i64), String> {
     Ok((lags, total))
 }
 
-/// What the drain still waits for; empty when every output is there.
+/// Each consumer group's lag by name, and the topic's message count, as [`lags`] gives them.
+pub type Lags = (BTreeMap<String, i64>, i64);
+
+/// Each consumer group's lag and the topic's message count, as [`lags`] gives them: the drain's
+/// seam, so a test can script them.
+pub trait LagSource: Send + Sync {
+    fn lags(&self) -> BoxFuture<'_, Result<Lags, String>>;
+}
+
+/// The real [`LagSource`]: [`lags`] on the stack's brokers, read on each call (a restarted
+/// broker listens elsewhere).
+pub struct KafkaLags<'a>(pub &'a dyn Stack);
+
+impl LagSource for KafkaLags<'_> {
+    fn lags(&self) -> BoxFuture<'_, Result<Lags, String>> {
+        let brokers = self.0.brokers();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || lags(&brokers))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+    }
+}
+
+/// How many messages the observer has read: the drain's other seam.
+pub trait MessageCount: Send + Sync {
+    fn messages(&self) -> u64;
+}
+
+impl MessageCount for Observer {
+    fn messages(&self) -> u64 {
+        self.record().messages()
+    }
+}
+
+/// What the drain still waits for; empty when every output is there. Each output path is
+/// entered in `present` with the time it was first seen; each group's lag in `lag`.
 async fn missing(
     stack: &dyn Stack,
-    observer: &Observer,
+    lag_source: &dyn LagSource,
+    seen: &dyn MessageCount,
     keys: &[(i32, Date)],
-    present: &mut BTreeSet<String>,
-) -> Vec<String> {
+    present: &mut BTreeMap<String, i64>,
+    now: i64,
+) -> (Vec<String>, Option<BTreeMap<String, i64>>) {
     let mut missing = Vec::new();
-    let brokers = stack.brokers();
-    let lag = tokio::task::spawn_blocking(move || lags(&brokers)).await;
-    match lag {
-        Ok(Ok((lags, total))) => {
-            for (name, n) in lags {
-                if n > 0 {
+    let mut lag = None;
+    match lag_source.lags().await {
+        Ok((lags, total)) => {
+            for (name, n) in &lags {
+                if *n > 0 {
                     missing.push(format!("the {name}'s lag is {n}"));
                 }
             }
-            let read = observer.record().messages() as i64;
+            lag = Some(lags);
+            let read = seen.messages() as i64;
             if read < total {
                 missing.push(format!("observe has read {read} of {total} messages"));
             }
         }
-        Ok(Err(e)) => missing.push(format!("the lags: {e}")),
         Err(e) => missing.push(format!("the lags: {e}")),
     }
     let gl = stack.objects(GL_BUCKET);
     let recon = stack.objects(RECON_BUCKET);
     for (t, d) in keys {
         let wanted = [
-            (gl.as_ref(), format!("gl/dt={d}/transit={t}/_manifest.json")),
-            (
-                recon.as_ref(),
-                format!("reports/dt={d}/transit={t}/day-end.json"),
-            ),
+            (gl.as_ref(), gl_manifest(*t, *d)),
+            (recon.as_ref(), day_end(*t, *d)),
             (recon.as_ref(), recon::check::path(*t, *d, "gl")),
             (recon.as_ref(), recon::check::path(*t, *d, "readstore")),
         ];
         for (store, path) in wanted {
-            if present.contains(&path) {
+            if present.contains_key(&path) {
                 continue;
             }
             match store.head(&ObjectPath::from(path.as_str())).await {
                 Ok(_) => {
-                    present.insert(path);
+                    present.insert(path, now);
                 }
                 Err(_) => missing.push(path),
             }
         }
     }
-    missing
+    (missing, lag)
+}
+
+fn gl_manifest(transit: i32, day: Date) -> String {
+    format!("gl/dt={day}/transit={transit}/_manifest.json")
+}
+
+fn day_end(transit: i32, day: Date) -> String {
+    format!("reports/dt={day}/transit={transit}/day-end.json")
 }
 
 fn short(items: &[String]) -> String {
@@ -691,12 +735,204 @@ async fn late_files(recon: &dyn ObjectStore) -> Result<BTreeSet<String>, String>
         .collect())
 }
 
+/// The run's end, from the queue emptying (profiling spec, "The drain, per consumer"), in
+/// milliseconds since the epoch on the harness's clock; `None` where not reached. The drain
+/// fills its start and end; the driver the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Timeline {
+    /// The command queue's depth sampled 0 after its last non-zero sample.
+    pub queue_empty_ms: Option<i64>,
+    /// Every account's close of the last day read by the observer.
+    pub last_day_closes_ms: Option<i64>,
+    pub drain_start_ms: Option<i64>,
+    pub drain_end_ms: Option<i64>,
+    /// The checks after the drain (V3's end checks, V4 to V9) done.
+    pub verify_end_ms: Option<i64>,
+}
+
+/// Reconciliation's check objects for one source, timed from that source's own completion.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CheckTiming {
+    /// The source's last check object first seen.
+    pub completed_ms: Option<i64>,
+    /// `completed_ms` less the source's completion: recon's share (negative if the check came
+    /// first, as when a lag rises again after the check).
+    pub after_source_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ReconCompletion {
+    /// Every `day-end.json` present.
+    pub completed_ms: Option<i64>,
+    /// By source (`gl`, `readstore`).
+    pub checks: BTreeMap<String, CheckTiming>,
+}
+
+/// Each consumer's completion on its own outputs: the GL's day manifests all present; the read
+/// store's and the archiver's lag 0 for the last time; recon's `day-end.json` all present, its
+/// check objects apart. An output present at the drain's first poll counts at the drain's start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PerConsumer {
+    pub gl: Option<i64>,
+    pub readstore: Option<i64>,
+    pub archiver: Option<i64>,
+    pub recon: ReconCompletion,
+    /// The consumers that finished last (several when they finished at the same poll); empty
+    /// while one is unfinished.
+    pub last: Vec<String>,
+}
+
+/// The drain's timeline and per-consumer completion (`results.json`'s `drain`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    pub timeline: Timeline,
+    pub per_consumer: PerConsumer,
+}
+
+impl DrainReport {
+    /// The timeline's events in order: the queue empty, the last day's closes, the drain's start,
+    /// each consumer's completion (by time), the drain's end, the verify's end. Those not reached
+    /// are left out.
+    pub fn events(&self) -> Vec<(String, i64)> {
+        let t = &self.timeline;
+        let c = &self.per_consumer;
+        let mut done: Vec<(String, i64)> = [
+            ("gl", c.gl),
+            ("readstore", c.readstore),
+            ("archiver", c.archiver),
+            ("recon", c.recon.completed_ms),
+        ]
+        .into_iter()
+        .filter_map(|(n, at)| Some((format!("{n}_complete"), at?)))
+        .collect();
+        done.sort_by_key(|(_, at)| *at);
+        let mut out: Vec<(String, i64)> = [
+            ("queue_empty", t.queue_empty_ms),
+            ("last_day_closes", t.last_day_closes_ms),
+            ("drain_start", t.drain_start_ms),
+        ]
+        .into_iter()
+        .filter_map(|(n, at)| Some((n.to_string(), at?)))
+        .collect();
+        out.extend(done);
+        out.extend(
+            [
+                ("drain_end", t.drain_end_ms),
+                ("verify_end", t.verify_end_ms),
+            ]
+            .into_iter()
+            .filter_map(|(n, at)| Some((n.to_string(), at?))),
+        );
+        out
+    }
+
+    /// `results.json`'s `drain`: `timeline`, the events in order as `{event, at_ms}`, and
+    /// `per_consumer`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let timeline: Vec<serde_json::Value> = self
+            .events()
+            .into_iter()
+            .map(|(event, at)| serde_json::json!({ "event": event, "at_ms": at }))
+            .collect();
+        serde_json::json!({
+            "timeline": timeline,
+            "per_consumer": self.per_consumer,
+        })
+    }
+}
+
+/// What the drain found: its liveness findings, and its part of the timeline.
+#[derive(Clone, Debug, Default)]
+pub struct Drained {
+    pub findings: Vec<Finding>,
+    pub report: DrainReport,
+}
+
+/// The drain's own record as it polls: the outputs' first sightings and each group's last move
+/// to lag 0.
+struct Tracked {
+    present: BTreeMap<String, i64>,
+    /// Since when each group's lag has been 0; absent while it is not.
+    zero_since: BTreeMap<String, i64>,
+}
+
+impl Tracked {
+    fn lags(&mut self, lags: &BTreeMap<String, i64>, now: i64) {
+        for (name, n) in lags {
+            if *n > 0 {
+                self.zero_since.remove(name);
+            } else {
+                self.zero_since.entry(name.clone()).or_insert(now);
+            }
+        }
+    }
+
+    /// The latest first sighting of `paths`, once all are present.
+    fn all(&self, paths: impl IntoIterator<Item = String>) -> Option<i64> {
+        let mut last = None;
+        for p in paths {
+            let at = *self.present.get(&p)?;
+            last = Some(last.map_or(at, |l: i64| l.max(at)));
+        }
+        last
+    }
+
+    fn per_consumer(&self, keys: &[(i32, Date)]) -> PerConsumer {
+        let gl = self.all(keys.iter().map(|(t, d)| gl_manifest(*t, *d)));
+        let readstore = self.zero_since.get("readstore").copied();
+        let archiver = self.zero_since.get("archiver").copied();
+        let checks = SOURCES
+            .iter()
+            .map(|source| {
+                let completed =
+                    self.all(keys.iter().map(|(t, d)| recon::check::path(*t, *d, source)));
+                let from = match *source {
+                    "gl" => gl,
+                    _ => readstore,
+                };
+                let timing = CheckTiming {
+                    completed_ms: completed,
+                    after_source_ms: completed.zip(from).map(|(c, f)| c - f),
+                };
+                (source.to_string(), timing)
+            })
+            .collect();
+        let recon = ReconCompletion {
+            completed_ms: self.all(keys.iter().map(|(t, d)| day_end(*t, *d))),
+            checks,
+        };
+        let done = [
+            ("gl", gl),
+            ("readstore", readstore),
+            ("archiver", archiver),
+            ("recon", recon.completed_ms),
+        ];
+        let last = match done.iter().map(|(_, at)| *at).collect::<Option<Vec<i64>>>() {
+            Some(ats) => {
+                let max = ats.into_iter().max();
+                done.iter()
+                    .filter(|(_, at)| *at == max)
+                    .map(|(n, _)| n.to_string())
+                    .collect()
+            }
+            None => vec![],
+        };
+        PerConsumer {
+            gl,
+            readstore,
+            archiver,
+            recon,
+            last,
+        }
+    }
+}
+
 /// The drain: polls, every second and for at most `timeout`, until the read store's, the GL's
 /// and the archiver's lag is 0, `observe` has read every message, every (transit, day) of
 /// `first..=last` has the GL's manifest, `day-end.json` and both check objects, and
 /// reconciliation's `late/` files (a fault's late arrivals) have not changed for
 /// [`LATE_QUIET`]. What is still missing then, or a consumer that stopped, is a liveness
-/// finding.
+/// finding. The lags are Kafka's ([`KafkaLags`]), the observer's count its record's.
 pub async fn drain(
     stack: &dyn Stack,
     observer: &Observer,
@@ -704,35 +940,71 @@ pub async fn drain(
     first: Date,
     last: Date,
     timeout: Duration,
-) -> Vec<Finding> {
+) -> Drained {
+    drain_with(
+        stack,
+        &KafkaLags(stack),
+        observer,
+        transits,
+        first,
+        last,
+        timeout,
+    )
+    .await
+}
+
+/// [`drain`] with its lags and the observer's count from `lag_source` and `seen`. Each poll's
+/// time is the harness's wall clock at the drain's start plus tokio's elapsed time, so a test on
+/// tokio's paused clock sees whole seconds.
+pub async fn drain_with(
+    stack: &dyn Stack,
+    lag_source: &dyn LagSource,
+    seen: &dyn MessageCount,
+    transits: &[i32],
+    first: Date,
+    last: Date,
+    timeout: Duration,
+) -> Drained {
     let keys: Vec<(i32, Date)> = transits
         .iter()
         .flat_map(|t| run_days(first, last).into_iter().map(move |d| (*t, d)))
         .collect();
     let start = Instant::now();
-    let mut present = BTreeSet::new();
+    let start_ms = crate::measure::now_ms();
+    let now = || start_ms + start.elapsed().as_millis() as i64;
+    let mut tracked = Tracked {
+        present: BTreeMap::new(),
+        zero_since: BTreeMap::new(),
+    };
     let recon = stack.objects(RECON_BUCKET);
     // the late files as last listed, and since when they are so
     let mut late: Option<(BTreeSet<String>, Instant)> = None;
-    loop {
+    let findings = loop {
         let stopped = stack.consumer_failures().await;
         if !stopped.is_empty() {
-            return stopped
+            break stopped
                 .into_iter()
                 .map(|s| Finding::new(Check::Liveness, format!("a consumer stopped: {s}")))
                 .collect();
         }
-        let mut left = missing(stack, observer, &keys, &mut present).await;
+        let at = now();
+        let (mut left, lags) =
+            missing(stack, lag_source, seen, &keys, &mut tracked.present, at).await;
+        if let Some(lags) = &lags {
+            tracked.lags(lags, at);
+        }
         if left.is_empty() {
             match late_files(recon.as_ref()).await {
-                Ok(now) => match &late {
-                    Some((then, since)) if *then == now && since.elapsed() >= LATE_QUIET => {
+                Ok(listed) => match &late {
+                    Some((then, since)) if *then == listed && since.elapsed() >= LATE_QUIET => {
                         tracing::info!("drained in {:?}", start.elapsed());
-                        return vec![];
+                        break vec![];
                     }
-                    Some((then, _)) if *then == now => left.push("the late/ files settling".into()),
+                    Some((then, _)) if *then == listed => {
+                        left.push("the late/ files settling".into())
+                    }
                     _ => {
-                        late = Some((now, Instant::now()));
+                        late = Some((listed, Instant::now()));
                         left.push("the late/ files settling".into());
                     }
                 },
@@ -742,7 +1014,7 @@ pub async fn drain(
             late = None;
         }
         if start.elapsed() > timeout {
-            return vec![Finding::new(
+            break vec![Finding::new(
                 Check::Liveness,
                 format!(
                     "not drained within {} s: {}",
@@ -752,5 +1024,16 @@ pub async fn drain(
             )];
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    Drained {
+        findings,
+        report: DrainReport {
+            timeline: Timeline {
+                drain_start_ms: Some(start_ms),
+                drain_end_ms: Some(now()),
+                ..Timeline::default()
+            },
+            per_consumer: tracked.per_consumer(&keys),
+        },
     }
 }

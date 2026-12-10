@@ -567,6 +567,18 @@ impl Measure {
         slot.get_or_insert(s);
     }
 
+    /// When the command queue emptied (the drain timeline's start), in milliseconds on the
+    /// second: its first sample of depth 0 after its last non-zero one. `None` while it is not
+    /// empty, or was never sampled above 0.
+    pub fn queue_emptied_ms(&self) -> Option<i64> {
+        let i = self.lock();
+        let (last_busy, _) = i.queue_series.iter().rev().find(|(_, d)| **d > 0)?;
+        i.queue_series
+            .range(last_busy + 1..)
+            .next()
+            .map(|(t, _)| t * 1000)
+    }
+
     /// The queue sampled at `at_ms`.
     pub fn queue(&self, at_ms: i64, q: Queue) {
         let mut i = self.lock();
@@ -914,6 +926,27 @@ mod tests {
 
     fn day(s: &str) -> Date {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn the_queue_empties_at_its_first_0_after_its_last_non_zero_sample() {
+        let m = Measure::default();
+        assert_eq!(m.queue_emptied_ms(), None);
+        let q = |d| Queue {
+            depth: Some(d),
+            parked: Some(0),
+        };
+        m.queue(10_000, q(0));
+        // never above 0: never emptied
+        assert_eq!(m.queue_emptied_ms(), None);
+        m.queue(11_000, q(40));
+        m.queue(12_400, q(0));
+        m.queue(13_000, q(3));
+        // not empty yet
+        assert_eq!(m.queue_emptied_ms(), None);
+        m.queue(14_000, q(0));
+        m.queue(15_000, q(0));
+        assert_eq!(m.queue_emptied_ms(), Some(14_000));
     }
 
     #[test]

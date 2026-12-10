@@ -106,6 +106,12 @@ pub trait Stack: Send + Sync {
     /// the drain reports it rather than wait.
     fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>>;
     fn faults(&self) -> &dyn Faults;
+    /// Whether the observer keeps its event legs (profiling spec, Decisions): only when its
+    /// clock is the stamps' and the brokers' (the harness inside the stack's Docker VM). Not in
+    /// host mode, nor on the local stack, whose brokers run in Docker and its services here.
+    fn observer_legs(&self) -> bool {
+        false
+    }
 }
 
 /// One method per fault (spec, "How faults are applied"). Task 7 drives them from the schedule.

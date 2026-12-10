@@ -1204,6 +1204,11 @@ impl Stack for Deployed {
     fn faults(&self) -> &dyn Faults {
         self
     }
+
+    /// On the stack's network only: from the host (`HOST_LOAD=1`) the clock is the host's.
+    fn observer_legs(&self) -> bool {
+        self.reach == Reach::Network
+    }
 }
 
 impl Faults for Deployed {
@@ -1384,6 +1389,15 @@ mod tests {
         }
         assert_eq!(d.brokers().split(',').count(), 3);
         assert!(d.intake_url().starts_with("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn the_observer_keeps_its_legs_on_the_stacks_network_only() {
+        // host mode (HOST_LOAD=1): the observer's clock is the host's, not the Docker VM's
+        let host = Deployed::at(stack_dir(), Reach::Host).unwrap();
+        let net = Deployed::at(stack_dir(), Reach::Network).unwrap();
+        assert!(!host.observer_legs());
+        assert!(net.observer_legs());
     }
 
     #[test]

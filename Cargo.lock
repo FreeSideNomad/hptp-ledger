@@ -1307,6 +1307,7 @@ dependencies = [
  "serde_json",
  "service",
  "sha2 0.11.0",
+ "stages",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

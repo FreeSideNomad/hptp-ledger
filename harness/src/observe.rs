@@ -4,6 +4,11 @@
 //!
 //! [`Record`] is the pure part, fed message bytes; [`Observer`] reads Kafka into one. It reads
 //! every partition of `events` from the beginning, with no consumer group and nothing committed.
+//!
+//! With its legs on ([`Observer::start_with`]), the record also keeps each stamped event's legs
+//! up to the moment the observer reads it (profiling spec, "The event legs"), in HDR histograms
+//! ([`ObserverLegs`]). They are off in host mode: the observer's clock is then the host's, not
+//! the Docker VM's ([`crate::stack::Stack::observer_legs`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,12 +18,14 @@ use harness_model::Expected;
 use jiff::civil::Date;
 use rdkafka::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::message::Message;
-use rdkafka::{Offset, TopicPartitionList};
+use rdkafka::message::{Header, Headers, Message};
+use rdkafka::{Offset, Timestamp, TopicPartitionList};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use stages::EventStamps;
 use uuid::Uuid;
 
+use crate::measure::Latency;
 use crate::verify::{self, Check, Finding};
 
 /// The topic the connector publishes to (contract 2).
@@ -95,6 +102,58 @@ fn is_outcome(event_type: &str) -> bool {
     )
 }
 
+/// The stamps `m` carries: the two headers Debezium adds, and the broker's timestamp (the topic's
+/// `LogAppendTime`) in milliseconds. (The consumers' own `stamps.rs` read them the same way.)
+pub fn stamps<M: Message>(m: &M) -> EventStamps {
+    let ms = match m.timestamp() {
+        Timestamp::CreateTime(ms) | Timestamp::LogAppendTime(ms) => ms,
+        Timestamp::NotAvailable => 0,
+    };
+    let headers: Vec<(&str, Option<&[u8]>)> = m
+        .headers()
+        .map(|h| h.iter().map(|Header { key, value }| (key, value)).collect())
+        .unwrap_or_default();
+    EventStamps::from_headers(&headers, ms)
+}
+
+/// The observer's legs of the stamped events it read, in microseconds: the consumers' legs
+/// (`hptp_event_stage_seconds`) less `receive_to_durable`, each up to the moment it read the
+/// event. The four are recorded together, so they cover the same events, and their means add up:
+/// `accept_to_applied` is the other three's sum.
+#[derive(Clone, Debug, Default)]
+pub struct ObserverLegs {
+    pub queue_wait: Latency,
+    pub ledger_to_kafka: Latency,
+    pub kafka_to_consumer: Latency,
+    pub accept_to_applied: Latency,
+}
+
+impl ObserverLegs {
+    /// The legs of an event read at `observed_us` (microseconds since the epoch). An event without
+    /// all three stamps (a sweep's roll, a day-end event, an operator's cancel) records nothing; a
+    /// negative leg (clock skew) records as the histogram's least value.
+    pub fn record(&mut self, stamps: &EventStamps, observed_us: i64) {
+        let Some(l) = stamps.legs(observed_us, observed_us) else {
+            return;
+        };
+        let d = |us: i64| Duration::from_micros(us.max(0) as u64);
+        self.queue_wait.record(d(l.queue_wait));
+        self.ledger_to_kafka.record(d(l.ledger_to_kafka));
+        self.kafka_to_consumer.record(d(l.kafka_to_consumer));
+        self.accept_to_applied.record(d(l.accept_to_applied));
+    }
+
+    /// `(stage, histogram)` for each leg, in the spec's order.
+    pub fn all(&self) -> [(&'static str, &Latency); 4] {
+        [
+            ("queue_wait", &self.queue_wait),
+            ("ledger_to_kafka", &self.ledger_to_kafka),
+            ("kafka_to_consumer", &self.kafka_to_consumer),
+            ("accept_to_applied", &self.accept_to_applied),
+        ]
+    }
+}
+
 /// A `txn_id`'s outcome events on one booking day.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -131,11 +190,40 @@ pub struct Record {
     /// The account whose messages are kept as read ([`Record::watch`]), and those messages.
     watched: Option<i64>,
     raw: Vec<Raw>,
+    /// The observer's legs, when kept ([`Record::with_legs`]).
+    legs: Option<ObserverLegs>,
 }
 
 impl Record {
+    /// A record without the observer's legs (host mode, the local stack).
     pub fn new() -> Record {
         Record::default()
+    }
+
+    /// A record that keeps the observer's legs ([`ObserverLegs`]).
+    pub fn with_legs() -> Record {
+        Record {
+            legs: Some(ObserverLegs::default()),
+            ..Record::default()
+        }
+    }
+
+    /// Whether the observer's legs are kept.
+    pub fn legs_on(&self) -> bool {
+        self.legs.is_some()
+    }
+
+    /// An event's stamps, read at `observed_us` (microseconds since the epoch): its legs, when
+    /// they are kept.
+    pub fn stamped(&mut self, stamps: &EventStamps, observed_us: i64) {
+        if let Some(l) = &mut self.legs {
+            l.record(stamps, observed_us);
+        }
+    }
+
+    /// The observer's legs so far; `None` when they are not kept.
+    pub fn legs(&self) -> Option<&ObserverLegs> {
+        self.legs.as_ref()
     }
 
     /// One message's value, with its broker timestamp in milliseconds.
@@ -452,9 +540,16 @@ impl Drop for Observer {
 }
 
 impl Observer {
-    /// Starts reading `events` on `brokers` from the beginning of every partition. The topic
-    /// is created by the connector with the first event, so the task waits for it.
+    /// Starts reading `events` on `brokers` from the beginning of every partition, without the
+    /// observer's legs. The topic is created by the connector with the first event, so the task
+    /// waits for it.
     pub async fn start(brokers: &str) -> Result<Observer, String> {
+        Observer::start_with(brokers, false).await
+    }
+
+    /// [`Observer::start`], keeping the observer's legs when `legs` is set
+    /// ([`crate::stack::Stack::observer_legs`]).
+    pub async fn start_with(brokers: &str, legs: bool) -> Result<Observer, String> {
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("group.id", format!("harness-observer-{}", Uuid::now_v7()))
@@ -466,7 +561,11 @@ impl Observer {
             .set("auto.offset.reset", "earliest")
             .create()
             .map_err(|e| format!("observer: {e}"))?;
-        let record = Arc::new(Mutex::new(Record::new()));
+        let record = Arc::new(Mutex::new(if legs {
+            Record::with_legs()
+        } else {
+            Record::new()
+        }));
         let failure = Arc::new(Mutex::new(None));
         let task = tokio::spawn(read(consumer, record.clone(), failure.clone()));
         Ok(Observer {
@@ -520,6 +619,11 @@ impl Observer {
     pub fn outcome_count(&self, txn_id: Uuid) -> u32 {
         self.record().outcome_count(txn_id)
     }
+
+    /// The observer's legs so far, copied; `None` when they are not kept.
+    pub fn legs(&self) -> Option<ObserverLegs> {
+        self.record().legs().cloned()
+    }
 }
 
 async fn read(
@@ -562,8 +666,12 @@ async fn read(
     loop {
         match consumer.recv().await {
             Ok(m) => {
+                let observed = stages::now_us();
                 let ts = m.timestamp().to_millis();
                 let mut r = record.lock().unwrap_or_else(|p| p.into_inner());
+                if r.legs_on() {
+                    r.stamped(&stamps(&m), observed);
+                }
                 match m.payload() {
                     Some(bytes) => r.ingest_message(m.key(), bytes, ts),
                     None => r.findings.push(Finding::new(
