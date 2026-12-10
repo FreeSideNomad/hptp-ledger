@@ -5,10 +5,11 @@ use jiff::Timestamp;
 use ledger::clock::{self, Clock};
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
-use readstore::handler::{Handler, Outcome};
+use readstore::handler::{Handler, Msg, Outcome};
 use readstore::store::ReadStore;
 use rust_decimal::Decimal;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::mongo::Mongo;
@@ -83,6 +84,63 @@ pub async fn start() -> Env {
 pub async fn store(uri: &str) -> ReadStore {
     let client = mongodb::Client::with_uri_str(uri).await.unwrap();
     ReadStore::new(client, "readstore").await.unwrap()
+}
+
+/// The store in `database` of the MongoDB at `uri`: another store on the same server.
+pub async fn store_named(uri: &str, database: &str) -> ReadStore {
+    let client = mongodb::Client::with_uri_str(uri).await.unwrap();
+    ReadStore::new(client, database).await.unwrap()
+}
+
+/// `database` of the MongoDB at `uri`, for raw commands.
+pub async fn db(uri: &str, database: &str) -> mongodb::Database {
+    mongodb::Client::with_uri_str(uri)
+        .await
+        .unwrap()
+        .database(database)
+}
+
+/// Statements sent in `update` commands, by collection.
+pub type Sent = Arc<Mutex<BTreeMap<String, usize>>>;
+
+/// The store in `database`, on a client that counts the statements of every `update` command
+/// it sends to `database`, by collection.
+pub async fn counted_store(uri: &str, database: &str) -> (ReadStore, Sent) {
+    use mongodb::event::EventHandler;
+    use mongodb::event::command::CommandEvent;
+    let sent: Sent = Arc::default();
+    let mut options = mongodb::options::ClientOptions::parse(uri).await.unwrap();
+    let (counter, name) = (sent.clone(), database.to_string());
+    options.command_event_handler = Some(EventHandler::callback(move |e: CommandEvent| {
+        if let CommandEvent::Started(s) = e
+            && s.command_name == "update"
+            && s.db == name
+        {
+            let collection = s.command.get_str("update").unwrap().to_string();
+            let n = s.command.get_array("updates").map_or(0, |u| u.len());
+            *counter.lock().unwrap().entry(collection).or_default() += n;
+        }
+    }));
+    let client = mongodb::Client::with_options(options).unwrap();
+    (ReadStore::new(client, database).await.unwrap(), sent)
+}
+
+/// Another handler, on `store`, repairing from the same ledger.
+pub async fn handler_for(env: &Env, store: ReadStore) -> Handler {
+    Handler::new(store, &env.repair_url, env.rt.product().clone())
+        .await
+        .unwrap()
+}
+
+/// A message of `key` and `value`, seen at `t0`, at `offset` of partition 0.
+pub fn msg(key: &str, value: &[u8], offset: usize) -> Msg {
+    Msg {
+        key: key.to_string(),
+        value: value.to_vec(),
+        seen: t0(),
+        partition: 0,
+        offset: offset as i64,
+    }
 }
 
 /// Set the simulated clock to `local` (`YYYY-MM-DDTHH:MM`) in Toronto.
