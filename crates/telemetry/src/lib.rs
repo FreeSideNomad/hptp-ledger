@@ -188,7 +188,8 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 /// The label values in rendered Prometheus text that are outside their lists: `outcome` one of
 /// ok, rejected, transient, permanent; `by` command or catch_up; `stage` one of
 /// [`stages::STAGES`]; `status` a three-digit code or one of [`ANSWER_STATUSES`]; `kind` one of
-/// [`KINDS`] (the api's commands) or [`RECON_KINDS`] (recon's discrepancies);
+/// [`RECON_KINDS`] on a metric named `hptp_recon_*` (recon's discrepancies), else one of
+/// [`KINDS`] (the api's commands);
 /// `worker` a positive integer; `collection` one of [`COLLECTIONS`]; recon's `cause`, `object`,
 /// `store` and `source` one of [`CAUSES`], [`OBJECTS`], [`STORES`] and [`SOURCES`]. Each is
 /// `name=value`.
@@ -197,6 +198,11 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) else {
             continue;
+        };
+        let kinds: &[&str] = if line[..open].starts_with("hptp_recon_") {
+            &RECON_KINDS
+        } else {
+            &KINDS
         };
         for pair in line[open + 1..close].split(',') {
             let Some((name, value)) = pair.split_once('=') else {
@@ -212,7 +218,7 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
                     (value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()))
                         || ANSWER_STATUSES.contains(&value)
                 }
-                "kind" => KINDS.contains(&value) || RECON_KINDS.contains(&value),
+                "kind" => kinds.contains(&value),
                 "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),
                 "cause" => CAUSES.contains(&value),
                 "object" => OBJECTS.contains(&value),

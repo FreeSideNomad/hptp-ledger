@@ -5,7 +5,7 @@
 //! day before is still linked and a gap across midnight is found. A finding is reported on the
 //! day the row that shows it arrived. A gap after an account was quiet for more than a day is
 //! not seen here (the first version an audit reads of an account is not a gap); reconciliation's
-//! own chain check and the ledger comparison of each reported day are the backstop.
+//! comparisons of each reported day with the ledger are the backstop.
 use crate::error::ReconError;
 use crate::store::Store;
 use archiver::audit::Finding;

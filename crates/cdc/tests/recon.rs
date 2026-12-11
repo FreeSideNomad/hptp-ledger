@@ -805,7 +805,7 @@ async fn a_tampered_position_is_one_position_finding() {
 
 // 4
 #[tokio::test]
-async fn a_document_that_moves_before_confirmation_makes_the_object_wait() {
+async fn a_document_whose_x_moves_before_confirmation_makes_the_object_wait() {
     let mut env = start().await;
     let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
     env.feed_store().await;
@@ -829,12 +829,13 @@ async fn a_document_that_moves_before_confirmation_makes_the_object_wait() {
     assert_eq!(compared.flagged, BTreeSet::from([a]));
     assert_eq!(compared.check.postings.len(), 1);
 
-    // between the bulk read and the confirmation, the store puts the posting back and the
-    // document moves on
-    postings.insert_one(lost).await.unwrap();
-    env.mongo()
-        .collection::<Document>("accounts")
-        .update_one(doc! { "_id": a }, doc! { "$inc": { "rev": 1 } })
+    // between the bulk read and the confirmation, the document's X moves: the object waits
+    let accounts = env.mongo().collection::<Document>("accounts");
+    let moved = |late: bool| {
+        doc! { "$set": { "positions_as_of.late": late }, "$inc": { "rev": 1 } }
+    };
+    accounts
+        .update_one(doc! { "_id": a }, moved(true))
         .await
         .unwrap();
     match pass.confirm(&compared).await.unwrap() {
@@ -848,12 +849,59 @@ async fn a_document_that_moves_before_confirmation_makes_the_object_wait() {
     }
     assert_eq!(env.object(Object::ChecksReadstore, D).await, None);
 
-    let out = pass.pass().await.unwrap();
-    assert!(
-        written(&out).contains(&path(Object::ChecksReadstore, D)),
-        "{out:?}"
-    );
+    // X back as compared, and the store puts the posting back: the finding is gone when
+    // confirmed, and the object is written clean
+    accounts
+        .update_one(doc! { "_id": a }, moved(false))
+        .await
+        .unwrap();
+    postings.insert_one(lost).await.unwrap();
+    match pass.confirm(&compared).await.unwrap() {
+        Step::Written(p) => assert_eq!(p, path(Object::ChecksReadstore, D)),
+        other => panic!("{other:?}"),
+    }
     clean_readstore(&env.object(Object::ChecksReadstore, D).await.unwrap());
+}
+
+// 4c
+#[tokio::test]
+async fn a_finding_still_there_after_an_unrelated_write_is_confirmed() {
+    let mut env = start().await;
+    let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    env.mongo()
+        .collection::<Document>("postings")
+        .delete_one(
+            doc! { "account_id": a, "booking_date": D.to_string(), "posting_type": "deposit" },
+        )
+        .await
+        .unwrap();
+
+    let mut pass = env.pass();
+    pass.list().await.unwrap();
+    assert_eq!(pass.due_days(T).await.unwrap().due, [D]);
+    pass.day_end_step(T, D).await.unwrap();
+    let ReadstoreStep::Compared(compared) = pass.readstore_step(T, D).await.unwrap() else {
+        panic!("compared")
+    };
+    assert_eq!(compared.flagged, BTreeSet::from([a]));
+
+    // an unrelated write moves the document on, its X unchanged, the posting still lost:
+    // the finding is confirmed from the fresh reads and written
+    env.mongo()
+        .collection::<Document>("accounts")
+        .update_one(doc! { "_id": a }, doc! { "$inc": { "rev": 1 } })
+        .await
+        .unwrap();
+    match pass.confirm(&compared).await.unwrap() {
+        Step::Written(p) => assert_eq!(p, path(Object::ChecksReadstore, D)),
+        other => panic!("{other:?}"),
+    }
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    let postings = rs["postings"].as_array().unwrap();
+    assert_eq!(postings.len(), 1, "{rs}");
+    assert_eq!(postings[0]["account_id"], a);
 }
 
 // 4b
@@ -1141,6 +1189,51 @@ async fn a_restart_rewrites_nothing() {
     let out = env.pass().pass().await.unwrap();
     assert!(out.written.is_empty(), "{out:?}");
     assert_eq!(env.recon_bucket.puts(), puts);
+}
+
+// 9b
+#[tokio::test]
+async fn a_restart_after_day_end_and_checks_gl_reports_a_document_the_ledger_lacks() {
+    let mut env = start().await;
+    let [a, b, _] = env.day_d(AMOUNTS, &v2()).await;
+    let held = env.feed_store_but(is_day_closed(b)).await;
+    env.feed_gl().await;
+    // a document of the transit, opened by D and not ready, that the ledger does not have
+    let accounts = env.mongo().collection::<Document>("accounts");
+    let mut stray = accounts.find_one(doc! { "_id": a }).await.unwrap().unwrap();
+    let stray_id = 9_000_000_001_i64;
+    stray.insert("_id", stray_id);
+    accounts.insert_one(stray).await.unwrap();
+    accounts
+        .update_one(
+            doc! { "_id": stray_id },
+            doc! { "$set": {
+                "progress.opened_on": D.to_string(),
+                "progress.closed_through": "2027-01-03",
+            } },
+        )
+        .await
+        .unwrap();
+
+    // day-end and checks-gl are written; B holds checks-readstore
+    let out = env.pass().pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::DayEnd, D), path(Object::ChecksGl, D)]),
+        "{out:?}"
+    );
+    assert_eq!(held_by(&out, Cause::ReadstorePending)[0].accounts, vec![b]);
+
+    // after a restart, with B delivered, the stray document does not hold the day
+    env.deliver(&held).await;
+    let out = env.pass().pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::ChecksReadstore, D)]),
+        "{out:?}"
+    );
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    assert_eq!(rs["unknown_accounts"], json!([stray_id]), "{rs}");
 }
 
 // 10

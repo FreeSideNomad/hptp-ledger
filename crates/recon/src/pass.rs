@@ -370,6 +370,9 @@ fn unknown_accounts(day: Date, candidates: Vec<i64>, have: &BTreeMap<i64, Date>)
         .collect()
 }
 
+/// How many of a hold's account ids a log line names; the rest are counted only.
+const LOGGED_IDS: usize = 20;
+
 /// A transit's due days, and what holds its next one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DueDays {
@@ -763,8 +766,8 @@ impl Pass {
     }
 
     /// Compare the read store with the ledger for (transit, day), if `checks-readstore.json`
-    /// is missing: readiness first, then the ledger, the unknown documents, the positions of
-    /// the candidates and the day's postings.
+    /// is missing: the ledger (cached), readiness, the unknown documents, the positions of the
+    /// candidates and the day's postings.
     pub async fn readstore_step(
         &mut self,
         transit: i32,
@@ -832,13 +835,21 @@ impl Pass {
         }
         let docs = c.store.as_ref().expect("read");
 
-        // readiness first: no ledger read while a document opened by the day is not ready
-        // (once the ledger is read, only a counted account's document holds the day)
-        let in_ledger = |id: &i64| {
-            c.ledger
-                .as_ref()
-                .is_none_or(|l| l.accounts.iter().any(|a| a.0 == *id && a.3 <= day))
-        };
+        // the ledger (cached) before readiness: only a document of an account the ledger has
+        // opened by the day holds the day; any other is reported in `unknown_accounts`
+        if c.ledger.is_none() {
+            c.ledger = Some(self.read_ledger(transit, day).await?);
+        }
+        let opened: BTreeSet<i64> = c
+            .ledger
+            .as_ref()
+            .expect("read")
+            .accounts
+            .iter()
+            .filter(|a| a.3 <= day)
+            .map(|a| a.0)
+            .collect();
+        let in_ledger = |id: &i64| opened.contains(id);
         let not_ready: Vec<i64> = docs
             .values()
             .filter(|s| s.opened_on.is_some_and(|o| o <= day) && !s.ready(day))
@@ -850,9 +861,6 @@ impl Pass {
             return Ok(ReadstoreStep::Pending(not_ready));
         }
 
-        if c.ledger.is_none() {
-            c.ledger = Some(self.read_ledger(transit, day).await?);
-        }
         let whole = c.ledger.as_ref().expect("read");
         let restricted;
         let ledger = match account {
@@ -953,9 +961,11 @@ impl Pass {
 
     /// Confirm each candidate finding (spec "Confirmation, per account, fenced on `rev`"): the
     /// document at `rev` a, its postings of the day, the document again at `rev` b. A finding
-    /// stands if a = b = the `rev` compared, the document is ready and not diverged, its X is
-    /// the one compared, and the difference is still there. The check with the confirmed
-    /// findings, or the accounts that did not hold.
+    /// stands if a = b, the document is ready and not diverged in either read, its X is the
+    /// one compared, and the difference is still there, recomputed from these reads. The `rev`
+    /// compared need not equal a: a write since the comparison that leaves X alone changes
+    /// nothing the recomputation uses. The check with the confirmed findings, or the accounts
+    /// that did not hold.
     async fn confirmed(
         &mut self,
         c: &Compared,
@@ -971,7 +981,6 @@ impl Pass {
             let held = match (a, b, c.docs.get(id)) {
                 (Some(a), Some(b), Some(compared))
                     if a.rev == b.rev
-                        && a.rev == compared.rev
                         && !a.diverged
                         && !b.diverged
                         && a.ready(c.day)
@@ -1198,7 +1207,8 @@ impl Pass {
                 transit_id = h.transit,
                 day = %h.day,
                 cause = h.cause.label(),
-                accounts = ?h.accounts,
+                accounts = h.accounts.len(),
+                first = ?&h.accounts[..h.accounts.len().min(LOGGED_IDS)],
                 detail = h.detail.as_deref().unwrap_or(""),
                 "a transit day is overdue: held longer than RECON_OVERDUE_SECS"
             );

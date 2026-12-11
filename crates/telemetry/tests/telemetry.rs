@@ -95,6 +95,23 @@ fn recons_label_values_are_closed_lists() {
     );
 }
 
+#[test]
+fn a_kind_is_checked_against_its_own_metrics_list() {
+    let ok = concat!(
+        "hptp_api_commands_total{kind=\"deposit\"} 1\n",
+        "hptp_recon_discrepancies_total{source=\"readstore\",kind=\"position\"} 1\n",
+    );
+    assert!(unexpected_label_values(ok).is_empty(), "{ok}");
+    let bad = concat!(
+        "hptp_api_commands_total{kind=\"position\"} 1\n",
+        "hptp_recon_discrepancies_total{source=\"readstore\",kind=\"deposit\"} 1\n",
+    );
+    assert_eq!(
+        unexpected_label_values(bad),
+        ["kind=position", "kind=deposit"]
+    );
+}
+
 /// The only test here that installs the global recorder.
 #[tokio::test]
 async fn install_serves_the_counters_on_its_own_listener() {
