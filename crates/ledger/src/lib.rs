@@ -7,6 +7,7 @@ pub mod dayend;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod faults;
 pub mod forecast;
 mod laps;
 pub mod open;

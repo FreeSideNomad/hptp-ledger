@@ -20,6 +20,10 @@ tracing.workspace = true
 metrics.workspace = true
 stages.workspace = true
 
+[features]
+# Test-only fault points (`ledger::faults`): enabled by dev-dependencies only.
+test-hooks = []
+
 [dev-dependencies]
 rust_decimal_macros.workspace = true
 testcontainers.workspace = true

@@ -3,9 +3,11 @@ use crate::LedgerError;
 use crate::clock::{self, Clock};
 use crate::dayend::{self, Announcer, Rolled};
 use crate::events::AccountEvents;
+use crate::faults;
 use crate::laps::Laps;
 use crate::prepared::Prepared;
 use crate::store::{self, AccountRow, AccountUpdate, Stamps};
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -213,7 +215,8 @@ pub async fn post(
     post_with(c, &Prepared::off(), rt, clock, cmd, stamps).await
 }
 
-/// [`post`] through `p`, `c`'s statement cache (`PREPARED_STATEMENTS`).
+/// [`post`] through `p`, `c`'s statement cache (`PREPARED_STATEMENTS`): `BEGIN`, [`post_in`],
+/// `COMMIT`. A stored outcome commits a transaction that only read.
 pub async fn post_with(
     c: &mut Client,
     p: &Prepared,
@@ -225,10 +228,34 @@ pub async fn post_with(
     let mut laps = Laps::start();
     let tx = c.transaction().await?;
     laps.lap("begin");
-    store::lock_command(&tx, p, cmd.txn_id).await?;
+    let outcome = post_in(&tx, p, rt, clock, cmd, None, stamps).await?;
+    let mut laps = Laps::start();
+    tx.commit().await?;
+    laps.lap("commit");
+    Ok(outcome)
+}
+
+/// Decide a deposit or withdrawal inside the caller's transaction, idempotently by `txn_id`,
+/// and write it: no `BEGIN`, `COMMIT` or `ROLLBACK`. A stored outcome for the same command is
+/// returned without ending the transaction; one for another command is
+/// [`LedgerError::Conflict`]. With `accepted_at`, the accepted day is that instant's date in the
+/// account's zone (`date_in`, after the account is locked) instead of `cmd.accepted_on`: the
+/// batch path's upload instant (batch intake spec, "What a batch is"). The rolled days are
+/// counted (`hptp_rolls_total`) here, before the caller commits.
+pub async fn post_in(
+    c: &impl GenericClient,
+    p: &Prepared,
+    rt: &AccountTypeRuntime,
+    clock: Clock,
+    cmd: &Posting,
+    accepted_at: Option<Timestamp>,
+    stamps: Stamps,
+) -> Result<Outcome, LedgerError> {
+    let mut laps = Laps::start();
+    store::lock_command(c, p, cmd.txn_id).await?;
     laps.lap("lock_command");
     let command = canonical(cmd);
-    let stored = store::outcome(&tx, p, cmd.txn_id).await?;
+    let stored = store::outcome(c, p, cmd.txn_id).await?;
     laps.lap("outcome_lookup");
     if let Some((stored, outcome)) = stored {
         if stored != command {
@@ -237,28 +264,36 @@ pub async fn post_with(
                 cmd.txn_id
             )));
         }
-        // ended before returning, so the caller's next statement finds no transaction and
-        // the command's lock is released when this returns
-        tx.rollback().await?;
         return Ok(serde_json::from_value(outcome)?);
     }
-    let row = store::lock_account(&tx, p, cmd.account_id)
+    let row = store::lock_account(c, p, cmd.account_id)
         .await?
         .ok_or_else(|| LedgerError::NotFound(format!("account {}", cmd.account_id)))?;
     laps.lap("lock_account");
-    let now = clock::now(&tx, p, clock).await?;
+    faults::hit(cmd.txn_id, "post_in.after_lock_account").await;
+    let accepted_cmd;
+    let cmd = match accepted_at {
+        Some(t) => {
+            accepted_cmd = Posting {
+                accepted_on: Some(clock::date_in(t, &row.time_zone)?),
+                ..cmd.clone()
+            };
+            &accepted_cmd
+        }
+        None => cmd,
+    };
+    let now = clock::now(c, p, clock).await?;
     let business = clock::business_date(clock::date_in(now, &row.time_zone)?, row.open_day);
     laps.lap("clock");
     let value_date = cmd.value_date;
     let history = if value_date < business && value_date >= row.opened_on {
-        let h = store::history(&tx, p, row.id, value_date).await?;
+        let h = store::history(c, p, row.id, value_date).await?;
         laps.lap("history");
         h
     } else {
         Vec::new()
     };
     let d = decide(rt, &row, cmd, business, value_date, history)?;
-
     let mut ev = AccountEvents::new(
         row.id,
         row.transit_id,
@@ -269,7 +304,7 @@ pub async fn post_with(
     laps.lap("decide");
     let rolled_days = d.rolled.days.len();
     if rolled_days > 0 {
-        dayend::book(&tx, p, rt, &mut ev, row.id, &d.rolled.days).await?;
+        dayend::book(c, p, rt, &mut ev, row.id, &d.rolled.days).await?;
         laps.lap("roll");
     }
     if let Some(a) = d.announce {
@@ -278,7 +313,7 @@ pub async fn post_with(
     }
     let outcome = match d.step {
         Step::Posted(postings) => {
-            store::insert_ledger(&tx, p, row.id, business, Some(cmd.txn_id), &postings).await?;
+            store::insert_ledger(c, p, row.id, business, Some(cmd.txn_id), &postings).await?;
             ev.postings(rt.product(), business, Some(cmd.txn_id), &postings)?;
             Outcome::Accepted {
                 booking_date: business,
@@ -287,11 +322,10 @@ pub async fn post_with(
             }
         }
         Step::Rejected { reason, rule } => {
-            let posting_type = cmd.kind.posting_type();
             ev.rejected(
                 business,
                 cmd.txn_id,
-                posting_type,
+                cmd.kind.posting_type(),
                 cmd.amount,
                 value_date,
                 &reason,
@@ -310,21 +344,13 @@ pub async fn post_with(
         last_hash: ev.last_hash(),
         ..d.update
     };
-    store::update_account(&tx, p, row.id, &update).await?;
-    store::insert_outbox(&tx, p, &ev.rows, stamps).await?;
+    store::update_account(c, p, row.id, &update).await?;
+    faults::hit(cmd.txn_id, "post_in.after_update_account").await;
+    store::insert_outbox(c, p, &ev.rows, stamps).await?;
     if !matches!(outcome, Outcome::UnderRepair { .. }) {
-        store::record_outcome(
-            &tx,
-            p,
-            cmd.txn_id,
-            &command,
-            &serde_json::to_value(&outcome)?,
-        )
-        .await?;
+        store::record_outcome(c, p, cmd.txn_id, &command, &serde_json::to_value(&outcome)?).await?;
     }
     laps.lap("write");
-    tx.commit().await?;
-    laps.lap("commit");
     dayend::count_rolled_days(rolled_days, dayend::RolledBy::Command);
     Ok(outcome)
 }
