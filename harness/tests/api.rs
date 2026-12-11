@@ -25,7 +25,7 @@ use tower::ServiceExt;
 const PORT: u16 = 8090;
 const UI: &str = "http://localhost:5173";
 
-/// A scripted run: running on its first day, one expected finding and one `202`, until it is
+/// A scripted run: running on its first day, one expected finding and one decided answer, until it is
 /// stopped (`stopped`) or released (`passed`, drained).
 struct Fake {
     kind: StackKind,
@@ -83,7 +83,8 @@ impl Backend for Fake {
             run.set(RunState::Running);
             run.set_day(profile.first_day);
             run.set_phase(Phase::Intake);
-            run.measure().accepted(now_ms(), Duration::from_millis(4));
+            run.measure()
+                .decided(now_ms(), Duration::from_millis(4), "deposit", "accepted");
             let mut f = Finding::new(Check::V7, "in accounts_failed");
             f.expected = true;
             run.add_findings(&[f.clone()]);
@@ -107,7 +108,7 @@ impl Backend for Fake {
                         findings: vec![f],
                         drained: true,
                         sent: 1,
-                        accepted: 1,
+                        decided: 1,
                         ledger_rows_end: Some(42),
                         ..Summary::default()
                     });
@@ -426,6 +427,19 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
         })
     );
     assert_eq!(r["ledger_rows_end"], 42);
+    // sync-posting: commands decided, and the old name kept as an alias for one release
+    assert_eq!(r["decided"], 1);
+    assert_eq!(r["accepted"], 1);
+    assert_eq!(r["unresolved"], 0);
+    for k in [
+        "decided_per_s_median",
+        "decided_per_s_p5",
+        "answered_p99_ms",
+    ] {
+        assert!(r["headline"].get(k).is_some(), "headline.{k}");
+    }
+    assert!(r["figures"]["latency_ms"].get("answered").is_some());
+    assert!(r["figures"]["latency_ms"].get("accept").is_some());
     assert_eq!(
         r["metrics"],
         json!({ "on": false, "scrape_interval_s": null })

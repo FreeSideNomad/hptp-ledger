@@ -366,3 +366,38 @@ mod legs {
         }
     }
 }
+
+/// Sync-posting spec, "The observer": each outcome event's type and reason are kept per
+/// `txn_id`, for V3 to hold the answer to.
+#[test]
+fn each_outcomes_type_and_reason_are_kept() {
+    let (deposit, refused) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    let posted = json!({
+        "event_type": "deposited", "account_id": ACCOUNT, "transit_id": 1, "version": 1,
+        "booking_date": "2027-01-04", "prev_hash": null, "txn_id": deposit,
+    })
+    .to_string()
+    .into_bytes();
+    let rejected = json!({
+        "event_type": "transaction_rejected", "account_id": ACCOUNT, "transit_id": 1,
+        "version": 2, "booking_date": "2027-01-04", "prev_hash": hash(&posted),
+        "txn_id": refused, "reason": "insufficient_funds",
+    })
+    .to_string()
+    .into_bytes();
+    let mut r = Record::new();
+    ingest_all(&mut r, &[posted, rejected]);
+    let day = "2027-01-04".parse().unwrap();
+    assert_eq!(
+        r.outcome(day, deposit).unwrap().kinds,
+        vec![("deposited".to_string(), None)]
+    );
+    assert_eq!(
+        r.outcome(day, refused).unwrap().kinds,
+        vec![(
+            "transaction_rejected".to_string(),
+            Some("insufficient_funds".to_string())
+        )]
+    );
+    assert!(r.outcome(day, uuid::Uuid::nil()).is_none());
+}

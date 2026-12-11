@@ -172,8 +172,13 @@ fn run() -> Run {
         );
     }
     // before the window (a setup day's fast accepts) and within it
-    m.accepted(FROM_MS - 60_000, Duration::from_millis(20));
-    m.accepted(FROM_MS, Duration::from_millis(320));
+    m.decided(
+        FROM_MS - 60_000,
+        Duration::from_millis(20),
+        "deposit",
+        "accepted",
+    );
+    m.decided(FROM_MS, Duration::from_millis(320), "deposit", "accepted");
     let p = run.profiler();
     p.set_statements(top20());
     let key = |name: &str, state: &str, wait: Option<(&str, &str)>| WaitKey {

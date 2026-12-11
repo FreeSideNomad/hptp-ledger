@@ -3,7 +3,8 @@
 //!
 //! [`Schedule::from`] places the profile's faults from the profile and the generator alone, so
 //! a run is repeatable: day F and cohorts A and B of the day-end failure, the two commands
-//! parked in the TSQ, the kills, and account X with the day of its rewrite. The driver runs
+//! answered `503 account_under_repair` on F + 1 (one resent after the repair, one abandoned),
+//! the kills, and account X with the day of its rewrite. The driver runs
 //! [`Schedule::steps`] in order each day; the faults themselves are the stack's
 //! ([`Faults`]).
 //!
@@ -40,7 +41,7 @@ pub const POISONED_FILE: &str = "everyday_savings.v2.poisoned.json";
 /// Accounts in cohort A (announced, repaired late) and cohort B (fixed before announced).
 const COHORT_A: usize = 3;
 const COHORT_B: usize = 2;
-/// The amount of each parked deposit.
+/// The amount of each of the two F + 1 deposits answered `account_under_repair`.
 const PARKED_AMOUNT: Decimal = Decimal::from_parts(25_000, 0, 0, false, 2);
 /// The stream tag of the commands the schedule places (the generator's are 1 to 4).
 const TAG_FAULT: u64 = 5;
@@ -84,7 +85,8 @@ impl Member {
     }
 }
 
-/// A command sent to a cohort A account on F + 1: it parks the account's group in the TSQ.
+/// A command sent to a cohort A account on F + 1: answered `503 account_under_repair`, nothing
+/// recorded (sync-posting spec, "The failure cohort").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parked {
     pub member: Member,
@@ -100,9 +102,10 @@ pub struct Failure {
     pub cohort_b: Vec<Member>,
     /// Each cohort's deposit of [`POISON_DEPOSIT`], by account number: A's on F, B's on F + 2.
     pub deposits: BTreeMap<u32, Planned>,
-    /// Retried after the fix: booked on F + 2, value-dated F + 1.
+    /// Resent with the same `txn_id` and body after the fix: decided and booked on F + 2,
+    /// value-dated F + 1.
     pub retried: Parked,
-    /// Cancelled after the fix: `cancelled_by_operator`, booked on F + 2.
+    /// Abandoned: never resent, it has no event.
     pub cancelled: Parked,
 }
 
@@ -172,10 +175,9 @@ pub enum Step {
     WaitLateClosed,
     /// Roll each cohort B account through the operator API.
     RollCohortB,
-    /// Retry one parked command through the operator API, and wait for its outcome.
-    RetryParked,
-    /// Cancel the other, and wait for its `transaction_rejected`.
-    CancelParked,
+    /// Resend the cohort's `retried` command, answered `account_under_repair` on F + 1: it is
+    /// decided now (its partner `cancelled` is abandoned).
+    ResendRepaired,
     /// The openings and the day's commands; the kills happen meanwhile.
     Intake(Vec<(Kill, When)>),
     /// The barrier.
@@ -412,8 +414,7 @@ impl Schedule {
                     Step::RestartLedger(Product::Corrected),
                     Step::WaitLateClosed,
                     Step::RollCohortB,
-                    Step::RetryParked,
-                    Step::CancelParked,
+                    Step::ResendRepaired,
                 ]);
             }
         }
@@ -429,7 +430,7 @@ impl Schedule {
 
     /// Account `number`'s commands on `day`, given the generator's (directed ones included):
     /// on F, cohort A's deposit of the threshold comes last; on F + 1 cohort A receives only the
-    /// parked commands (spec, "No commands for cohort A"), and on F + 2 its commands are sent
+    /// two commands answered `account_under_repair` (spec, "No commands for cohort A"), and on F + 2 its commands are sent
     /// after its repair ([`Schedule::steps`]). Cohort B's deposit is a step of its own
     /// ([`Step::DepositCohortB`]).
     pub fn commands(&self, day: Date, number: u32, mut planned: Vec<Planned>) -> Vec<Planned> {
@@ -464,18 +465,6 @@ impl Schedule {
                 .collect(),
             _ => vec![],
         }
-    }
-
-    /// The day a parked command is retried or cancelled, and so booked: its V3 and its barrier
-    /// are that day's (the driver records it under that day, so the barrier of its send day,
-    /// F + 1, does not wait for it, and F + 2's does; spec, the barrier).
-    pub fn booked_on(&self, txn_id: Uuid) -> Option<Date> {
-        self.failure.as_ref().and_then(|f| {
-            f.parked()
-                .iter()
-                .any(|p| p.command.txn_id == txn_id)
-                .then(|| f.repair())
-        })
     }
 
     /// The findings the schedule makes right, and requires nowhere (spec, "Expected findings"):

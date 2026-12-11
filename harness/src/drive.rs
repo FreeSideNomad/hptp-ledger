@@ -10,8 +10,11 @@
 //! the day's kills, the barrier and the rewrite. The run's state, phase, findings so far and
 //! measurements go to its [`Run`] (the control API's).
 //!
-//! A command that is never answered, or answered otherwise than its kind must be, is a V3
-//! finding and the run goes on: the driver waits only for what was accepted.
+//! Every command is decided in its answer (sync-posting spec, "The load harness under the
+//! contract"): `200`, `201` or `422`, the model's prediction. The driver feeds the model from
+//! each decided answer, and from the outcome event of a command whose last attempt got `unknown`
+//! or no answer. A command never answered finally, or answered otherwise than the model
+//! predicts, is a V3 finding and the run goes on: the barrier waits only for what was decided.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -20,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use harness_model::{Booking, Cmd, Kind as ModelKind, Model};
+use harness_model::{Booking, Cmd, Expected, Kind as ModelKind, Model};
 use jiff::ToSpan;
 use jiff::civil::Date;
 use serde_json::{Value, json};
@@ -36,13 +39,14 @@ use crate::outputs::{self, Outputs};
 use crate::preflight;
 use crate::profile::{Load, Profile, StackKind};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
-use crate::verify::{self, Allowed, Check, Finding, Rule};
+use crate::verify::{self, Allowed, Check, ExpectedAnswer, Finding, OutcomeKind, Reply, Rule};
 
 /// How long a command is sent again before it counts as unanswered (spec, M4's rule: longer
 /// than a service restart).
 pub const RESEND_LIMIT: Duration = Duration::from_secs(120);
-/// One attempt's timeout.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// One attempt's timeout: above the API's deadline (`API_REQUEST_DEADLINE_MS`, 5 s), so the
+/// API answers `503 unknown` before the client gives up (sync-posting spec, "Unknown outcomes").
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long a wait (the barrier, an opening, an outcome) may go without progress: neither fewer
@@ -76,6 +80,17 @@ impl Progress {
     /// Records a poll; `true` once neither `missing` has fallen below its best nor `messages`
     /// has risen for longer than [`STALL_LIMIT`].
     fn stalled(&mut self, missing: usize, messages: u64, now: Instant) -> bool {
+        self.stalled_after(missing, messages, now, STALL_LIMIT)
+    }
+
+    /// [`Progress::stalled`] with another limit than [`STALL_LIMIT`].
+    fn stalled_after(
+        &mut self,
+        missing: usize,
+        messages: u64,
+        now: Instant,
+        limit: Duration,
+    ) -> bool {
         let fewer = missing < self.best;
         let more = self.messages.is_some_and(|m| messages > m);
         if fewer {
@@ -86,12 +101,13 @@ impl Progress {
             self.since = now;
             return false;
         }
-        now.duration_since(self.since) > STALL_LIMIT
+        now.duration_since(self.since) > limit
     }
 }
 
-/// A client-side hook on each answer: `true` discards it, so the driver sees a transport error
-/// although the server answered (the lost-answer case: the request reached the server).
+/// A client-side hook on each decided answer (`200`, `201`, `422`): `true` discards it, so the
+/// driver sees a transport error although the server answered (the lost-answer case: the request
+/// reached the server and was decided).
 pub trait AnswerHook: Send + Sync {
     fn discard(&self, txn_id: Uuid, status: u16) -> bool;
 }
@@ -125,46 +141,32 @@ pub enum ModelOp {
         key: Uuid,
         run_date: Date,
     },
-    /// An operator cancelled a parked command.
-    Cancel {
-        key: Uuid,
-        txn_id: Uuid,
-        booking: Date,
-    },
     /// A fix cleared the flag before any announcement.
     Clear {
         key: Uuid,
     },
 }
 
-fn apply(m: &mut Model, op: &ModelOp) {
+/// Applies `op` to `m`; the events it expects.
+fn apply(m: &mut Model, op: &ModelOp) -> Vec<Expected> {
     match op {
-        ModelOp::Open { key, transit, day } => {
-            m.open(*key, *transit, *day);
-        }
+        ModelOp::Open { key, transit, day } => m.open(*key, *transit, *day),
         ModelOp::Post {
             key,
             cmd,
             accepted,
             business,
-        } => {
-            m.post(*key, cmd.clone(), *accepted, *business);
+        } => m.post(*key, cmd.clone(), *accepted, *business),
+        ModelOp::Roll { key, to, booking } => m.roll(*key, *to, *booking),
+        ModelOp::Flag { key, day } => {
+            m.flag(*key, *day);
+            vec![]
         }
-        ModelOp::Roll { key, to, booking } => {
-            m.roll(*key, *to, *booking);
+        ModelOp::Announce { key, run_date } => vec![m.announce(*key, *run_date)],
+        ModelOp::Clear { key } => {
+            m.clear(*key);
+            vec![]
         }
-        ModelOp::Flag { key, day } => m.flag(*key, *day),
-        ModelOp::Announce { key, run_date } => {
-            m.announce(*key, *run_date);
-        }
-        ModelOp::Cancel {
-            key,
-            txn_id,
-            booking,
-        } => {
-            m.cancel(*key, *txn_id, *booking);
-        }
-        ModelOp::Clear { key } => m.clear(*key),
     }
 }
 
@@ -177,14 +179,50 @@ pub fn replay(ops: &[ModelOp]) -> Model {
     m
 }
 
-/// One attempt's answer: its status, or `None` for a transport error or a timeout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One attempt's answer: its status, or `None` for a transport error or a timeout, and its body.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     pub status: Option<u16>,
     /// When the attempt was sent, in Unix milliseconds.
     pub at_ms: i64,
     /// The server answered, and the hook discarded the answer.
     pub discarded: bool,
+    /// The answer's body, when it was JSON.
+    pub body: Option<Value>,
+}
+
+/// What the driver saw of a command's last attempt: `None` when it got no answer (a transport
+/// error, a timeout, an answer the hook discarded).
+pub fn last_reply(attempts: &[Answer]) -> Option<Reply> {
+    let a = attempts.last()?;
+    match a.status {
+        Some(s) if !a.discarded => Some(Reply::of(s, a.body.as_ref())),
+        _ => None,
+    }
+}
+
+/// A command's kind from its path, for the decided/s figures: `open`, `deposit`, `withdrawal`.
+fn kind_of(path: &str) -> &'static str {
+    if path.ends_with("/deposits") {
+        "deposit"
+    } else if path.ends_with("/withdrawals") {
+        "withdrawal"
+    } else if path == "/accounts" {
+        "open"
+    } else {
+        "other"
+    }
+}
+
+/// The decision an outcome event shows: `201` for `account_opened`, `200` for a posting, `422`
+/// for `transaction_rejected`.
+fn decision_of(kinds: &[OutcomeKind]) -> Option<u16> {
+    kinds.iter().find_map(|(t, _)| match t.as_str() {
+        "account_opened" => Some(201),
+        "deposited" | "withdrawn" => Some(200),
+        "transaction_rejected" => Some(422),
+        _ => None,
+    })
 }
 
 /// Every attempt's answer, counted by HTTP status (`"none"` for a transport error or a
@@ -270,8 +308,8 @@ pub struct RunOutcome {
     pub resent: Vec<Command>,
     /// Commands sent, copies and HTTP-level cases included.
     pub sent: u64,
-    /// Commands whose last answer was `202`.
-    pub accepted: u64,
+    /// Commands whose last answer was decided: `200`, `201` or `422`.
+    pub decided: u64,
     /// What the model was fed, when the driver keeps it ([`Driver::keep_log`]); empty otherwise.
     pub log: Vec<ModelOp>,
     /// The observed events by booking day, when the driver keeps them ([`Driver::keep_events`]).
@@ -280,9 +318,9 @@ pub struct RunOutcome {
     pub ids: BTreeMap<Uuid, i64>,
     /// Messages the command queue ever received (`pgmq.metrics`' `total_messages`).
     pub queued: i64,
-    /// `202` answers the server gave, discarded ones included.
-    pub answered_202: u64,
-    /// `202` answers the hook discarded.
+    /// Decided answers the server gave, discarded ones and resends' included.
+    pub answered_decided: u64,
+    /// Decided answers the hook discarded.
     pub discarded: u64,
     /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included.
     pub answers: BTreeMap<String, u64>,
@@ -407,19 +445,28 @@ pub struct Driver {
     /// Why the profile's faults could not be placed: the run fails at its start with it.
     schedule_error: Option<String>,
     model: Mutex<Model>,
-    /// The keys the model holds: accounts whose opening was answered `202`.
+    /// The keys the model holds: accounts whose opening was decided (or settled by its event).
     opened: Mutex<HashSet<Uuid>>,
+    /// The ledger's account ids, by opening `txn_id`: from the `201` bodies (or, for an opening
+    /// settled by its event, the observer's).
+    ids: Mutex<HashMap<Uuid, i64>>,
+    /// Accounts with an unresolved command no event settled: their later commands' answers are
+    /// not held to the model (sync-posting spec, V3).
+    unpredictable: Mutex<HashSet<Uuid>>,
+    /// How long the driver waits for an unresolved command's outcome event: the barrier's
+    /// [`STALL_LIMIT`].
+    settle_limit: Duration,
     log: Mutex<Vec<ModelOp>>,
     /// Commands by the day they were sent, until that day's V3.
     commands: Mutex<BTreeMap<Date, Vec<Command>>>,
     /// Commands the driver did not send (their account never opened, a conflict whose first
-    /// copy was not accepted): V3 findings.
+    /// copy was not decided): V3 findings.
     skipped: Mutex<Vec<Finding>>,
     resent: Mutex<Vec<Command>>,
     resend_limit: Duration,
     sent: AtomicU64,
-    accepted: AtomicU64,
-    answered_202: AtomicU64,
+    decided: AtomicU64,
+    answered_decided: AtomicU64,
     discarded: AtomicU64,
     answers: Answers,
     http: reqwest::Client,
@@ -468,14 +515,17 @@ impl Driver {
             schedule_error,
             model: Mutex::new(model),
             opened: Mutex::new(opened),
+            ids: Mutex::new(HashMap::new()),
+            unpredictable: Mutex::new(HashSet::new()),
+            settle_limit: STALL_LIMIT,
             log: Mutex::new(Vec::new()),
             commands: Mutex::new(BTreeMap::new()),
             skipped: Mutex::new(Vec::new()),
             resent: Mutex::new(Vec::new()),
             resend_limit: RESEND_LIMIT,
             sent: AtomicU64::new(0),
-            accepted: AtomicU64::new(0),
-            answered_202: AtomicU64::new(0),
+            decided: AtomicU64::new(0),
+            answered_decided: AtomicU64::new(0),
             discarded: AtomicU64::new(0),
             answers: Answers::default(),
             http: reqwest::Client::new(),
@@ -562,33 +612,41 @@ impl Driver {
         self.opened.lock().expect("the opened keys").contains(&key)
     }
 
-    fn feed(&self, op: ModelOp) {
+    /// Feeds the model; the events it expects of `op`.
+    fn feed(&self, op: ModelOp) -> Vec<Expected> {
         let mut m = self.model.lock().expect("the model");
-        apply(&mut m, &op);
+        let events = apply(&mut m, &op);
         if let ModelOp::Open { key, .. } = &op {
             self.opened.lock().expect("the opened keys").insert(*key);
         }
         if self.keep_log {
             self.log.lock().expect("the model log").push(op);
         }
+        events
     }
 
-    /// Records a command for V3, under the day it is booked: its send day, or for a parked
-    /// command the day it is retried or cancelled.
+    /// The ledger's id of the account opened by `key`, as the driver learnt it.
+    fn id(&self, key: Uuid) -> Option<i64> {
+        self.ids.lock().expect("the ids").get(&key).copied()
+    }
+
+    fn is_unpredictable(&self, key: Uuid) -> bool {
+        self.unpredictable
+            .lock()
+            .expect("the unpredictable")
+            .contains(&key)
+    }
+
+    /// Records a command for V3, under the day it was sent (and decided).
     fn record(&self, sent: verify::Sent, attempts: Vec<Answer>) {
         self.sent.fetch_add(1, Ordering::SeqCst);
-        if sent.status == Some(202) {
-            self.accepted.fetch_add(1, Ordering::SeqCst);
+        if sent.reply.as_ref().is_some_and(Reply::decided) {
+            self.decided.fetch_add(1, Ordering::SeqCst);
         }
-        let booked = self
-            .schedule
-            .booked_on(sent.txn_id)
-            .filter(|_| sent.outcome)
-            .unwrap_or(sent.day);
         self.commands
             .lock()
             .expect("the commands")
-            .entry(booked)
+            .entry(sent.day)
             .or_default()
             .push(Command {
                 sent,
@@ -606,12 +664,19 @@ impl Driver {
         self.skipped.lock().expect("the skipped").push(f);
     }
 
-    /// POSTs `body` to `path` on the command API until it is answered `202`, `400`, `404` or
-    /// `409`, resending the same body after a transport error, a timeout, a `5xx` or a `429`,
-    /// for at most [`RESEND_LIMIT`]. Another `4xx` is final too (V3 then names it). The last
-    /// answer counts; `None` if none came. The service's address is read on each attempt, so a
+    /// POSTs `body` to `path` on the command API until a final answer (sync-posting spec,
+    /// "Sending"; [`verify::is_final`]): `200`, `201`, `422`, `400`, `404`, `409` (another `4xx`
+    /// but `429` too, which V3 then names), or `503` whose `status` is `account_under_repair`.
+    /// It resends the same body after a transport error, a timeout, a `429` or any other `5xx`
+    /// (`unknown`), for at most [`RESEND_LIMIT`]. Returns the last attempt's answer (`None` if it
+    /// got none) and every attempt. The service's address is read on each attempt, so a
     /// restarted service is found.
-    pub async fn send(&self, path: &str, body: &Value, txn_id: Uuid) -> (Option<u16>, Vec<Answer>) {
+    pub async fn send(
+        &self,
+        path: &str,
+        body: &Value,
+        txn_id: Uuid,
+    ) -> (Option<Reply>, Vec<Answer>) {
         // open loop: the command is due at its slot, and its latency counts from there, however
         // late the account's previous answer let it be sent (no coordinated omission)
         let slot = self
@@ -635,7 +700,7 @@ impl Driver {
             // attempt takes the next one: Docker's DNS is not relied on to spread the load
             let url = format!("{}{path}", self.spread.pick(&self.stack.intake_urls()));
             let at_ms = now_ms();
-            let status = match self
+            let (status, answer) = match self
                 .http
                 .post(url)
                 .json(body)
@@ -643,13 +708,25 @@ impl Driver {
                 .send()
                 .await
             {
-                Ok(r) => Some(r.status().as_u16()),
-                Err(_) => None,
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    // a body cut by the timeout is no answer: the attempt is resent
+                    match r.bytes().await {
+                        Ok(bytes) => (Some(status), serde_json::from_slice::<Value>(&bytes).ok()),
+                        Err(_) => (None, None),
+                    }
+                }
+                Err(_) => (None, None),
             };
+            let label = answer
+                .as_ref()
+                .and_then(|b| b.get("status"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let mut discarded = false;
-            if status == Some(202) {
-                self.answered_202.fetch_add(1, Ordering::SeqCst);
-                discarded = self.hook.as_ref().is_some_and(|h| h.discard(txn_id, 202));
+            if let Some(s) = status.filter(|s| verify::decided(*s)) {
+                self.answered_decided.fetch_add(1, Ordering::SeqCst);
+                discarded = self.hook.as_ref().is_some_and(|h| h.discard(txn_id, s));
                 if discarded {
                     self.discarded.fetch_add(1, Ordering::SeqCst);
                 }
@@ -658,19 +735,25 @@ impl Driver {
                 status,
                 at_ms,
                 discarded,
+                body: answer,
             });
             self.answers.add(status, answers.len());
-            let again = |s: u16| s == 429 || (500..600).contains(&s);
-            if let Some(s) = status.filter(|s| !discarded && !again(*s)) {
-                if s == 202
+            if let Some(s) = status.filter(|s| !discarded && verify::is_final(*s, label.as_deref()))
+            {
+                if verify::decided(s)
                     && let Some(m) = self.measure()
                 {
-                    m.accepted(now_ms(), latency(due, Instant::now()));
+                    m.decided(
+                        now_ms(),
+                        latency(due, Instant::now()),
+                        kind_of(path),
+                        label.as_deref().unwrap_or("none"),
+                    );
                 }
-                return (Some(s), answers);
+                return (last_reply(&answers), answers);
             }
             if start.elapsed() + backoff > self.resend_limit {
-                return (None, answers);
+                return (last_reply(&answers), answers);
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -888,12 +971,9 @@ impl Driver {
         }
         let skipped = std::mem::take(&mut *self.skipped.lock().expect("the skipped"));
         self.found(control, &mut findings, skipped);
-        // a stopped run leaves commands queued and parked by design: V3's end checks are a
-        // finished run's
+        // a stopped run may leave commands queued by design: V3's end check is a finished run's
         if !stopped {
             let new = self.queue_empty(&admin).await;
-            self.found(control, &mut findings, new);
-            let new = self.tsq_empty().await;
             self.found(control, &mut findings, new);
         }
         let new = self.observer.take_findings();
@@ -998,12 +1078,12 @@ impl Driver {
             last_closed,
             resent: std::mem::take(&mut *self.resent.lock().expect("the resent")),
             sent: self.sent.load(Ordering::SeqCst),
-            accepted: self.accepted.load(Ordering::SeqCst),
+            decided: self.decided.load(Ordering::SeqCst),
             log: std::mem::take(&mut *self.log.lock().expect("the model log")),
             recorded,
             ids: self.observer.record().ids(),
             queued,
-            answered_202: self.answered_202.load(Ordering::SeqCst),
+            answered_decided: self.answered_decided.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
             answers: self.answers.counts().0,
             resends: self.answers.counts().1,
@@ -1039,8 +1119,8 @@ impl Driver {
         found
     }
 
-    /// V3 for the commands sent on `day`, with the outcome events booked on it (a parked command
-    /// is booked on its repair day, its V3 there), and their submit-to-published latency.
+    /// V3 for the commands sent on `day`, with the outcome events booked on it, and their
+    /// submit-to-published latency.
     fn verify_outcomes(&self, day: Date) -> Vec<Finding> {
         let commands = self
             .commands
@@ -1049,32 +1129,32 @@ impl Driver {
             .remove(&day)
             .unwrap_or_default();
         let outcomes = self.observer.record().take_outcomes(day);
-        let counts: HashMap<Uuid, u32> = outcomes.iter().map(|(t, o)| (*t, o.count)).collect();
-        // submit to published: the broker's timestamp minus the first send; a parked command,
-        // published after its repair, is left out
+        // submit to published: the broker's timestamp minus the first send, once a txn_id
         if let Some(m) = self.measure() {
+            let mut measured = HashSet::new();
             for c in &commands {
-                let accepted = c.sent.outcome && c.sent.status == Some(202);
-                let parked = self.schedule.booked_on(c.sent.txn_id).is_some();
+                let decided = c.sent.reply.as_ref().is_some_and(Reply::decided);
                 let published = outcomes.get(&c.sent.txn_id).and_then(|o| o.published);
-                if let (true, false, Some(p), Some(first)) =
-                    (accepted, parked, published, c.attempts.first())
+                if let (true, Some(p), Some(first)) = (decided, published, c.attempts.first())
+                    && measured.insert(c.sent.txn_id)
                 {
                     m.published(p - first.at_ms);
                 }
             }
         }
+        let events: HashMap<Uuid, Vec<OutcomeKind>> =
+            outcomes.into_iter().map(|(t, o)| (t, o.kinds)).collect();
         let sent: Vec<verify::Sent> = commands.iter().map(|c| c.sent.clone()).collect();
-        let found = verify::outcomes(&sent, &counts);
+        let found = verify::outcomes(&sent, &events);
         let mut resent = self.resent.lock().expect("the resent");
         for mut c in commands.into_iter().filter(|c| c.attempts.len() > 1) {
-            c.observed = Some(counts.get(&c.sent.txn_id).copied().unwrap_or(0));
+            c.observed = Some(events.get(&c.sent.txn_id).map_or(0, |k| k.len() as u32));
             resent.push(c);
         }
         found
     }
 
-    /// V3's last part: the TSQ is empty at the end (and the queue with it).
+    /// V3's last part: the command queue is empty at the end.
     async fn queue_empty(&self, admin: &tokio_postgres::Client) -> Vec<Finding> {
         let sql = format!("SELECT count(*) FROM pgmq.q_{}", intake::db::QUEUE);
         let start = Instant::now();
@@ -1096,25 +1176,12 @@ impl Driver {
         }
     }
 
-    /// V3's last part: the TSQ is empty at the end, every parked command retried or cancelled.
-    async fn tsq_empty(&self) -> Vec<Finding> {
-        match self.operator(reqwest::Method::GET, "/tsq", None).await {
-            Ok((200, Value::Array(items))) if items.is_empty() => vec![],
-            Ok((status, list)) => vec![Finding::new(
-                Check::V3,
-                format!("the TSQ at the end: {status} {list}"),
-            )],
-            Err(e) => vec![Finding::new(Check::V3, format!("the TSQ at the end: {e}"))],
-        }
-    }
-
-    /// The ids of the accounts opened before `day` (as the observer saw them opened).
+    /// The ids of the accounts opened before `day` (as the driver learnt them).
     fn opened_before(&self, day: Date) -> Vec<i64> {
-        let r = self.observer.record();
         self.plans
             .iter()
             .filter(|p| p.open_day < day)
-            .filter_map(|p| r.account_id(p.opening_txn))
+            .filter_map(|p| self.id(p.opening_txn))
             .collect()
     }
 
@@ -1190,8 +1257,7 @@ impl Driver {
                 Step::DepositCohortB => self.deposit_cohort_b(day).await?,
                 Step::WaitLateClosed => self.repair_cohort_a(day).await?,
                 Step::RollCohortB => self.roll_cohort_b(day).await?,
-                Step::RetryParked => self.resolve_parked(day, true).await?,
-                Step::CancelParked => self.resolve_parked(day, false).await?,
+                Step::ResendRepaired => self.resend_repaired(day).await?,
                 Step::Intake(kills) => {
                     intake_from = Some(now_ms());
                     self.intake(control, day, &kills).await?
@@ -1223,7 +1289,7 @@ impl Driver {
         cohort(f)
             .iter()
             .filter(|m| self.holds(m.opening_txn))
-            .filter_map(|m| self.observer.account_id(m.opening_txn).map(|id| (*m, id)))
+            .filter_map(|m| self.id(m.opening_txn).map(|id| (*m, id)))
             .collect()
     }
 
@@ -1255,30 +1321,21 @@ impl Driver {
     }
 
     /// Step 3 on F + 2: cohort B's deposits of the threshold, before the fix; each accepted one
-    /// flags its account (the model is told), and their outcome events are awaited.
+    /// flags its account (the model is told). Each is decided in its answer, before the fix's
+    /// restart.
     async fn deposit_cohort_b(&self, day: Date) -> Result<(), DriveError> {
         let f = self.schedule.failure().expect("a failure");
-        let mut want = BTreeSet::new();
         for (m, id) in self.held(|f| &f.cohort_b) {
             let c = f.deposits[&m.number].clone();
             let p = &self.plans[m.number as usize];
-            if self.command(p, id, day, &c, &HashMap::new()).await? == Some(202) {
+            if self.command(p, id, day, &c, &HashMap::new()).await? == Some(200) {
                 self.feed(ModelOp::Flag {
                     key: m.opening_txn,
                     day,
                 });
-                want.insert(c.txn_id);
             }
         }
-        self.wait(day, "cohort B's deposits", || {
-            self.observer
-                .record()
-                .missing_outcomes(day, &want)
-                .into_iter()
-                .map(|t| format!("the outcome of {t}"))
-                .collect()
-        })
-        .await
+        Ok(())
     }
 
     /// Step 5 on F + 2: the fixed service's sweep rolls cohort A's F and F + 1, booked late on
@@ -1315,8 +1372,7 @@ impl Driver {
 
     /// Sends `body` to the operator API, resending after a transport error, a `5xx` (the
     /// service may be restarting) or a `409` (a busy account), until another answer or
-    /// [`STALL_LIMIT`]. For requests a second copy cannot harm only (the TSQ's list, a roll):
-    /// a TSQ retry or cancel goes through [`Driver::tsq_action`].
+    /// [`STALL_LIMIT`]. For requests a second copy cannot harm only (a roll).
     async fn operator(
         &self,
         method: reqwest::Method,
@@ -1386,143 +1442,21 @@ impl Driver {
         Ok(())
     }
 
-    /// Step 5 on F + 2: the parked command retried (`retry`) or cancelled through the TSQ, and
-    /// its outcome awaited, booked on F + 2.
-    async fn resolve_parked(&self, day: Date, retry: bool) -> Result<(), DriveError> {
+    /// Step 5 on F + 2, after the repair: the cohort's `retried` command, answered
+    /// `503 account_under_repair` on F + 1, is sent again with the same `txn_id` and body and
+    /// decided; the model books it on F + 2. Its partner `cancelled` is abandoned: never sent
+    /// again, it has no event (sync-posting spec, "The failure cohort").
+    async fn resend_repaired(&self, day: Date) -> Result<(), DriveError> {
         let f = self.schedule.failure().expect("a failure");
-        let p = if retry { &f.retried } else { &f.cancelled };
-        let txn = p.command.txn_id;
-        let accepted = self
-            .commands
-            .lock()
-            .expect("the commands")
-            .get(&day)
-            .into_iter()
-            .flatten()
-            .any(|c| c.sent.txn_id == txn && c.sent.status == Some(202));
-        if !accepted {
-            return Ok(()); // never queued: V3 reports it
-        }
-        // the entry appears once a worker has run the command and parked it
-        let mut entry = None;
-        let start = Instant::now();
-        while entry.is_none() {
-            let (status, list) = self.operator(reqwest::Method::GET, "/tsq", None).await?;
-            entry = list.as_array().and_then(|items| {
-                items
-                    .iter()
-                    .find(|i| i["message"]["txn_id"] == txn.to_string())
-                    .and_then(|i| i["id"].as_i64())
-            });
-            if entry.is_none() {
-                if start.elapsed() > STALL_LIMIT {
-                    return Err(DriveError::Stalled {
-                        day,
-                        detail: format!("{txn} is not in the TSQ ({status} {list})"),
-                    });
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        let entry = entry.expect("found");
-        let key = p.member.opening_txn;
-        self.tsq_action(day, entry, txn, retry).await?;
-        if retry {
-            self.feed(ModelOp::Post {
-                key,
-                cmd: Cmd {
-                    txn_id: txn,
-                    kind: match p.command.side {
-                        Side::Deposit => ModelKind::Deposit,
-                        Side::Withdrawal => ModelKind::Withdrawal,
-                    },
-                    amount: p.command.amount,
-                    value_date: p.command.value_date,
-                },
-                accepted: f.second(),
-                business: day,
-            });
-        } else {
-            self.feed(ModelOp::Cancel {
-                key,
-                txn_id: txn,
-                booking: day,
-            });
-        }
-        self.wait(day, "a parked command's outcome", || {
-            if self.observer.record().has_outcome(day, txn) {
-                vec![]
-            } else {
-                vec![format!("the outcome of {txn}")]
-            }
-        })
-        .await
-    }
-
-    /// Retries (`retry`) or cancels TSQ entry `entry`, of `txn`. Neither is idempotent: a second
-    /// retry or cancel of an entry the first closed answers `404`. So an answer other than the
-    /// success one (a transport error, a `5xx`, cancel's `409`, a `404`) is settled by looking:
-    /// the entry gone from the TSQ means the action took effect, and the caller then waits for
-    /// the outcome; the entry still open means it did not, and it is sent again.
-    async fn tsq_action(
-        &self,
-        day: Date,
-        entry: i64,
-        txn: Uuid,
-        retry: bool,
-    ) -> Result<(), DriveError> {
-        let (path, body, want) = if retry {
-            (format!("/tsq/{entry}/retry"), None, 202)
-        } else {
-            (
-                format!("/tsq/{entry}/cancel"),
-                Some(json!({ "note": "plan 10 harness: the repair's second parked command" })),
-                204,
-            )
+        let r = &f.retried;
+        let key = r.member.opening_txn;
+        let Some(id) = self.id(key).filter(|_| self.holds(key)) else {
+            return Ok(()); // never opened: V3 reports it
         };
-        let start = Instant::now();
-        loop {
-            let url = format!("{}{path}", self.stack.operator_url());
-            let mut req = self
-                .http
-                .post(url)
-                .bearer_auth(self.stack.operator_token())
-                .timeout(REQUEST_TIMEOUT);
-            if let Some(b) = &body {
-                req = req.json(b);
-            }
-            let (status, last) = match req.send().await {
-                Ok(r) => {
-                    let status = r.status().as_u16();
-                    let value = r.json::<Value>().await.unwrap_or(Value::Null);
-                    (Some(status), format!("{status} {value}"))
-                }
-                Err(e) => (None, e.to_string()),
-            };
-            match tsq_answer(status, want) {
-                TsqAnswer::Done => return Ok(()),
-                TsqAnswer::Refused => {
-                    return Err(DriveError::Setup(format!(
-                        "the TSQ entry {entry} of {txn}: answered {last}, expected {want}"
-                    )));
-                }
-                TsqAnswer::Look => {}
-            }
-            let (_, list) = self.operator(reqwest::Method::GET, "/tsq", None).await?;
-            let open = list
-                .as_array()
-                .is_some_and(|items| items.iter().any(|i| i["id"].as_i64() == Some(entry)));
-            if !open {
-                return Ok(());
-            }
-            if start.elapsed() > STALL_LIMIT {
-                return Err(DriveError::Stalled {
-                    day,
-                    detail: format!("the TSQ entry {entry} of {txn} is still open: {last}"),
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        let p = &self.plans[r.member.number as usize];
+        self.command(p, id, day, &r.command, &HashMap::new())
+            .await?;
+        Ok(())
     }
 
     /// The openings, then the day's commands, many accounts at once; the day's kills meanwhile.
@@ -1532,7 +1466,7 @@ impl Driver {
         day: Date,
         kills: &[(Kill, When)],
     ) -> Result<(), DriveError> {
-        // openings, then the ids of those accepted, from `account_opened`
+        // openings, their ids from the `201` bodies
         // open loop: the openings' own arrival schedule, from the intake's start
         self.schedule_arrivals();
         let r = self.intake_steps(control, day, kills).await;
@@ -1558,61 +1492,45 @@ impl Driver {
         }
         let workers = self.workers();
         futures::stream::iter(opening.iter())
-            .for_each_concurrent(workers, |p| async move {
-                let body = json!({ "txn_id": p.opening_txn, "transit_id": p.transit });
-                let (status, attempts) = self.send("/accounts", &body, p.opening_txn).await;
-                if status == Some(202) {
-                    self.feed(ModelOp::Open {
-                        key: p.opening_txn,
-                        transit: p.transit,
-                        day,
-                    });
-                }
-                self.record(
-                    verify::Sent {
-                        txn_id: p.opening_txn,
-                        day,
-                        account: None,
-                        status,
-                        expected_status: 202,
-                        outcome: true,
-                    },
-                    attempts,
-                );
-            })
+            .for_each_concurrent(workers, |p| async move { self.open(p, day).await })
             .await;
-        let accepted: Vec<&AccountPlan> = opening
-            .iter()
-            .copied()
-            .filter(|p| self.holds(p.opening_txn))
-            .collect();
-        self.wait(day, "the openings' account ids", || {
-            let r = self.observer.record();
-            accepted
-                .iter()
-                .filter(|p| r.account_id(p.opening_txn).is_none())
-                .map(|p| format!("account number {}", p.number))
-                .collect()
-        })
-        .await?;
         // preflight's topic part: the connector created `events` with the first opening, and
         // no other command has been sent
         if self.stack.kind() == StackKind::Deployed
-            && !accepted.is_empty()
-            && !self.topic_checked.swap(true, Ordering::SeqCst)
+            && !self.topic_checked.load(Ordering::SeqCst)
+            && let Some(first) = opening.iter().find(|p| self.holds(p.opening_txn))
         {
-            let r = preflight::topic(&self.stack.brokers(), crate::observe::TOPIC).await;
-            self.preflight(control, r)?;
+            let txn = first.opening_txn;
+            self.wait(day, "the first account_opened", || {
+                if self.observer.account_id(txn).is_some() {
+                    vec![]
+                } else {
+                    vec![format!("the account_opened of {txn}")]
+                }
+            })
+            .await?;
+            if !self.topic_checked.swap(true, Ordering::SeqCst) {
+                let r = preflight::topic(&self.stack.brokers(), crate::observe::TOPIC).await;
+                self.preflight(control, r)?;
+            }
         }
-        // account X's messages are kept for its rewrite
+        // account X's messages are kept for its rewrite, from its account_opened on
         if let Some((_, x)) = self.schedule.rewrite()
-            && let Some(id) = self.observer.account_id(x.opening_txn)
+            && let Some(id) = self.id(x.opening_txn)
         {
+            self.wait(day, "account X's account_opened", || {
+                if self.observer.account_id(x.opening_txn).is_some() {
+                    vec![]
+                } else {
+                    vec![format!("account {id}'s account_opened")]
+                }
+            })
+            .await?;
             self.observer.record().watch(id);
         }
 
         // each account's commands in order, many accounts at once, on their own schedule from
-        // now: the wait for the openings' ids is not counted against them
+        // now: the openings and their waits are not counted against them
         control.set_phase(Phase::Intake);
         self.schedule_arrivals();
         let mut directed: BTreeMap<u32, Vec<Planned>> = BTreeMap::new();
@@ -1655,10 +1573,7 @@ impl Driver {
                 .for_each_concurrent(workers, |(p, cmds)| {
                     let (failed, flagged) = (&failed, &flagged);
                     async move {
-                        let id = self
-                            .observer
-                            .account_id(p.opening_txn)
-                            .filter(|_| self.holds(p.opening_txn));
+                        let id = self.id(p.opening_txn).filter(|_| self.holds(p.opening_txn));
                         let Some(id) = id else {
                             // its opening is a V3 finding of its own
                             self.skip(
@@ -1666,7 +1581,7 @@ impl Driver {
                                     Check::V3,
                                     format!(
                                         "{} commands for account number {} not sent: its \
-                                         opening {} was not accepted",
+                                         opening {} was not decided",
                                         cmds.len(),
                                         p.number,
                                         p.opening_txn
@@ -1690,7 +1605,7 @@ impl Driver {
                         }
                         // the threshold deposit flags the account (the fault schedule)
                         if let Some(txn) = flagged.get(&p.number)
-                            && answered.get(txn).copied().flatten() == Some(202)
+                            && answered.get(txn).copied().flatten() == Some(200)
                         {
                             self.feed(ModelOp::Flag {
                                 key: p.opening_txn,
@@ -1745,8 +1660,7 @@ impl Driver {
         killed
     }
 
-    /// The barrier: every accepted command's outcome (the parked ones on the day they are
-    /// resolved, under which [`Driver::record`] holds them), and every account's previous day
+    /// The barrier: every decided command's outcome event, and every account's previous day
     /// closed or announced failed.
     async fn barrier(&self, day: Date) -> Result<(), DriveError> {
         let want_outcomes: BTreeSet<Uuid> = self
@@ -1756,7 +1670,7 @@ impl Driver {
             .get(&day)
             .into_iter()
             .flatten()
-            .filter(|c| c.sent.outcome && c.sent.status == Some(202))
+            .filter(|c| c.sent.reply.as_ref().is_some_and(Reply::decided))
             .map(|c| c.sent.txn_id)
             .collect();
         let want_closed = self.opened_before(day);
@@ -1782,7 +1696,7 @@ impl Driver {
     /// version and another amount, produced onto `events` (spec, the rewritten event).
     async fn rewrite(&self, day: Date) -> Result<(), DriveError> {
         let (_, x) = self.schedule.rewrite().expect("a rewrite");
-        let Some(id) = self.observer.account_id(x.opening_txn) else {
+        let Some(id) = self.id(x.opening_txn) else {
             self.skip(Finding::new(
                 Check::V5,
                 format!("the rewrite: account number {} was never opened", x.number),
@@ -1845,9 +1759,91 @@ impl Driver {
         }
     }
 
-    /// One planned command for account `id`; the model is fed once the queue has it. `answered`
-    /// holds the last answer of the account's earlier commands today, by `txn_id`. Returns this
-    /// command's last answer.
+    /// One opening: sent, and on `201` its id taken from the body and the model fed. An opening
+    /// whose last attempt got `unknown` or no answer is settled by its `account_opened`, if one
+    /// comes ([`Driver::settle`]).
+    async fn open(&self, p: &AccountPlan, day: Date) {
+        let txn = p.opening_txn;
+        let body = json!({ "txn_id": txn, "transit_id": p.transit });
+        let (reply, attempts) = self.send("/accounts", &body, txn).await;
+        let id = match &reply {
+            Some(r) if r.is_final() => attempts
+                .last()
+                .filter(|_| r.status == 201)
+                .and_then(|a| a.body.as_ref())
+                .and_then(|b| b.get("account_id"))
+                .and_then(Value::as_i64),
+            _ => match self.settle(day, txn).await {
+                Some(kinds) if decision_of(&kinds) == Some(201) => self.observer.account_id(txn),
+                _ => None,
+            },
+        };
+        if let Some(id) = id {
+            self.ids.lock().expect("the ids").insert(txn, id);
+            self.feed(ModelOp::Open {
+                key: txn,
+                transit: p.transit,
+                day,
+            });
+        }
+        self.record(
+            verify::Sent {
+                txn_id: txn,
+                body_key: verify::json_key(&body),
+                day,
+                account: None,
+                reply,
+                expected: ExpectedAnswer::Opened,
+                unpredictable: false,
+            },
+            attempts,
+        );
+    }
+
+    /// Waits for the outcome event of `txn`, booked on `day`, whose last attempt got `unknown`
+    /// or no answer, for at most the barrier's [`STALL_LIMIT`] (sync-posting spec, "Unresolved
+    /// commands feed the model"); its kinds, or `None` if none came.
+    async fn settle(&self, day: Date, txn: Uuid) -> Option<Vec<OutcomeKind>> {
+        let start = Instant::now();
+        loop {
+            if let Some(o) = self.observer.record().outcome(day, txn) {
+                return Some(o.kinds.clone());
+            }
+            if self.observer.failure().is_some() || start.elapsed() > self.settle_limit {
+                return None;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Feeds the model a posting decided (or settled) on `day`; the answer it predicts.
+    fn feed_post(&self, key: Uuid, cmd: Cmd, day: Date) -> ExpectedAnswer {
+        let txn = cmd.txn_id;
+        let events = self.feed(ModelOp::Post {
+            key,
+            cmd,
+            accepted: day,
+            business: day,
+        });
+        events
+            .iter()
+            .find_map(|e| match e {
+                Expected::Rejected { txn_id, reason } if *txn_id == txn => {
+                    Some(ExpectedAnswer::Rejected(reason.as_str().to_string()))
+                }
+                _ => None,
+            })
+            .unwrap_or(ExpectedAnswer::Accepted)
+    }
+
+    /// One planned command for account `id`. `answered` holds the decision of the account's
+    /// earlier commands today, by `txn_id`. Returns this command's decision: its final answer's
+    /// status, or for one whose last attempt got `unknown` or no answer the decision its outcome
+    /// event shows (`None` if none came).
+    ///
+    /// A deposit or withdrawal feeds the model when it is decided, and its expected answer is the
+    /// model's: `200`, or `422` with the model's reason. An account the model holds flagged
+    /// (its day-end failed) expects `503 account_under_repair`, and nothing is fed.
     async fn command(
         &self,
         p: &AccountPlan,
@@ -1860,19 +1856,25 @@ impl Driver {
             Side::Deposit => "deposits",
             Side::Withdrawal => "withdrawals",
         };
+        let key = p.opening_txn;
+        let path = format!("/accounts/{id}/{side}");
         let body = json!({
             "txn_id": c.txn_id,
             "amount": c.amount.to_string(),
             "value_date": c.value_date.to_string(),
         });
-        let sent = |status, expected_status, outcome| verify::Sent {
+        let sent = |body: &Value, account, reply, expected, unpredictable| verify::Sent {
             txn_id: c.txn_id,
+            body_key: verify::json_key(body),
             day,
-            account: Some(id),
-            status,
-            expected_status,
-            outcome,
+            account,
+            reply,
+            expected,
+            unpredictable,
         };
+        let final_status =
+            |r: &Option<Reply>| r.as_ref().filter(|r| r.is_final()).map(|r| r.status);
+        let unpredictable = self.is_unpredictable(key);
         let status = match c.kind {
             Kind::Malformed => {
                 let body = json!({
@@ -1880,35 +1882,41 @@ impl Driver {
                     "amount": "not an amount",
                     "value_date": c.value_date.to_string(),
                 });
-                let (status, attempts) = self
-                    .send(&format!("/accounts/{id}/{side}"), &body, c.txn_id)
-                    .await;
-                self.record(sent(status, 400, false), attempts);
+                let (reply, attempts) = self.send(&path, &body, c.txn_id).await;
+                let status = final_status(&reply);
+                self.record(
+                    sent(
+                        &body,
+                        Some(id),
+                        reply,
+                        ExpectedAnswer::Invalid,
+                        unpredictable,
+                    ),
+                    attempts,
+                );
                 status
             }
             Kind::UnknownAccount => {
                 let other = unknown_account(p.number);
-                let (status, attempts) = self
+                let (reply, attempts) = self
                     .send(&format!("/accounts/{other}/{side}"), &body, c.txn_id)
                     .await;
+                let status = final_status(&reply);
                 self.record(
-                    verify::Sent {
-                        account: None,
-                        ..sent(status, 404, false)
-                    },
+                    sent(&body, None, reply, ExpectedAnswer::NotFound, unpredictable),
                     attempts,
                 );
                 status
             }
             Kind::ConflictAfterOutcome => {
-                if answered.get(&c.txn_id).copied().flatten() != Some(202) {
-                    // the first copy was not accepted, so no outcome will come to wait for
+                if !matches!(answered.get(&c.txn_id).copied().flatten(), Some(200 | 422)) {
+                    // the first copy was not decided, so the txn_id may still be free
                     self.skip(
                         Finding::new(
                             Check::V3,
                             format!(
                                 "the conflicting copy of {} not sent: its first copy was not \
-                                 accepted",
+                                 decided",
                                 c.txn_id
                             ),
                         )
@@ -1917,20 +1925,20 @@ impl Driver {
                     );
                     return Ok(None);
                 }
-                // intake answers 409 only once the first copy has run (spec, HTTP-level cases)
-                let txn = c.txn_id;
-                self.wait(day, "a conflict's first copy", || {
-                    if self.observer.record().has_outcome(day, txn) {
-                        vec![]
-                    } else {
-                        vec![format!("the outcome of {txn}")]
-                    }
-                })
-                .await?;
-                let (status, attempts) = self
-                    .send(&format!("/accounts/{id}/{side}"), &body, c.txn_id)
-                    .await;
-                self.record(sent(status, 409, false), attempts);
+                // the first copy's final answer recorded its outcome: this copy, another body
+                // under the same txn_id, is answered 409 (sync-posting spec, "The 409 case")
+                let (reply, attempts) = self.send(&path, &body, c.txn_id).await;
+                let status = final_status(&reply);
+                self.record(
+                    sent(
+                        &body,
+                        Some(id),
+                        reply,
+                        ExpectedAnswer::Conflict,
+                        unpredictable,
+                    ),
+                    attempts,
+                );
                 status
             }
             Kind::Duplicate
@@ -1938,30 +1946,46 @@ impl Driver {
             | Kind::BackValued
             | Kind::OutOfWindow
             | Kind::CertainOverdraft => {
-                let path = format!("/accounts/{id}/{side}");
-                let (status, attempts) = self.send(&path, &body, c.txn_id).await;
-                // a parked command is fed to the model when it is retried
-                if status == Some(202) && self.schedule.booked_on(c.txn_id).is_none() {
-                    self.feed(ModelOp::Post {
-                        key: p.opening_txn,
-                        cmd: Cmd {
-                            txn_id: c.txn_id,
-                            kind: match c.side {
-                                Side::Deposit => ModelKind::Deposit,
-                                Side::Withdrawal => ModelKind::Withdrawal,
-                            },
-                            amount: c.amount,
-                            value_date: c.value_date,
-                        },
-                        accepted: day,
-                        business: day,
-                    });
-                }
-                self.record(sent(status, 202, true), attempts);
+                let (reply, attempts) = self.send(&path, &body, c.txn_id).await;
+                let cmd = Cmd {
+                    txn_id: c.txn_id,
+                    kind: match c.side {
+                        Side::Deposit => ModelKind::Deposit,
+                        Side::Withdrawal => ModelKind::Withdrawal,
+                    },
+                    amount: c.amount,
+                    value_date: c.value_date,
+                };
+                let flagged = self.model().state(key).failed_day.is_some();
+                let (expected, status) = match &reply {
+                    _ if flagged => (ExpectedAnswer::UnderRepair, final_status(&reply)),
+                    Some(r) if r.is_final() && r.decided() => {
+                        (self.feed_post(key, cmd, day), Some(r.status))
+                    }
+                    // a refusal the model never predicts for a posting: V3 names it
+                    Some(r) if r.is_final() => (ExpectedAnswer::Accepted, Some(r.status)),
+                    _ => match self.settle(day, c.txn_id).await {
+                        Some(kinds) => (self.feed_post(key, cmd, day), decision_of(&kinds)),
+                        None => {
+                            self.unpredictable
+                                .lock()
+                                .expect("the unpredictable")
+                                .insert(key);
+                            (ExpectedAnswer::Accepted, None)
+                        }
+                    },
+                };
+                self.record(
+                    sent(&body, Some(id), reply, expected.clone(), unpredictable),
+                    attempts,
+                );
                 if c.kind == Kind::Duplicate {
-                    // the same txn_id and body again: one outcome, the second answer also 202
+                    // the same txn_id and body again: the same final answer, one outcome
                     let (again, attempts) = self.send(&path, &body, c.txn_id).await;
-                    self.record(sent(again, 202, false), attempts);
+                    self.record(
+                        sent(&body, Some(id), again, expected, unpredictable),
+                        attempts,
+                    );
                 }
                 status
             }
@@ -2009,26 +2033,6 @@ pub fn latency(due: Instant, answered: Instant) -> Duration {
     answered.saturating_duration_since(due)
 }
 
-/// What an answer to a TSQ retry or cancel means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TsqAnswer {
-    /// The success answer: the action took effect.
-    Done,
-    /// Unsettled: whether it took effect is read from the TSQ.
-    Look,
-    /// Refused (a `400`, a `401`): an error of the harness's.
-    Refused,
-}
-
-fn tsq_answer(status: Option<u16>, want: u16) -> TsqAnswer {
-    match status {
-        Some(s) if s == want => TsqAnswer::Done,
-        None | Some(404) | Some(409) => TsqAnswer::Look,
-        Some(s) if s >= 500 => TsqAnswer::Look,
-        Some(_) => TsqAnswer::Refused,
-    }
-}
-
 /// An event's bytes with its `amount` 1.00 more: the rewrite's altered copy, the same account,
 /// version and key.
 fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
@@ -2050,14 +2054,14 @@ mod tests {
     #[test]
     fn every_attempt_is_counted_by_its_answer_and_each_one_after_the_first_is_a_resend() {
         let a = Answers::default();
-        // a command answered 202 at once; one answered 503, then not at all, then 202; a 409
-        a.add(Some(202), 1);
+        // a command answered 200 at once; one answered 503, then not at all, then 200; a 409
+        a.add(Some(200), 1);
         a.add(Some(503), 1);
         a.add(None, 2);
-        a.add(Some(202), 3);
+        a.add(Some(200), 3);
         a.add(Some(409), 1);
         let (by_status, resends) = a.counts();
-        let expected: BTreeMap<String, u64> = [("202", 2), ("409", 1), ("503", 1), ("none", 1)]
+        let expected: BTreeMap<String, u64> = [("200", 2), ("409", 1), ("503", 1), ("none", 1)]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();
@@ -2098,18 +2102,6 @@ mod tests {
         assert_eq!(commands.take(), commands_start);
         assert_eq!(commands.take(), commands_start + Duration::from_millis(10));
         assert!(Arrivals::for_load(&Load::Closed { c: 4 }, intake).is_none());
-    }
-
-    #[test]
-    fn a_tsq_answer_other_than_success_is_settled_by_looking() {
-        assert_eq!(tsq_answer(Some(202), 202), TsqAnswer::Done);
-        assert_eq!(tsq_answer(Some(204), 204), TsqAnswer::Done);
-        // a lost answer, a restart, a second copy after the first closed the entry, a busy cancel
-        for s in [None, Some(500), Some(503), Some(404), Some(409)] {
-            assert_eq!(tsq_answer(s, 202), TsqAnswer::Look, "{s:?}");
-        }
-        assert_eq!(tsq_answer(Some(400), 204), TsqAnswer::Refused);
-        assert_eq!(tsq_answer(Some(401), 202), TsqAnswer::Refused);
     }
 
     /// Three addresses, 300 sends through a fake sender: 100 to each, in turn; a changed set
@@ -2193,5 +2185,394 @@ mod tests {
         assert!(!p.stalled(1, 200, t0 + SEC * 100));
         assert!(!p.stalled(1, 200, t0 + SEC * 100 + STALL_LIMIT));
         assert!(p.stalled(1, 200, t0 + SEC * 101 + STALL_LIMIT));
+    }
+
+    /// The driver against a fake command API (sync-posting spec, "Sending"): an in-process axum
+    /// server behind a test stack that supplies only the intake URL, and a detached observer
+    /// the fake feeds with the outcome events a ledger would publish.
+    mod contract {
+        use axum::extract::State;
+        use axum::http::{StatusCode, Uri};
+        use axum::response::IntoResponse;
+        use futures::future::BoxFuture;
+        use object_store::ObjectStore;
+        use rust_decimal::Decimal;
+        use sha2::{Digest, Sha256};
+
+        use super::*;
+        use crate::generate::{Kind, Planned, Side};
+        use crate::stack::{Faults, MongoUris};
+        use crate::verify::{ExpectedAnswer, UNRESOLVED};
+
+        const PROFILE: &str = r#"
+name = "drive-test"
+stack = "local"
+seed = 20270129
+accounts = 2
+commands_per_day = 1
+first_day = "2027-02-01"
+last_day = "2027-02-02"
+faults = "none"
+drain_timeout_secs = 60
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[load]
+kind = "closed"
+c = 1
+"#;
+
+        /// The account id the fake ledger gives every opening.
+        const ID: i64 = 7;
+
+        struct TestStack {
+            url: String,
+        }
+
+        impl Stack for TestStack {
+            fn kind(&self) -> StackKind {
+                StackKind::Local
+            }
+            fn intake_url(&self) -> String {
+                self.url.clone()
+            }
+            fn operator_url(&self) -> String {
+                unimplemented!()
+            }
+            fn operator_token(&self) -> String {
+                unimplemented!()
+            }
+            fn admin_db_url(&self) -> String {
+                unimplemented!()
+            }
+            fn repair_db_url(&self) -> String {
+                unimplemented!()
+            }
+            fn gl_db_url(&self) -> String {
+                unimplemented!()
+            }
+            fn brokers(&self) -> String {
+                unimplemented!()
+            }
+            fn objects(&self, _: &str) -> Arc<dyn ObjectStore> {
+                unimplemented!()
+            }
+            fn products_dir(&self) -> std::path::PathBuf {
+                unimplemented!()
+            }
+            fn mongo(&self) -> MongoUris {
+                unimplemented!()
+            }
+            fn consumer_failures(&self) -> BoxFuture<'_, Vec<String>> {
+                unimplemented!()
+            }
+            fn faults(&self) -> &dyn Faults {
+                unimplemented!()
+            }
+        }
+
+        /// What the fake answers one attempt: a status, a body, and the outcome event it
+        /// publishes (its type and reason), if any.
+        struct Fake {
+            status: u16,
+            body: Value,
+            event: Option<(&'static str, Option<&'static str>)>,
+        }
+
+        /// The fake's answer to attempt `n` (1 for the first) of a request to `path`.
+        type Script = Arc<dyn Fn(&str, &Value, u32) -> Fake + Send + Sync>;
+
+        struct Ledger {
+            script: Script,
+            observer: Arc<Observer>,
+            day: Date,
+            /// Every request, as received.
+            requests: Mutex<Vec<(String, Value)>>,
+            attempts: Mutex<HashMap<String, u32>>,
+            /// The account's chain: its last version and that version's hash.
+            chain: Mutex<(i64, Option<String>)>,
+        }
+
+        impl Ledger {
+            fn publish(&self, txn: &Value, (event_type, reason): (&str, Option<&str>)) {
+                let mut chain = self.chain.lock().unwrap();
+                let version = chain.0 + 1;
+                let bytes = json!({
+                    "event_type": event_type, "account_id": ID, "transit_id": 1,
+                    "version": version, "booking_date": self.day.to_string(),
+                    "prev_hash": chain.1, "txn_id": txn, "reason": reason,
+                })
+                .to_string()
+                .into_bytes();
+                *chain = (version, Some(crate::observe::hex(&Sha256::digest(&bytes))));
+                self.observer.record().ingest(&bytes, Some(now_ms()));
+            }
+        }
+
+        async fn answer(
+            State(l): State<Arc<Ledger>>,
+            uri: Uri,
+            axum::Json(body): axum::Json<Value>,
+        ) -> impl IntoResponse {
+            let path = uri.path().to_string();
+            l.requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), body.clone()));
+            let n = {
+                let mut a = l.attempts.lock().unwrap();
+                let n = a.entry(body["txn_id"].to_string()).or_default();
+                *n += 1;
+                *n
+            };
+            let f = (l.script)(&path, &body, n);
+            if let Some(e) = f.event {
+                l.publish(&body["txn_id"], e);
+            }
+            (StatusCode::from_u16(f.status).unwrap(), axum::Json(f.body))
+        }
+
+        struct Harness {
+            driver: Driver,
+            ledger: Arc<Ledger>,
+            day: Date,
+        }
+
+        async fn start(script: Script) -> Harness {
+            let profile = Profile::parse(PROFILE).unwrap();
+            let day = profile.first_day;
+            let observer = Arc::new(Observer::detached());
+            let ledger = Arc::new(Ledger {
+                script,
+                observer: observer.clone(),
+                day,
+                requests: Mutex::new(Vec::new()),
+                attempts: Mutex::new(HashMap::new()),
+                chain: Mutex::new((0, None)),
+            });
+            let app = axum::Router::new()
+                .fallback(answer)
+                .with_state(ledger.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let stack = Arc::new(TestStack { url });
+            let mut driver = Driver::new(profile, stack, observer, Model::new())
+                .with_resend_limit(Duration::from_millis(400));
+            driver.settle_limit = Duration::from_millis(300);
+            Harness {
+                driver,
+                ledger,
+                day,
+            }
+        }
+
+        fn opened() -> Fake {
+            Fake {
+                status: 201,
+                body: json!({ "status": "opened", "account_id": ID, "opened_on": "2027-02-01" }),
+                event: Some(("account_opened", None)),
+            }
+        }
+
+        fn accepted(event_type: &'static str) -> Fake {
+            Fake {
+                status: 200,
+                body: json!({ "status": "accepted", "booking_date": "2027-02-01",
+                              "value_date": "2027-02-01", "version": 2 }),
+                event: Some((event_type, None)),
+            }
+        }
+
+        fn unknown() -> Fake {
+            Fake {
+                status: 503,
+                body: json!({ "status": "unknown", "problems": ["the deadline passed"] }),
+                event: None,
+            }
+        }
+
+        fn planned(side: Side, amount: i64, day: Date) -> Planned {
+            Planned {
+                kind: Kind::Ordinary,
+                txn_id: Uuid::now_v7(),
+                side,
+                amount: Decimal::new(amount, 0),
+                value_date: day,
+            }
+        }
+
+        fn body(txn: Uuid) -> Value {
+            json!({ "txn_id": txn, "amount": "1.00", "value_date": "2027-02-01" })
+        }
+
+        #[tokio::test]
+        async fn a_422_is_final() {
+            let h = start(Arc::new(|_, _, _| Fake {
+                status: 422,
+                body: json!({ "status": "rejected", "reason": "insufficient_funds",
+                              "rule": "non_negative_balance", "version": 3 }),
+                event: None,
+            }))
+            .await;
+            let txn = Uuid::now_v7();
+            let (reply, attempts) = h
+                .driver
+                .send("/accounts/7/withdrawals", &body(txn), txn)
+                .await;
+            assert_eq!(attempts.len(), 1, "{attempts:?}");
+            let reply = reply.unwrap();
+            assert_eq!(reply.status, 422);
+            assert_eq!(reply.reason.as_deref(), Some("insufficient_funds"));
+            assert_eq!(
+                attempts[0].body.as_ref().unwrap()["rule"],
+                "non_negative_balance"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_503_account_under_repair_is_final() {
+            let h = start(Arc::new(|_, _, _| Fake {
+                status: 503,
+                body: json!({ "status": "account_under_repair", "day": "2027-01-31" }),
+                event: None,
+            }))
+            .await;
+            let txn = Uuid::now_v7();
+            let (reply, attempts) = h.driver.send("/accounts/7/deposits", &body(txn), txn).await;
+            assert_eq!(attempts.len(), 1, "{attempts:?}");
+            assert_eq!(
+                reply.unwrap().label.as_deref(),
+                Some("account_under_repair")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_503_unknown_is_resent_with_the_same_body() {
+            let h = start(Arc::new(|_, _, n| {
+                if n < 3 {
+                    unknown()
+                } else {
+                    accepted("deposited")
+                }
+            }))
+            .await;
+            let txn = Uuid::now_v7();
+            let sent = body(txn);
+            let (reply, attempts) = h.driver.send("/accounts/7/deposits", &sent, txn).await;
+            assert_eq!(attempts.len(), 3, "{attempts:?}");
+            assert_eq!(reply.unwrap().status, 200);
+            let requests = h.ledger.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests.iter().all(|(_, b)| *b == sent), "{requests:?}");
+        }
+
+        #[tokio::test]
+        async fn ids_come_from_the_201_bodies() {
+            // the fake publishes nothing: the id is the answer's alone
+            let h = start(Arc::new(|_, _, _| Fake {
+                event: None,
+                ..opened()
+            }))
+            .await;
+            let p = h.driver.plans[0].clone();
+            h.driver.open(&p, h.day).await;
+            assert_eq!(h.driver.id(p.opening_txn), Some(ID));
+            assert!(h.driver.holds(p.opening_txn));
+            assert_eq!(h.driver.observer.account_id(p.opening_txn), None);
+            assert_eq!(h.driver.decided.load(Ordering::SeqCst), 1);
+        }
+
+        /// The script of the two tests below: the opening and the withdrawal decided at once,
+        /// the deposit `unknown` at every attempt, booked or not.
+        fn deposit_unknown(booked: bool) -> Script {
+            Arc::new(move |path, _, n| {
+                if path == "/accounts" {
+                    opened()
+                } else if path.ends_with("/deposits") {
+                    Fake {
+                        event: (booked && n == 1).then_some(("deposited", None)),
+                        ..unknown()
+                    }
+                } else {
+                    accepted("withdrawn")
+                }
+            })
+        }
+
+        /// The V3 rule's driver half: a deposit unresolved at its last attempt but booked (its
+        /// event appears) is fed to the model, so the withdrawal after it is predicted accepted;
+        /// one `unresolved`, no other finding.
+        #[tokio::test]
+        async fn a_deposit_unresolved_but_booked_is_fed_and_the_next_withdrawal_predicted_with_it()
+        {
+            let h = start(deposit_unknown(true)).await;
+            let p = h.driver.plans[0].clone();
+            h.driver.open(&p, h.day).await;
+            let none = HashMap::new();
+            let deposit = planned(Side::Deposit, 100, h.day);
+            let withdrawal = planned(Side::Withdrawal, 60, h.day);
+            assert_eq!(
+                h.driver
+                    .command(&p, ID, h.day, &deposit, &none)
+                    .await
+                    .unwrap(),
+                Some(200),
+                "settled from its event"
+            );
+            assert_eq!(
+                h.driver
+                    .command(&p, ID, h.day, &withdrawal, &none)
+                    .await
+                    .unwrap(),
+                Some(200)
+            );
+            assert_eq!(h.driver.model().balance(p.opening_txn), Decimal::new(40, 0));
+            let commands = h.driver.commands.lock().unwrap()[&h.day].clone();
+            let w = commands
+                .iter()
+                .find(|c| c.sent.txn_id == withdrawal.txn_id)
+                .unwrap();
+            assert_eq!(w.sent.expected, ExpectedAnswer::Accepted);
+            assert!(!w.sent.unpredictable);
+            let found = h.driver.verify_outcomes(h.day);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(found[0].detail.starts_with(UNRESOLVED), "{found:#?}");
+            assert!(found[0].detail.contains(&deposit.txn_id.to_string()));
+        }
+
+        /// No event within the bound: the model is fed nothing, the account's later commands
+        /// are unpredictable, and the lost answer is one `unresolved`, nothing else.
+        #[tokio::test]
+        async fn an_unresolved_command_without_an_event_makes_the_later_ones_unpredictable() {
+            let h = start(deposit_unknown(false)).await;
+            let p = h.driver.plans[0].clone();
+            h.driver.open(&p, h.day).await;
+            let none = HashMap::new();
+            let deposit = planned(Side::Deposit, 100, h.day);
+            let withdrawal = planned(Side::Withdrawal, 60, h.day);
+            assert_eq!(
+                h.driver
+                    .command(&p, ID, h.day, &deposit, &none)
+                    .await
+                    .unwrap(),
+                None
+            );
+            h.driver
+                .command(&p, ID, h.day, &withdrawal, &none)
+                .await
+                .unwrap();
+            let commands = h.driver.commands.lock().unwrap()[&h.day].clone();
+            let w = commands
+                .iter()
+                .find(|c| c.sent.txn_id == withdrawal.txn_id)
+                .unwrap();
+            assert!(w.sent.unpredictable);
+            let found = h.driver.verify_outcomes(h.day);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(found[0].detail.starts_with(UNRESOLVED), "{found:#?}");
+        }
     }
 }

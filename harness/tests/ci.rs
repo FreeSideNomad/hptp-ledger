@@ -4,6 +4,11 @@
 //! One `#[tokio::test]` with steps, as `local.rs`: a stack outlives no runtime, so no container
 //! leaks. The run's own checks (V1–V9, liveness) decide it; the steps after it read what the run
 //! recorded for each fault's expected trace, then restart the GL at once on the same stack.
+//!
+//! Written to the answer contract (sync-posting spec, "The load harness under the contract"):
+//! every command is decided in its answer, and the failure cohort's F + 1 commands are answered
+//! `503 account_under_repair`. It runs on each sync-posting candidate branch; on the base, whose
+//! intake still answers a new command `202`, it is ignored.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +21,7 @@ use harness::observe::{Observer, Seen};
 use harness::profile::Profile;
 use harness::stack::local::{GL_BUSY_LIMIT, Local};
 use harness::stack::{GL_BUCKET, Stack};
-use harness_model::{Expected, Model, Reason};
+use harness_model::{Expected, Model};
 use jiff::ToSpan;
 use jiff::civil::Date;
 use object_store::ObjectStoreExt;
@@ -27,6 +32,7 @@ fn profile() -> Profile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs a sync-posting candidate branch"]
 async fn the_ci_profile_passes() {
     let profile = profile();
     let schedule = Schedule::from(&profile, &Generator::new(&profile)).unwrap();
@@ -45,9 +51,9 @@ async fn the_ci_profile_passes() {
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!(
-        "ci: {} commands sent, {} accepted; run, drain and checks took {:?}",
+        "ci: {} commands sent, {} decided; run, drain and checks took {:?}",
         outcome.sent,
-        outcome.accepted,
+        outcome.decided,
         ran.elapsed()
     );
     eprintln!(
@@ -71,8 +77,7 @@ async fn the_ci_profile_passes() {
         .expect("the ci profile's day-end failure");
     cohort_a_is_announced_twice_and_repaired_late(f, &outcome);
     cohort_b_is_never_announced(f, &outcome);
-    one_parked_command_is_retried_and_one_cancelled(f, &outcome);
-    the_tsq_is_empty_at_the_end(&stack).await;
+    one_repaired_command_is_resent_and_decided_one_abandoned_with_no_event(f, &outcome);
     the_audit_finds_exactly_one_rewrite(&schedule, &outcome);
     a_gl_restarted_at_once_starts(&profile, &stack, &observer, &outcome).await;
     eprintln!("ci: whole test took {:?}", started.elapsed());
@@ -97,15 +102,17 @@ fn the_run_is_measured(control: &Run, observer: &Observer, outcome: &RunOutcome)
     m.observed(observer.record().observed());
     let f = m.figures();
     eprintln!(
-        "ci: headline {:?}; accept {:?}; publish {:?}; longest stall {} s",
-        f.headline, f.latency_ms.accept, f.latency_ms.publish, f.longest_stall_s
+        "ci: headline {:?}; answered {:?}; publish {:?}; longest stall {} s",
+        f.headline, f.latency_ms.answered, f.latency_ms.publish, f.longest_stall_s
     );
     assert_eq!(
-        f.latency_ms.accept.count, outcome.accepted,
-        "every final 202"
+        f.latency_ms.answered.count, outcome.decided,
+        "every decided answer"
     );
+    assert_eq!(f.decided, outcome.decided);
     assert!(f.latency_ms.publish.count > 0);
     assert!(f.headline.published_per_s_median.is_some());
+    assert!(f.headline.decided_per_s_median.is_some());
     assert!(f.headline.ordinary_roll_s.is_some());
     // a roll per transit and day after the first, and the final clock move
     let days = outcome.barriers.len(); // the run's days; the last move adds one, the first none
@@ -187,9 +194,13 @@ fn cohort_b_is_never_announced(f: &Failure, outcome: &RunOutcome) {
     }
 }
 
-/// The parked commands: one retried, booked on F + 2 and value-dated F + 1; one cancelled,
-/// `cancelled_by_operator`, booked on F + 2.
-fn one_parked_command_is_retried_and_one_cancelled(f: &Failure, outcome: &RunOutcome) {
+/// The failure cohort's two F + 1 commands, answered `503 account_under_repair` (V3 holds each
+/// answer to the model): `retried`, resent on F + 2 after the repair, decided and booked there,
+/// value-dated F + 1; `cancelled`, abandoned, with no event on any day.
+fn one_repaired_command_is_resent_and_decided_one_abandoned_with_no_event(
+    f: &Failure,
+    outcome: &RunOutcome,
+) {
     let retried = outcome.ids[&f.retried.member.opening_txn];
     let txn = f.retried.command.txn_id;
     let booked = events(outcome, f.repair(), retried);
@@ -201,34 +212,27 @@ fn one_parked_command_is_retried_and_one_cancelled(f: &Failure, outcome: &RunOut
         )),
         "{booked:#?}"
     );
-    let cancelled = outcome.ids[&f.cancelled.member.opening_txn];
-    assert!(
-        events(outcome, f.repair(), cancelled).contains(&Expected::Rejected {
-            txn_id: f.cancelled.command.txn_id,
-            reason: Reason::CancelledByOperator,
-        })
-    );
-    // neither has an outcome on F + 1, the day they were sent
-    for (id, t) in [(retried, txn), (cancelled, f.cancelled.command.txn_id)] {
-        assert!(!events(outcome, f.second(), id).iter().any(|e| match e {
-            Expected::Posted { txn_id, .. } => *txn_id == Some(t),
-            Expected::Rejected { txn_id, .. } => *txn_id == t,
-            _ => false,
-        }));
+    let abandoned = f.cancelled.command.txn_id;
+    let outcome_of = |e: &Expected, t: uuid::Uuid| match e {
+        Expected::Posted { txn_id, .. } => *txn_id == Some(t),
+        Expected::Rejected { txn_id, .. } => *txn_id == t,
+        _ => false,
+    };
+    for (day, seen) in &outcome.recorded {
+        assert!(
+            !seen
+                .iter()
+                .filter_map(|s| s.event.as_ref().ok())
+                .any(|e| outcome_of(e, abandoned)),
+            "the abandoned command has an event on {day}"
+        );
     }
-}
-
-async fn the_tsq_is_empty_at_the_end(stack: &Local) {
-    let list: serde_json::Value = reqwest::Client::new()
-        .get(format!("{}/tsq", stack.operator_url()))
-        .bearer_auth(stack.operator_token())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list, serde_json::json!([]));
+    // the retried one has no outcome on F + 1, the day it was answered under repair
+    assert!(
+        !events(outcome, f.second(), retried)
+            .iter()
+            .any(|e| outcome_of(e, txn))
+    );
 }
 
 /// The harness's archive audit finds the one rewrite, of account X, and nothing else.

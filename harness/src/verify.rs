@@ -190,14 +190,14 @@ impl Allowed {
     }
 
     /// An account whose opening was sent and never answered (every answer lost on the way
-    /// back): the ledger opens it, the model never does. Its findings, and only these: V3, its
-    /// opening never answered and its outcome event unexpected, and its commands not sent; V2,
-    /// the ledger's events for an account the model never opened; V4, the ledger holds it. V6 to
-    /// V9 hold the consumers to the ledger's record of it, so it causes nothing there.
+    /// back): the ledger opens it, and the driver, seeing its `account_opened`, feeds the model
+    /// from it (sync-posting spec, V3). Its one finding is V3's `unresolved` for the opening.
+    /// Should the event never come, the model never opens it: its commands are not sent (V3),
+    /// the ledger's events for it are V2's, and the ledger holding it V4's; these are allowed too.
     pub fn unanswered_opening(number: u32, opening_txn: Uuid) -> Allowed {
         Allowed {
             rules: vec![
-                Rule::new(Check::V3).detail(opening_txn.to_string()),
+                Rule::new(Check::V3).detail(format!("{UNRESOLVED} {opening_txn}")),
                 Rule::new(Check::V3).detail(format!("for account number {number} not sent")),
                 Rule::new(Check::V2)
                     .opened_by(opening_txn)
@@ -495,73 +495,274 @@ pub fn events(day: Date, model: &Model, ids: &BTreeMap<Uuid, i64>, seen: &[Seen]
     findings
 }
 
+/// A V3 finding's detail prefix for a command whose last attempt got `unknown` or no answer
+/// (sync-posting spec, V3): counted apart in `results.json` `unresolved`.
+pub const UNRESOLVED: &str = "unresolved:";
+
+/// An outcome event as V3 reads it: its event type and its `reason` (a rejection's).
+pub type OutcomeKind = (String, Option<String>);
+
+/// Whether an answer is final (sync-posting spec, "Sending"): a decision (`200`, `201`, `422`),
+/// an HTTP-level refusal (`400`, `404`, `409`, another `4xx` but `429`), or `503` whose `status`
+/// is `account_under_repair`. `unknown`, a `429`, any other `5xx` and any other status invite a
+/// resend of the same body.
+pub fn is_final(status: u16, label: Option<&str>) -> bool {
+    match status {
+        200 | 201 => true,
+        429 => false,
+        400..=499 => true,
+        503 => label == Some("account_under_repair"),
+        _ => false,
+    }
+}
+
+/// Whether a status is a decision: `200`, `201` or `422`.
+pub fn decided(status: u16) -> bool {
+    matches!(status, 200 | 201 | 422)
+}
+
+/// A hash of a JSON value as serialised: a request body's (`Sent::body_key`) or an answer's.
+pub fn json_key(v: &Value) -> u64 {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
+}
+
+/// What a command's last answer said: its HTTP status, its body's `status` and `reason`, and a
+/// hash of its whole body (a resend's final answer must be byte-identical).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub label: Option<String>,
+    pub reason: Option<String>,
+    pub body: u64,
+}
+
+impl Reply {
+    /// The answer `status` with `body` (`None` when it was not JSON).
+    pub fn of(status: u16, body: Option<&Value>) -> Reply {
+        let text = |name: &str| {
+            body.and_then(|b| b.get(name))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        Reply {
+            status,
+            label: text("status"),
+            reason: text("reason"),
+            body: body.map_or(0, json_key),
+        }
+    }
+
+    pub fn is_final(&self) -> bool {
+        is_final(self.status, self.label.as_deref())
+    }
+
+    pub fn decided(&self) -> bool {
+        decided(self.status)
+    }
+}
+
+impl fmt::Display for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.status)?;
+        if let Some(l) = &self.label {
+            write!(f, " {l}")?;
+        }
+        if let Some(r) = &self.reason {
+            write!(f, " ({r})")?;
+        }
+        Ok(())
+    }
+}
+
+/// The answer a command must get (sync-posting spec, V3), as the driver derived it from the
+/// model when it fed it, or from the generator's HTTP-level case. Named apart from
+/// [`harness_model::Expected`], an expected event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedAnswer {
+    /// `201 opened`.
+    Opened,
+    /// `200 accepted`.
+    Accepted,
+    /// `422 rejected` with the model's `reason`.
+    Rejected(String),
+    /// `409 txn_id_conflict`: the generated reused-`txn_id` copy.
+    Conflict,
+    /// `400`: the generated malformed command.
+    Invalid,
+    /// `404`: the generated command for an account that does not exist.
+    NotFound,
+    /// `503 account_under_repair`: the failure cohort on F + 1.
+    UnderRepair,
+}
+
+impl ExpectedAnswer {
+    /// Whether `r` is this answer.
+    pub fn matches(&self, r: &Reply) -> bool {
+        let label = r.label.as_deref();
+        match self {
+            ExpectedAnswer::Opened => r.status == 201,
+            ExpectedAnswer::Accepted => r.status == 200,
+            ExpectedAnswer::Rejected(reason) => {
+                r.status == 422 && r.reason.as_deref() == Some(reason.as_str())
+            }
+            ExpectedAnswer::Conflict => r.status == 409 && label == Some("txn_id_conflict"),
+            ExpectedAnswer::Invalid => r.status == 400,
+            ExpectedAnswer::NotFound => r.status == 404,
+            ExpectedAnswer::UnderRepair => r.status == 503 && label == Some("account_under_repair"),
+        }
+    }
+}
+
+impl fmt::Display for ExpectedAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExpectedAnswer::Opened => write!(f, "201 opened"),
+            ExpectedAnswer::Accepted => write!(f, "200 accepted"),
+            ExpectedAnswer::Rejected(r) => write!(f, "422 rejected ({r})"),
+            ExpectedAnswer::Conflict => write!(f, "409 txn_id_conflict"),
+            ExpectedAnswer::Invalid => write!(f, "400"),
+            ExpectedAnswer::NotFound => write!(f, "404"),
+            ExpectedAnswer::UnderRepair => write!(f, "503 account_under_repair"),
+        }
+    }
+}
+
 /// One command as the driver sent it, for V3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sent {
     pub txn_id: Uuid,
+    /// The request body's hash ([`json_key`]): the generated `409` copy shares its `txn_id`
+    /// with its first copy, not its body.
+    pub body_key: u64,
     pub day: Date,
     /// The ledger's account id, if the command named one.
     pub account: Option<i64>,
-    /// The last answer's status; `None` when no attempt was answered within the resend limit.
-    pub status: Option<u16>,
-    /// The answer the command must get: `202`, or `400`, `404` or `409` for the generator's
-    /// HTTP-level cases.
-    pub expected_status: u16,
-    /// Whether the command, answered `202`, must have an outcome event (an opening, a deposit or
-    /// a withdrawal), as opposed to a copy whose outcome is its original's.
-    pub outcome: bool,
+    /// The last attempt's answer; `None` when it got none (a transport error, a timeout, an
+    /// answer the hook discarded).
+    pub reply: Option<Reply>,
+    pub expected: ExpectedAnswer,
+    /// The account had an unresolved command with no event before this one, so the model's
+    /// prediction is not held against this one's answer (its events and the same final answer
+    /// per (`txn_id`, body) still are).
+    pub unpredictable: bool,
 }
 
-/// V3 (spec): each `txn_id` answered `202` (with an outcome of its own) has exactly one outcome
-/// event; one answered only `400`, `404` or `409` has none; an unanswered command, or one answered
-/// otherwise than its kind must be, is a finding.
-/// `counts` is the observed number of outcome events per `txn_id`.
-pub fn outcomes(sent: &[Sent], counts: &HashMap<Uuid, u32>) -> Vec<Finding> {
+/// Whether an outcome event of `kind` is the one a decided answer `r` records.
+fn records(r: &Reply, kind: &OutcomeKind) -> bool {
+    match r.status {
+        201 => kind.0 == "account_opened",
+        200 => matches!(kind.0.as_str(), "deposited" | "withdrawn"),
+        422 => kind.0 == "transaction_rejected" && kind.1 == r.reason,
+        _ => false,
+    }
+}
+
+fn kinds(events: &[OutcomeKind]) -> String {
+    let all: Vec<String> = events
+        .iter()
+        .map(|(t, r)| match r {
+            Some(r) => format!("{t} ({r})"),
+            None => t.clone(),
+        })
+        .collect();
+    all.join(", ")
+}
+
+/// V3 (sync-posting spec, "The load harness under the contract"), over each sent command, keyed
+/// by `txn_id` and body:
+/// - its last answer is the one the model predicts (not held against an unpredictable one);
+/// - a command whose last attempt got `unknown` or no answer is one finding of its own,
+///   prefixed [`UNRESOLVED`], and its `txn_id` may then have zero or one event;
+/// - one (`txn_id`, body) gets one final answer, however often it is sent;
+/// - a `txn_id` with a command answered `200`, `201` or `422` has exactly one outcome event, of
+///   the matching kind (`transaction_rejected` with the same `reason`); one answered only `400`,
+///   `404`, `409` or `503 account_under_repair` has none.
+///
+/// `events` holds each `txn_id`'s outcome events as the observer read them.
+pub fn outcomes(sent: &[Sent], events: &HashMap<Uuid, Vec<OutcomeKind>>) -> Vec<Finding> {
+    struct Group<'a> {
+        day: Date,
+        account: Option<i64>,
+        decided: Vec<&'a Reply>,
+        unresolved: bool,
+    }
     let mut findings = Vec::new();
-    // txn_id -> (expected outcomes, day, account)
-    let mut want: BTreeMap<Uuid, (u32, Date, Option<i64>)> = BTreeMap::new();
+    let mut groups: BTreeMap<Uuid, Group> = BTreeMap::new();
+    let mut answers: HashMap<(Uuid, u64), &Reply> = HashMap::new();
     for s in sent {
-        let w = want.entry(s.txn_id).or_insert((0, s.day, s.account));
-        match s.status {
-            None => findings.push(with_account(
-                Finding::new(
-                    Check::V3,
-                    format!("{} was never answered within the resend limit", s.txn_id),
-                )
-                .day(s.day),
-                s.account,
-            )),
-            Some(status) => {
-                if status != s.expected_status {
-                    findings.push(with_account(
-                        Finding::new(
-                            Check::V3,
-                            format!(
-                                "{} was answered {status}, expected {}",
-                                s.txn_id, s.expected_status
-                            ),
-                        )
-                        .day(s.day),
-                        s.account,
-                    ));
-                }
-                if status == 202 && s.outcome {
-                    w.0 = 1;
-                }
+        let finding =
+            |detail: String| with_account(Finding::new(Check::V3, detail).day(s.day), s.account);
+        let g = groups.entry(s.txn_id).or_insert(Group {
+            day: s.day,
+            account: s.account,
+            decided: Vec::new(),
+            unresolved: false,
+        });
+        let r = match &s.reply {
+            Some(r) if r.is_final() => r,
+            last => {
+                g.unresolved = true;
+                let last = last
+                    .as_ref()
+                    .map_or("no answer".to_string(), |r| format!("{r}"));
+                findings.push(finding(format!(
+                    "{UNRESOLVED} {} got {last} at its last attempt",
+                    s.txn_id
+                )));
+                continue;
             }
+        };
+        if !s.unpredictable && !s.expected.matches(r) {
+            findings.push(finding(format!(
+                "{} was answered {r}, expected {}",
+                s.txn_id, s.expected
+            )));
+        }
+        if r.decided() {
+            g.decided.push(r);
+        }
+        match answers.get(&(s.txn_id, s.body_key)) {
+            None => {
+                answers.insert((s.txn_id, s.body_key), r);
+            }
+            Some(first) if *first != r => findings.push(finding(format!(
+                "{} got another final answer for the same body: {r}, first {first}",
+                s.txn_id
+            ))),
+            Some(_) => {}
         }
     }
-    for (txn_id, (n, day, account)) in want {
-        let got = counts.get(&txn_id).copied().unwrap_or(0);
-        if got != n {
-            findings.push(with_account(
-                Finding::new(
-                    Check::V3,
-                    format!("{txn_id} has {got} outcome events, expected {n}"),
-                )
-                .day(day),
-                account,
-            ));
+    for (txn_id, g) in groups {
+        let got = events.get(&txn_id).map_or(&[][..], Vec::as_slice);
+        let finding =
+            |detail: String| with_account(Finding::new(Check::V3, detail).day(g.day), g.account);
+        if !g.decided.is_empty() {
+            if got.len() != 1 {
+                findings.push(finding(format!(
+                    "{txn_id} has {} outcome events, expected 1",
+                    got.len()
+                )));
+            } else if let Some(r) = g.decided.iter().find(|r| !records(r, &got[0])) {
+                findings.push(finding(format!(
+                    "{txn_id} was answered {r}, its outcome event is {}",
+                    kinds(got)
+                )));
+            }
+        } else if g.unresolved {
+            if got.len() > 1 {
+                findings.push(finding(format!(
+                    "{txn_id} has {} outcome events, expected at most 1",
+                    got.len()
+                )));
+            }
+        } else if !got.is_empty() {
+            findings.push(finding(format!(
+                "{txn_id} has outcome events ({}), expected none",
+                kinds(got)
+            )));
         }
     }
     findings

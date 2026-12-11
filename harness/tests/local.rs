@@ -5,6 +5,10 @@
 //! stack serves one run only (Global Constraints). The checks after the run reuse its recorded
 //! events and its model log; none starts a second run. They are steps of one test because a
 //! stack shared between `#[tokio::test]`s would outlive their runtimes and leak its containers.
+//!
+//! Written to the answer contract (sync-posting spec, "The load harness under the contract"):
+//! every command is decided in its answer. It runs on the sync-posting candidate branches; on
+//! the base, whose intake still answers a new command `202`, it is ignored.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -53,9 +57,9 @@ c = 8
 /// How long the driver resends in this test: the ghost's opening is never answered.
 const RESEND_LIMIT: Duration = Duration::from_secs(3);
 
-/// Discards the first `202` for `lost` (the request reached the server and was queued, and the
-/// driver sees a transport error), and every `202` for `ghost`, whose opening the driver
-/// therefore never sees answered.
+/// Discards the first decided answer (`200`, `201`, `422`) for `lost` (the request reached the
+/// server and was decided, and the driver sees a transport error; its resend gets the stored
+/// answer), and every one for `ghost`, whose opening the driver therefore never sees answered.
 struct Hook {
     lost: Uuid,
     ghost: Uuid,
@@ -64,7 +68,7 @@ struct Hook {
 
 impl AnswerHook for Hook {
     fn discard(&self, txn_id: Uuid, status: u16) -> bool {
-        status == 202
+        verify::decided(status)
             && (txn_id == self.ghost
                 || (txn_id == self.lost && !self.done.swap(true, Ordering::SeqCst)))
     }
@@ -81,9 +85,9 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// The ghost: the account opened after the first day, whose opening answers are all discarded.
-/// The ledger opens it (every resend is the same, idempotent command), the driver never learns
-/// it did, so the model never holds it.
+/// The ghost: a first-day account whose opening answers are all discarded. The ledger opens it
+/// (every resend is the same, idempotent command); the driver, its last attempt unanswered,
+/// waits for its `account_opened`, feeds the model from it and drives the account as any other.
 struct Ghost<'a> {
     plan: &'a AccountPlan,
     allowed: Allowed,
@@ -99,6 +103,7 @@ impl Ghost<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a sync-posting candidate branch"]
 async fn the_local_stack_runs_a_short_profile() {
     let profile = Profile::parse(PROFILE).unwrap();
     let plans = Generator::new(&profile).accounts();
@@ -159,7 +164,7 @@ async fn the_local_stack_runs_a_short_profile() {
 
     a_short_run_matches_the_model(&profile, &control, &outcome, lost);
     the_account_opened_before_the_month_end_is_compared(&outcome, eve);
-    an_unanswered_opening_is_a_finding_and_the_run_goes_on(&profile, &outcome, &ghost);
+    an_unanswered_opening_is_one_unresolved_finding_and_nothing_else(&outcome, &ghost);
     a_second_run_is_refused(&profile, &stack, &observer).await;
     a_wrong_expectation_is_found(&profile, &outcome, &ghost, first.opening_txn, lost);
     a_restarted_service_is_found_on_its_new_port(&profile, &stack, &observer, &driver, &outcome)
@@ -167,9 +172,9 @@ async fn the_local_stack_runs_a_short_profile() {
     eprintln!("whole test took {:?}", started.elapsed());
 }
 
-/// V1–V3 find nothing but the ghost's findings; every day passed
-/// its barrier; the last day closed; the command whose answer was lost was sent again, queued
-/// twice and has one outcome event.
+/// V1–V3 find nothing but the ghost's finding; every day passed its barrier; the last day
+/// closed; the command whose answer was lost was sent again, got its stored `200`, and has one
+/// outcome event.
 fn a_short_run_matches_the_model(
     profile: &Profile,
     control: &Run,
@@ -179,7 +184,7 @@ fn a_short_run_matches_the_model(
     for f in &outcome.findings {
         eprintln!("finding: {f}");
     }
-    // the ghost's findings are the only ones, each on the allowed list: the run passes
+    // the ghost's finding is the only one, on the allowed list: the run passes
     assert!(!outcome.findings.is_empty());
     assert!(
         outcome.findings.iter().all(|f| f.expected),
@@ -195,8 +200,8 @@ fn a_short_run_matches_the_model(
     // every booking day of the run was compared
     assert!(days.iter().all(|d| outcome.recorded.contains_key(d)));
     eprintln!(
-        "commands: {} sent, {} accepted, {} answers discarded",
-        outcome.sent, outcome.accepted, outcome.discarded
+        "commands: {} sent, {} decided, {} answers discarded",
+        outcome.sent, outcome.decided, outcome.discarded
     );
 
     let cmd = outcome
@@ -204,14 +209,19 @@ fn a_short_run_matches_the_model(
         .iter()
         .find(|c| c.sent.txn_id == lost)
         .expect("the command whose answer is lost");
-    assert_eq!(cmd.sent.status, Some(202));
+    assert_eq!(cmd.sent.reply.as_ref().map(|r| r.status), Some(200));
     assert_eq!(cmd.attempts.len(), 2, "{:?}", cmd.attempts);
     assert!(cmd.attempts[0].discarded, "{:?}", cmd.attempts);
     assert!(!cmd.attempts[1].discarded);
+    // the resend got the stored answer, byte for byte
+    assert_eq!(cmd.attempts[0].status, cmd.attempts[1].status);
+    assert_eq!(cmd.attempts[0].body, cmd.attempts[1].body);
     assert_eq!(cmd.observed, Some(1));
-    // every 202 the server gave was a message queued, the discarded ones included
-    assert_eq!(outcome.queued as u64, outcome.answered_202);
-    assert_eq!(outcome.answered_202, outcome.accepted + outcome.discarded);
+    // every decided answer the server gave is a command's last one or a discarded one
+    assert_eq!(
+        outcome.answered_decided,
+        outcome.decided + outcome.discarded
+    );
 }
 
 /// The directed case "an account opened the day before a month-end": V2 compared its events
@@ -243,11 +253,11 @@ fn the_account_opened_before_the_month_end_is_compared(outcome: &RunOutcome, eve
     );
 }
 
-/// The ghost's opening, never answered within the resend limit, is a V3 finding; its commands
-/// are not sent (a V3 finding each day), the ledger's events for it are V2 findings, and the run
-/// goes on to its end. Nothing else is found.
-fn an_unanswered_opening_is_a_finding_and_the_run_goes_on(
-    profile: &Profile,
+/// The ghost's opening, never answered within the resend limit, is one V3 `unresolved`
+/// finding. Its `account_opened` settles it: the model opens it, its commands are sent and
+/// decided, and nothing else is found for it (sync-posting spec: one lost answer gives exactly
+/// one `unresolved`).
+fn an_unanswered_opening_is_one_unresolved_finding_and_nothing_else(
     outcome: &RunOutcome,
     ghost: &Ghost,
 ) {
@@ -256,7 +266,7 @@ fn an_unanswered_opening_is_a_finding_and_the_run_goes_on(
         .iter()
         .find(|c| c.sent.txn_id == ghost.plan.opening_txn)
         .expect("the ghost's opening was sent more than once");
-    assert_eq!(opening.sent.status, None);
+    assert_eq!(opening.sent.reply, None);
     assert!(opening.attempts.iter().all(|a| a.discarded));
     assert_eq!(opening.observed, Some(1));
     let caused: Vec<&Finding> = outcome
@@ -264,23 +274,22 @@ fn an_unanswered_opening_is_a_finding_and_the_run_goes_on(
         .iter()
         .filter(|f| ghost.caused(f))
         .collect();
-    let never = format!("{} was never answered", ghost.plan.opening_txn);
-    assert!(caused.iter().any(|f| f.detail.contains(&never)));
-    assert!(caused.iter().any(|f| f.detail.contains("not sent")));
-    // the ledger's events for it, on every booking day from its opening to the last
-    let v2_days: Vec<Date> = caused
-        .iter()
-        .filter(|f| f.check == Check::V2)
-        .filter_map(|f| f.day)
-        .collect();
-    let want: Vec<Date> = ghost
-        .plan
-        .open_day
-        .series(1.day())
-        .take_while(|d| *d <= profile.last_day)
-        .collect();
-    assert_eq!(v2_days, want);
-    // and nothing else
+    assert_eq!(caused.len(), 1, "{caused:#?}");
+    assert_eq!(caused[0].check, Check::V3);
+    assert!(
+        caused[0].detail.starts_with(verify::UNRESOLVED)
+            && caused[0]
+                .detail
+                .contains(&ghost.plan.opening_txn.to_string()),
+        "{caused:#?}"
+    );
+    // the model holds it, so V2 compared its events and found nothing
+    let id = outcome.ids[&ghost.plan.opening_txn];
+    assert!(outcome.log.iter().any(|op| matches!(
+        op,
+        ModelOp::Open { key, .. } if *key == ghost.plan.opening_txn
+    )));
+    assert!(outcome.findings.iter().all(|f| f.account != Some(id)));
     let other: Vec<&Finding> = outcome
         .findings
         .iter()
@@ -379,10 +388,10 @@ async fn a_restarted_service_is_found_on_its_new_port(
     let txn = Uuid::now_v7();
     let today = profile.last_day + 1.day();
     let body = json!({ "txn_id": txn, "amount": "1.00", "value_date": today.to_string() });
-    let (status, attempts) = driver
+    let (reply, attempts) = driver
         .send(&format!("/accounts/{account}/deposits"), &body, txn)
         .await;
-    assert_eq!(status, Some(202), "{attempts:?}");
+    assert_eq!(reply.map(|r| r.status), Some(200), "{attempts:?}");
     eventually("the deposit after the restart", || {
         observer.outcome_count(txn) == 1
     })

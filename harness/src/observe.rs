@@ -59,6 +59,9 @@ struct Envelope {
     day: Option<Date>,
     #[serde(default)]
     late: Option<bool>,
+    /// A rejection's reason.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// A message of a watched account, as read: for the fault schedule's rewrite, which produces an
@@ -155,11 +158,13 @@ impl ObserverLegs {
 }
 
 /// A `txn_id`'s outcome events on one booking day.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub count: u32,
     /// The first one's broker timestamp, in milliseconds.
     pub published: Option<i64>,
+    /// Each one's event type and reason (a rejection's), as read: what V3 holds the answer to.
+    pub kinds: Vec<verify::OutcomeKind>,
 }
 
 /// What has been read: the chain state per account (its last version, that version's hash and
@@ -350,6 +355,7 @@ impl Record {
                 .or_default();
             o.count += 1;
             o.published = o.published.or(timestamp);
+            o.kinds.push((env.event_type.clone(), env.reason.clone()));
             if let Some(ts) = timestamp {
                 *self
                     .observed
@@ -422,6 +428,11 @@ impl Record {
         self.outcomes
             .get(&day)
             .is_some_and(|m| m.contains_key(&txn_id))
+    }
+
+    /// `txn_id`'s outcome events booked on `day`, if any were read.
+    pub fn outcome(&self, day: Date, txn_id: Uuid) -> Option<&Outcome> {
+        self.outcomes.get(&day).and_then(|m| m.get(&txn_id))
     }
 
     /// The outcome events booked on `day`, removed from the record (V3 for the day).
@@ -550,16 +561,29 @@ impl Record {
 pub struct Observer {
     record: Arc<Mutex<Record>>,
     failure: Arc<Mutex<Option<String>>>,
-    task: tokio::task::JoinHandle<()>,
+    /// The Kafka reader; none for a detached observer.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Observer {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(t) = &self.task {
+            t.abort();
+        }
     }
 }
 
 impl Observer {
+    /// An observer that reads nothing: its record is fed by hand ([`Record::ingest`]), for tests
+    /// of the driver against a fake command API.
+    pub fn detached() -> Observer {
+        Observer {
+            record: Arc::new(Mutex::new(Record::new())),
+            failure: Arc::new(Mutex::new(None)),
+            task: None,
+        }
+    }
+
     /// Starts reading `events` on `brokers` from the beginning of every partition, without the
     /// observer's legs. The topic is created by the connector with the first event, so the task
     /// waits for it.
@@ -591,7 +615,7 @@ impl Observer {
         Ok(Observer {
             record,
             failure,
-            task,
+            task: Some(task),
         })
     }
 
@@ -611,7 +635,8 @@ impl Observer {
             return Some(f);
         }
         self.task
-            .is_finished()
+            .as_ref()
+            .is_some_and(|t| t.is_finished())
             .then(|| "the observer's task ended".to_string())
     }
 

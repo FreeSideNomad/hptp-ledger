@@ -1,6 +1,8 @@
-//! What a run measures (spec, "Measured"), from the outside: HDR histograms of the `202`
-//! latency and of submit-to-published latency (the broker's `LogAppendTime` minus the driver's
-//! send time), 1-second buckets of `202`s and of outcomes published, the roll time per transit
+//! What a run measures (spec, "Measured"), from the outside: HDR histograms of the answer
+//! latency (to a decided answer: `200`, `201`, `422`; sync-posting spec, "Measures") and of
+//! submit-to-published latency (the broker's `LogAppendTime` minus the driver's send time),
+//! 1-second buckets of decided answers (by kind and status too) and of outcomes published, the
+//! roll time per transit
 //! and day, the consumer lags, the output lags and the queue; the headline (spec, "The
 //! headline") and the performance criterion (spec, "Pass criteria" 3).
 //!
@@ -274,7 +276,10 @@ pub struct Snapshot {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Throughput {
-    /// `[[t, n]]`: `t` a Unix second, the last [`SERIES_SECONDS`].
+    /// Decided answers, `[[t, n]]`: `t` a Unix second, the last [`SERIES_SECONDS`].
+    #[serde(default)]
+    pub decided_per_s: Vec<(i64, u64)>,
+    /// The old name of `decided_per_s`, kept for one release (the UI reads it).
     pub accepted_per_s: Vec<(i64, u64)>,
     pub published_per_s: Vec<(i64, u64)>,
     pub by_outcome: ByOutcome,
@@ -289,8 +294,22 @@ pub struct ByOutcome {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Latencies {
+    /// The answer latency: to each decided answer, the decision included.
+    #[serde(default)]
+    pub answered: P,
+    /// The old name of `answered`, kept for one release (the UI and the profile report read it).
     pub accept: P,
     pub publish: P,
+}
+
+impl Latencies {
+    pub fn new(answered: P, publish: P) -> Latencies {
+        Latencies {
+            answered,
+            accept: answered,
+            publish,
+        }
+    }
 }
 
 /// The command queue: its messages ready or in flight (`depth`), and those parked behind an
@@ -414,15 +433,19 @@ impl Output {
 
 #[derive(Default)]
 struct Inner {
-    accept: Latency,
+    /// The answer latency: to each decided answer.
+    answered: Latency,
     publish: Latency,
     /// Submit-to-published latencies below 0: the broker's clock behind the driver's.
     negative_publish: u64,
     /// What a figure could not be, said once each (a negative output lag or roll).
     notes: Vec<String>,
-    accepted: BTreeMap<i64, u64>,
-    /// Per Unix second of the answer: the accept latencies' sum in µs and their count.
-    accept_us: BTreeMap<i64, (u64, u64)>,
+    /// Decided answers per Unix second.
+    decided: BTreeMap<i64, u64>,
+    /// The same, by `kind/status` (`deposit/accepted`, `open/opened` ...).
+    decided_by: BTreeMap<String, BTreeMap<i64, u64>>,
+    /// Per Unix second of the answer: the answer latencies' sum in µs and their count.
+    answer_us: BTreeMap<i64, (u64, u64)>,
     observed: Observed,
     /// Full-volume days' intake, (day, from, to) in Unix milliseconds: from the intake's start
     /// to its barrier.
@@ -477,13 +500,21 @@ impl Measure {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A command answered `202` at `at_ms` (Unix), `latency` after it was due.
-    pub fn accepted(&self, at_ms: i64, latency: Duration) {
+    /// A command of `kind` (`open`, `deposit`, `withdrawal`) decided at `at_ms` (Unix): answered
+    /// `200`, `201` or `422` with body `status` (`opened`, `accepted`, `rejected`), `latency`
+    /// after it was due.
+    pub fn decided(&self, at_ms: i64, latency: Duration, kind: &str, status: &str) {
         let mut i = self.lock();
-        i.accept.record(latency);
-        *i.accepted.entry(at_ms.div_euclid(1000)).or_default() += 1;
+        let second = at_ms.div_euclid(1000);
+        i.answered.record(latency);
+        *i.decided.entry(second).or_default() += 1;
+        *i.decided_by
+            .entry(format!("{kind}/{status}"))
+            .or_default()
+            .entry(second)
+            .or_default() += 1;
         let us = latency.as_micros().min(u128::from(u64::MAX)) as u64;
-        let s = i.accept_us.entry(at_ms.div_euclid(1000)).or_default();
+        let s = i.answer_us.entry(second).or_default();
         s.0 += us;
         s.1 += 1;
     }
@@ -595,22 +626,22 @@ impl Measure {
         self.lock().queue_series.clone()
     }
 
-    /// The mean accept latency (the `202`, client side) of the answers from `from_ms` to
+    /// The mean answer latency (client side, to a decided answer) of the answers from `from_ms` to
     /// `to_ms` (to the second), in milliseconds; `None` when there were none.
     pub fn accept_mean_ms_between(&self, from_ms: i64, to_ms: i64) -> Option<f64> {
         let i = self.lock();
         let (sum, n) = i
-            .accept_us
+            .answer_us
             .range(from_ms.div_euclid(1000)..=to_ms.div_euclid(1000))
             .fold((0u64, 0u64), |(s, n), (_, (a, b))| (s + a, n + b));
         (n > 0).then(|| sum as f64 / n as f64 / 1000.0)
     }
 
-    /// The mean accept latency (the `202`, client side) over the run, in milliseconds; `None`
-    /// before the first.
+    /// The mean answer latency (client side, to a decided answer) over the run, in
+    /// milliseconds; `None` before the first.
     pub fn accept_mean_ms(&self) -> Option<f64> {
         let i = self.lock();
-        let h = i.accept.histogram();
+        let h = i.answered.histogram();
         (!h.is_empty()).then(|| h.mean() / 1000.0)
     }
 
@@ -669,14 +700,12 @@ impl Measure {
             day,
             phase,
             throughput: Throughput {
-                accepted_per_s: trailing(&i.accepted, now, SERIES_SECONDS),
+                decided_per_s: trailing(&i.decided, now, SERIES_SECONDS),
+                accepted_per_s: trailing(&i.decided, now, SERIES_SECONDS),
                 published_per_s: trailing(&i.observed.published, now, SERIES_SECONDS),
                 by_outcome: by_outcome(&i.observed.by_type),
             },
-            latency_ms: Latencies {
-                accept: i.accept.p(),
-                publish: i.publish.p(),
-            },
+            latency_ms: Latencies::new(i.answered.p(), i.publish.p()),
             queue: i.queue,
             lag: i.lag,
             output_lag_s: OutputLag {
@@ -702,6 +731,10 @@ impl Measure {
             .into_iter()
             .map(|n| n as f64)
             .collect();
+        let decided_buckets: Vec<f64> = headline_buckets(&i.decided, &windows)
+            .into_iter()
+            .map(|n| n as f64)
+            .collect();
         let all_rolls = rolls(&i);
         let ordinary: Vec<f64> = all_rolls
             .iter()
@@ -713,7 +746,7 @@ impl Measure {
             .filter(|r| i.product_change.contains(&r.day))
             .copied()
             .collect();
-        let accept = i.accept.p();
+        let answered = i.answered.p();
         let publish = i.publish.p();
         let by = by_outcome(&i.observed.by_type);
         let outcomes = by.deposited + by.withdrawn + by.rejected;
@@ -726,10 +759,14 @@ impl Measure {
                 outputs: *o,
             })
             .collect();
+        let answered_p99 = (answered.count > 0).then_some(answered.p99);
         let headline = Headline {
+            decided_per_s_median: median(&decided_buckets),
+            decided_per_s_p5: percentile(&decided_buckets, 5.0),
+            answered_p99_ms: answered_p99,
             published_per_s_median: median(&buckets),
             published_per_s_p5: percentile(&buckets, 5.0),
-            accept_p99_ms: (accept.count > 0).then_some(accept.p99),
+            accept_p99_ms: answered_p99,
             publish_p99_ms: (publish.count > 0).then_some(publish.p99),
             ordinary_roll_s: median(&ordinary),
         };
@@ -747,12 +784,13 @@ impl Measure {
             headline,
             judged,
             longest_stall_s: longest_stall(&i.observed.published, &windows),
-            accepted: i.accepted.values().sum(),
+            decided: i.decided.values().sum(),
+            accepted: i.decided.values().sum(),
             published: i.observed.published.values().sum(),
             by_outcome: by,
             published_by_type: i.observed.by_type.clone(),
             rejection_share: (outcomes > 0).then(|| by.rejected as f64 / outcomes as f64),
-            latency_ms: Latencies { accept, publish },
+            latency_ms: Latencies::new(answered, publish),
             roll_s: all_rolls,
             product_change_roll_s: change,
             full_volume_days: i.intake.iter().map(|(d, _, _)| *d).collect(),
@@ -763,7 +801,13 @@ impl Measure {
             max_lag: i.max_lag,
             output_lag_s: output_lags,
             published_per_s: i.observed.published.iter().map(|(t, n)| (*t, *n)).collect(),
-            accepted_per_s: i.accepted.iter().map(|(t, n)| (*t, *n)).collect(),
+            decided_per_s: i.decided.iter().map(|(t, n)| (*t, *n)).collect(),
+            accepted_per_s: i.decided.iter().map(|(t, n)| (*t, *n)).collect(),
+            decided_by: i
+                .decided_by
+                .iter()
+                .map(|(k, s)| (k.clone(), s.iter().map(|(t, n)| (*t, *n)).collect()))
+                .collect(),
             negative_publish_latencies: i.negative_publish,
             notes: i.notes.iter().cloned().chain(negative_rolls(&i)).collect(),
         }
@@ -777,14 +821,16 @@ impl Measure {
         let start_time =
             std::time::UNIX_EPOCH + Duration::from_millis(start.as_millisecond().max(0) as u64);
         let mut w = IntervalLogWriterBuilder::new()
-            .add_comment("hptp-load: the 202 latency (accept) and submit to published (publish)")
+            .add_comment(
+                "hptp-load: the answer latency (tag accept) and submit to published (publish)",
+            )
             .with_start_time(start_time)
             .with_base_time(start_time)
             .with_max_value_divisor(1000.0)
             .begin_log_with(&mut buf, &mut serializer)
             .map_err(|e| e.to_string())?;
         let elapsed = Duration::from_millis((now_ms() - start.as_millisecond()).max(0) as u64);
-        for (tag, h) in [("accept", &i.accept), ("publish", &i.publish)] {
+        for (tag, h) in [("accept", &i.answered), ("publish", &i.publish)] {
             w.write_histogram(h.histogram(), Duration::ZERO, elapsed, Tag::new(tag))
                 .map_err(|e| format!("{e:?}"))?;
         }
@@ -843,11 +889,19 @@ fn rolls(i: &Inner) -> Vec<Roll> {
     out
 }
 
-/// `results.json`'s headline (plan 10b's ask 3; spec, "The headline").
+/// `results.json`'s headline (plan 10b's ask 3; spec, "The headline"). The decided ones are the
+/// sync-posting spec's: the figures its decision rule `T` uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Headline {
+    #[serde(default)]
+    pub decided_per_s_median: Option<f64>,
+    #[serde(default)]
+    pub decided_per_s_p5: Option<f64>,
+    #[serde(default)]
+    pub answered_p99_ms: Option<f64>,
     pub published_per_s_median: Option<f64>,
     pub published_per_s_p5: Option<f64>,
+    /// The old name of `answered_p99_ms`, kept for one release (the UI's history).
     pub accept_p99_ms: Option<f64>,
     pub publish_p99_ms: Option<f64>,
     pub ordinary_roll_s: Option<f64>,
@@ -873,6 +927,10 @@ pub struct Figures {
     pub headline: Headline,
     pub judged: Judged,
     pub longest_stall_s: u64,
+    /// Commands decided (answered `200`, `201` or `422`).
+    #[serde(default)]
+    pub decided: u64,
+    /// The old name of `decided`, kept for one release.
     pub accepted: u64,
     pub published: u64,
     pub by_outcome: ByOutcome,
@@ -888,7 +946,14 @@ pub struct Figures {
     /// The whole run's series, `[[t, n]]`, one number a second at most (seconds with none left
     /// out).
     pub published_per_s: Vec<(i64, u64)>,
+    #[serde(default)]
+    pub decided_per_s: Vec<(i64, u64)>,
+    /// The old name of `decided_per_s`, kept for one release.
     pub accepted_per_s: Vec<(i64, u64)>,
+    /// Decided answers per second by `kind/status` (`deposit/accepted`, `withdrawal/rejected`,
+    /// `open/opened` ...), `[[t, n]]` each.
+    #[serde(default)]
+    pub decided_by: BTreeMap<String, Vec<(i64, u64)>>,
     /// Submit-to-published latencies below 0 (the broker's clock behind the driver's), not in
     /// the histogram.
     pub negative_publish_latencies: u64,
@@ -1011,7 +1076,7 @@ mod tests {
     fn buckets_are_one_second_each_and_trail_300_seconds() {
         let m = Measure::new(vec![1]);
         for at in [1_000_000, 1_000_400, 1_000_999, 1_002_000] {
-            m.accepted(at, Duration::from_millis(3));
+            m.decided(at, Duration::from_millis(3), "deposit", "accepted");
         }
         let s = m.snapshot(
             Timestamp::from_second(1_002).unwrap(),
@@ -1096,6 +1161,70 @@ mod tests {
         assert_eq!(f.published, 40 * 50 + 9_999);
         assert_eq!(f.published_per_s.len(), 41);
         assert_eq!(f.full_volume_days, vec![day("2027-01-02")]);
+    }
+
+    /// Sync-posting spec, "Measures": the headline decided/s over the decided series and the
+    /// full-volume day's intake, trimmed by 5% at each end; decided/s by kind and status; the
+    /// answer latency; the old names kept as aliases.
+    #[test]
+    fn the_decided_headline_excludes_the_first_and_last_5_percent() {
+        let m = Measure::new(vec![1]);
+        // a 40-second intake from 100 s: 2 seconds at each end are left out
+        for t in 100..=139i64 {
+            let n = match t {
+                100 | 101 => 1,
+                138 | 139 => 10,
+                _ => 4,
+            };
+            for i in 0..n {
+                let (kind, status) = if i % 2 == 0 {
+                    ("deposit", "accepted")
+                } else {
+                    ("withdrawal", "rejected")
+                };
+                m.decided(t * 1000 + i, Duration::from_millis(5), kind, status);
+            }
+        }
+        // outside the intake: not in the headline
+        m.decided(500_000, Duration::from_millis(5), "open", "opened");
+        m.intake(day("2027-01-02"), 100_000, 139_999);
+        let f = m.figures();
+        assert_eq!(f.headline.decided_per_s_median, Some(4.0));
+        assert_eq!(f.headline.decided_per_s_p5, Some(4.0));
+        // 2 seconds of 1, 2 of 10, 36 of 4, and the one outside
+        let total = 2 + 2 * 10 + 36 * 4 + 1;
+        assert_eq!(f.decided, total);
+        assert_eq!(f.accepted, f.decided, "the old name, an alias");
+        assert_eq!(f.decided_per_s.len(), 41);
+        assert_eq!(f.accepted_per_s, f.decided_per_s);
+        assert_eq!(f.decided_by["open/opened"], vec![(500, 1)]);
+        assert_eq!(f.decided_by["deposit/accepted"][0], (100, 1));
+        assert_eq!(f.decided_by["withdrawal/rejected"][0], (102, 2));
+        assert_eq!(f.latency_ms.answered.count, total);
+        assert_eq!(f.latency_ms.accept, f.latency_ms.answered);
+        assert_eq!(f.headline.answered_p99_ms, f.headline.accept_p99_ms);
+        assert!(f.headline.answered_p99_ms.is_some());
+        let json = serde_json::to_value(&f).unwrap();
+        for key in [
+            "decided",
+            "accepted",
+            "decided_per_s",
+            "accepted_per_s",
+            "decided_by",
+        ] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+        assert!(json["latency_ms"].get("answered").is_some());
+        assert!(json["latency_ms"].get("accept").is_some());
+        // the live series, under both names
+        let s = m.snapshot(
+            Timestamp::from_second(139).unwrap(),
+            None,
+            None,
+            FindingCounts::default(),
+        );
+        assert_eq!(s.throughput.decided_per_s.last(), Some(&(139, 10)));
+        assert_eq!(s.throughput.accepted_per_s, s.throughput.decided_per_s);
     }
 
     #[test]
@@ -1202,7 +1331,7 @@ mod tests {
     #[test]
     fn the_hdr_log_holds_both_histograms() {
         let m = Measure::new(vec![1]);
-        m.accepted(now_ms(), Duration::from_millis(7));
+        m.decided(now_ms(), Duration::from_millis(7), "deposit", "accepted");
         m.published(12);
         let log = String::from_utf8(m.hdr_log(Timestamp::now()).unwrap()).unwrap();
         assert!(log.contains("Tag=accept"), "{log}");

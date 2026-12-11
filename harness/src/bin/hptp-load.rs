@@ -111,15 +111,15 @@ fn line(state: RunState, s: &Snapshot) -> String {
     let last = |v: &[(i64, u64)]| v.last().map_or(0, |(_, n)| *n);
     let opt = |v: Option<i64>| v.map_or("-".to_string(), |n| n.to_string());
     format!(
-        "{} {:?} {} | 202/s {} published/s {} | accept p99 {:.1} ms publish p99 {:.1} ms | \
+        "{} {:?} {} | decided/s {} published/s {} | answered p99 {:.1} ms publish p99 {:.1} ms | \
          queue {} parked {} | lag rs {} gl {} ar {} | findings {} ({} expected, {} unexpected)",
         s.day.map_or("-".to_string(), |d| d.to_string()),
         state,
         s.phase
             .map_or("-".to_string(), |p| format!("{p:?}").to_lowercase()),
-        last(&s.throughput.accepted_per_s),
+        last(&s.throughput.decided_per_s),
         last(&s.throughput.published_per_s),
-        s.latency_ms.accept.p99,
+        s.latency_ms.answered.p99,
         s.latency_ms.publish.p99,
         opt(s.queue.depth),
         opt(s.queue.parked),

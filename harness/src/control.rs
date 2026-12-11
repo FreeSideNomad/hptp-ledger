@@ -667,7 +667,10 @@ pub struct Summary {
     /// Whether the run reached its drain (liveness was judged).
     pub drained: bool,
     pub sent: u64,
-    pub accepted: u64,
+    /// Commands decided (their last answer `200`, `201` or `422`).
+    pub decided: u64,
+    /// V3's `unresolved` findings: commands whose last attempt got `unknown` or no answer.
+    pub unresolved: u64,
     /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included.
     pub answers: BTreeMap<String, u64>,
     /// Attempts after a command's first.
@@ -1225,8 +1228,10 @@ impl RunControl {
                 .to_string(),
         ];
         notes.push(
-            "in a closed loop the publish latency of a command answered 202 includes the queue's \
-             backlog ahead of it"
+            "the headline's decided_per_s pools every full-volume day's 1-second buckets of \
+             decided answers (200, 201, 422), each day windowed by its first and last decision and \
+             trimmed by 5% at each end; accepted, accepted_per_s and latency_ms.accept are the old \
+             names of decided, decided_per_s and latency_ms.answered, kept for one release"
                 .into(),
         );
         notes.push(
@@ -1260,7 +1265,9 @@ impl RunControl {
             "figures": figures_json,
             "ledger_rows_end": summary.ledger_rows_end,
             "sent": summary.sent,
-            "accepted": summary.accepted,
+            "decided": summary.decided,
+            "accepted": summary.decided,
+            "unresolved": summary.unresolved,
             "answers": summary.answers,
             "resends": summary.resends,
             "faults": summary.faults,
@@ -1973,12 +1980,19 @@ pub async fn drive_sampled(
     let _ = stop.send(true);
     let _ = sampler.await;
     let o = r.map_err(|e| e.to_string())?;
+    let unresolved = o
+        .findings
+        .iter()
+        .filter(|f| f.check == Check::V3 && f.detail.starts_with(crate::verify::UNRESOLVED))
+        .count() as u64;
     Ok(Summary {
         state: Some(o.state),
         findings: o.findings,
         drained: o.last_closed,
         sent: o.sent,
-        accepted: o.accepted,
+        decided: o.decided,
+        unresolved,
+
         answers: o.answers,
         resends: o.resends,
         faults: o.faults,

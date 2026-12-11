@@ -129,7 +129,7 @@ fn the_steps_on_f_plus_2_are_in_the_spec_order() {
         vec![Step::Clock, Step::Intake(vec![]), Step::Barrier]
     );
     // 1. the clock; 2. cohort A announced for F + 1; 3. cohort B's deposits; 4. the fix;
-    // 5. cohort A's late closes, cohort B rolled, the TSQ retried and cancelled; 6. the rest
+    // 5. cohort A's late closes, cohort B rolled, the repaired command resent; 6. the rest
     assert_eq!(
         s.steps(f.repair()),
         vec![
@@ -139,8 +139,7 @@ fn the_steps_on_f_plus_2_are_in_the_spec_order() {
             Step::RestartLedger(Product::Corrected),
             Step::WaitLateClosed,
             Step::RollCohortB,
-            Step::RetryParked,
-            Step::CancelParked,
+            Step::ResendRepaired,
             Step::Intake(vec![]),
             Step::Barrier,
         ]
@@ -194,8 +193,7 @@ fn no_generated_command_for_cohort_a_between_f_plus_1_and_its_repair() {
     for repair in [
         Step::WaitLateClosed,
         Step::RollCohortB,
-        Step::RetryParked,
-        Step::CancelParked,
+        Step::ResendRepaired,
     ] {
         assert!(steps.iter().position(|s| *s == repair).unwrap() < intake);
     }
@@ -211,19 +209,18 @@ fn no_generated_command_for_cohort_a_between_f_plus_1_and_its_repair() {
     assert!(s.flagged_after(f.second()).is_empty());
 }
 
+/// The two commands answered `account_under_repair` on F + 1 (sync-posting spec, "The failure
+/// cohort"): two accounts, two `txn_id`s; the one resent on F + 2 is back-valued there.
 #[test]
-fn the_parked_commands_leave_f_plus_1s_barrier_and_join_f_plus_2s() {
+fn the_cohorts_two_f_plus_1_commands_are_apart_and_value_dated_f_plus_1() {
     let s = schedule(&ci());
     let f = s.failure().unwrap();
-    let both = [f.retried.command.txn_id, f.cancelled.command.txn_id];
-    assert_ne!(both[0], both[1]);
+    assert_ne!(f.retried.command.txn_id, f.cancelled.command.txn_id);
     assert_ne!(f.retried.member.number, f.cancelled.member.number);
-    for t in both {
-        assert_eq!(s.booked_on(t), Some(f.repair()));
+    for p in [&f.retried, &f.cancelled] {
+        assert!(f.in_a(p.member.number));
+        assert_eq!(p.command.value_date, f.second());
     }
-    assert_eq!(s.booked_on(Uuid::nil()), None);
-    // value-dated F + 1: the retried one is back-valued when booked on F + 2
-    assert_eq!(f.retried.command.value_date, f.second());
 }
 
 #[test]
@@ -253,11 +250,15 @@ fn an_unanswered_opening_allows_its_own_findings_only() {
     let ids = [(txn, 9)].into_iter().collect();
     let day: Date = "2027-02-01".parse().unwrap();
     let yes = [
+        // its one finding under the contract: its account_opened settles it
         Finding::new(
             Check::V3,
-            format!("{txn} was never answered within the resend limit"),
+            format!(
+                "{} {txn} got no answer at its last attempt",
+                harness::verify::UNRESOLVED
+            ),
         ),
-        Finding::new(Check::V3, format!("{txn} has 1 outcome events, expected 0")),
+        // should the event never come
         Finding::new(
             Check::V3,
             format!("4 commands for account number 5 not sent: its opening {txn} …"),
@@ -279,6 +280,11 @@ fn an_unanswered_opening_allows_its_own_findings_only() {
         Finding::new(Check::V2, "missing: …").account(9),
         Finding::new(Check::V2, "events for an account the model never opened").account(10),
         Finding::new(Check::V3, "for account number 6 not sent"),
+        // a doubled opening is a finding of its own, never allowed
+        Finding::new(
+            Check::V3,
+            format!("{txn} has 2 outcome events, expected at most 1"),
+        ),
         Finding::new(Check::V6, "not in the read store").account(9),
     ];
     for f in &no {

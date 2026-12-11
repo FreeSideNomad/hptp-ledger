@@ -5,6 +5,10 @@
 //! leaks. The first stack runs Task 4's short profile (its lost answer and its ghost included)
 //! with the read store, the GL, the archiver and reconciliation; the checks after it reuse what
 //! the run read. The second stack runs the `ci` profile with its faults turned off.
+//!
+//! Written to the answer contract (sync-posting spec, "The load harness under the contract"):
+//! every command is decided in its answer. It runs on the sync-posting candidate branches; on
+//! the base, whose intake still answers a new command `202`, it is ignored.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -55,7 +59,7 @@ c = 8
 /// How long the driver resends in this test: the ghost's opening is never answered.
 const RESEND_LIMIT: Duration = Duration::from_secs(3);
 
-/// As in `local.rs`: the first `202` of `lost` is discarded, and every `202` of `ghost`.
+/// As in `local.rs`: the first decided answer of `lost` is discarded, and every one of `ghost`.
 struct Hook {
     lost: Uuid,
     ghost: Uuid,
@@ -64,14 +68,15 @@ struct Hook {
 
 impl AnswerHook for Hook {
     fn discard(&self, txn_id: Uuid, status: u16) -> bool {
-        status == 202
+        verify::decided(status)
             && (txn_id == self.ghost
                 || (txn_id == self.lost && !self.done.swap(true, Ordering::SeqCst)))
     }
 }
 
 /// The ghost: a first-day account whose opening answers are all discarded. The ledger and every
-/// consumer hold it; the model never does.
+/// consumer hold it; the driver, settling its opening by its `account_opened`, feeds the model
+/// from it, so its one finding is V3's `unresolved`.
 struct Ghost {
     id: i64,
     allowed: Allowed,
@@ -99,6 +104,7 @@ fn transits(profile: &Profile) -> Vec<i32> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a sync-posting candidate branch"]
 async fn every_consumer_in_the_local_stack() {
     let started = Instant::now();
     {
@@ -155,8 +161,8 @@ async fn every_consumer_in_the_local_stack() {
     eprintln!("whole test took {:?}", started.elapsed());
 }
 
-/// After the drain V1–V9 find nothing but the ghost's findings; every (transit, day) of the run
-/// has its GL manifest, its `day-end.json` and both check objects.
+/// After the drain V1–V9 find nothing but the ghost's one `unresolved`; every (transit, day) of
+/// the run has its GL manifest, its `day-end.json` and both check objects.
 fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome, ghost: &Ghost) {
     for f in &outcome.findings {
         eprintln!("finding: {f}");
@@ -167,13 +173,18 @@ fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome,
         .filter(|f| !ghost.caused(f))
         .collect();
     assert!(other.is_empty(), "{other:#?}");
-    for check in [Check::V2, Check::V3, Check::V4] {
-        assert!(
-            outcome.findings.iter().any(|f| f.check == check),
-            "the ghost causes a {check:?} finding"
-        );
-    }
-    // each of the ghost's findings on the allowed list, so the run passes
+    let caused: Vec<&Finding> = outcome
+        .findings
+        .iter()
+        .filter(|f| ghost.caused(f))
+        .collect();
+    assert_eq!(caused.len(), 1, "{caused:#?}");
+    assert_eq!(caused[0].check, Check::V3);
+    assert!(
+        caused[0].detail.starts_with(verify::UNRESOLVED),
+        "{caused:#?}"
+    );
+    // the ghost's finding on the allowed list, so the run passes
     assert!(
         outcome
             .findings
@@ -183,7 +194,7 @@ fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome,
     assert_eq!(
         outcome.state,
         RunState::Passed,
-        "the ghost's findings are expected"
+        "the ghost's finding is expected"
     );
     assert!(outcome.last_closed);
 
@@ -247,8 +258,8 @@ fn each_check_finds_its_fault(
     let lost = outcome
         .resent
         .iter()
-        .find(|c| c.sent.status == Some(202) && c.observed == Some(1))
-        .expect("the accepted command whose first answer was lost");
+        .find(|c| c.sent.reply.as_ref().is_some_and(|r| r.status == 200) && c.observed == Some(1))
+        .expect("the decided command whose first answer was lost");
     one(
         Check::V3,
         verify::outcomes(std::slice::from_ref(&lost.sent), &HashMap::new()),
@@ -356,9 +367,9 @@ async fn the_ci_profile_passes_without_faults() {
     let ran = Instant::now();
     let outcome = driver.run(&control).await.unwrap();
     eprintln!(
-        "ci: {} commands sent, {} accepted; run, drain and checks took {:?}",
+        "ci: {} commands sent, {} decided; run, drain and checks took {:?}",
         outcome.sent,
-        outcome.accepted,
+        outcome.decided,
         ran.elapsed()
     );
     for f in &outcome.findings {
@@ -372,7 +383,7 @@ async fn the_ci_profile_passes_without_faults() {
 /// The `ci` step alone, with the platform's warnings printed: for diagnosing it
 /// (`cargo test -p harness --test consumers -- --ignored --nocapture ci_only_diagnostic`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore]
+#[ignore = "needs a sync-posting candidate branch; a diagnostic, run by hand"]
 async fn ci_only_diagnostic() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
