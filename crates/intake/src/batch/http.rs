@@ -268,23 +268,30 @@ async fn get_results(
         let r = lease
             .client()
             .query_opt(
-                "SELECT state FROM batches WHERE batch_id = $1",
+                "SELECT state, lines FROM batches WHERE batch_id = $1",
                 &[&batch_id],
             )
             .await;
         lease.ended();
         match r {
-            Ok(row) => row.map(|r| r.get::<_, String>(0)),
+            Ok(row) => row.map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1))),
             Err(e) => return internal(e),
         }
     };
-    match state.as_deref() {
+    let total = match state {
         None => return word(StatusCode::NOT_FOUND, batch_id, "not_found"),
-        Some("queued") => return word(StatusCode::CONFLICT, batch_id, "batch_not_finished"),
-        Some("expired") => return word(StatusCode::GONE, batch_id, "results_expired"),
-        Some(_) => {}
-    }
-    // one page per lease: the stream holds no connection while the client reads
+        Some((s, _)) if s == "queued" => {
+            return word(StatusCode::CONFLICT, batch_id, "batch_not_finished");
+        }
+        Some((s, _)) if s == "expired" => {
+            return word(StatusCode::GONE, batch_id, "results_expired");
+        }
+        Some((_, lines)) => lines,
+    };
+    // one page per lease: the stream holds no connection while the client reads. Retention may
+    // delete the lines meanwhile (in ctid slices, not line order): every page must continue the
+    // lines from 1 without a gap, and the stream ends only at the batch's last line; otherwise
+    // the body breaks, so a client never takes a short body for a complete 200.
     let pool = api.reads.clone();
     let pages = futures::stream::unfold(Some(0i64), move |after| {
         let pool = pool.clone();
@@ -299,8 +306,20 @@ async fn get_results(
             lease.ended();
             match page {
                 Err(e) => Some((Err(std::io::Error::other(e)), None)),
-                Ok(rows) if rows.is_empty() => None,
+                Ok(rows) if rows.is_empty() && after == total => None,
+                Ok(rows) if rows.is_empty() => {
+                    let e = format!("results end at line {after} of {total}: lines deleted");
+                    Some((Err(std::io::Error::other(e)), None))
+                }
                 Ok(rows) => {
+                    let gap = rows
+                        .iter()
+                        .zip(after + 1..)
+                        .find(|(r, want)| r["line"].as_i64() != Some(*want));
+                    if let Some((_, want)) = gap {
+                        let e = format!("results miss line {want} of {total}: lines deleted");
+                        return Some((Err(std::io::Error::other(e)), None));
+                    }
                     let last = rows.last().and_then(|r| r["line"].as_i64());
                     let mut buf = String::new();
                     for r in &rows {
@@ -383,6 +402,10 @@ async fn post_resume(
         }
         Ok(Resume::NotParked) => (StatusCode::CONFLICT, Json(body("not_parked"))).into_response(),
         Ok(Resume::NotFound) => (StatusCode::NOT_FOUND, Json(body("not_found"))).into_response(),
+        // the lease was not free within the lock timeout: still parked, consistent
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
+            busy("the partition's lease is held; try the resume again later".into())
+        }
         Err(e) => internal(e),
     }
 }

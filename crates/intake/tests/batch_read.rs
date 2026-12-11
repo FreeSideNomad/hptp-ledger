@@ -388,3 +388,36 @@ async fn a_resume_during_a_park_waits_for_the_lease_and_leaves_nothing_hidden() 
     assert_eq!(partition_states(&db.client, id).await, ["open"]);
     drain(&db.url, &decider(10), id, &db.client).await;
 }
+
+#[tokio::test]
+async fn a_results_stream_missing_a_line_breaks_the_body_instead_of_a_short_200() {
+    let mut db = support::start().await;
+    at(&db.client, "2027-01-01T09:00").await;
+    let a = open_account(&mut db.client, 1).await;
+    let lines: Vec<String> = (0..3)
+        .map(|_| line(Uuid::now_v7(), a, "deposit", "1.00", "2027-01-01"))
+        .collect();
+    let id = uploaded(&db.url, &lines).await;
+    drain(&db.url, &decider(10), id, &db.client).await;
+    let (app, _) = app(&db.url).await;
+    // retention's ctid slices delete lines in no particular order; take one out mid-range
+    for gone in ["line = 2", "line = 3"] {
+        db.client
+            .execute(
+                &format!("DELETE FROM batch_line WHERE batch_id = $1 AND {gone}"),
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let req = Request::builder()
+            .uri(format!("/batches/{id}/results"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.into_body().collect().await.is_err(),
+            "{gone} deleted: the body must break, not end as a complete-looking 200"
+        );
+    }
+}

@@ -113,6 +113,7 @@ pub async fn results_page(
     .collect())
 }
 
+/// The newest batches first, at most `limit`.
 pub async fn list(
     c: &impl GenericClient,
     state: Option<&str>,
@@ -122,7 +123,7 @@ pub async fn list(
         "SELECT batch_id, state, lines, (extract(epoch FROM uploaded_at) * 1000000)::bigint,
                     (extract(epoch FROM finished_at) * 1000000)::bigint
                FROM batches WHERE ($1::text IS NULL OR state = $1)
-              ORDER BY uploaded_at LIMIT $2",
+              ORDER BY uploaded_at DESC LIMIT $2",
         &[&state, &limit],
     )
     .await?

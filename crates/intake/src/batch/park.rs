@@ -59,7 +59,8 @@ pub enum Resume {
 
 /// The operator's resume: the partition goes back to `open` with no failed passes, then its
 /// open TSQ entry is retried (`tsq::retry`: visible again, at the head of its FIFO group).
-/// Running it again after a failure part-way finishes the job.
+/// Running it again after a failure part-way finishes the job. Waits at most 30 s for the
+/// partition's lease (`lock_timeout`, then the error `55P03`).
 pub async fn resume(
     c: &mut Client,
     batch_id: Uuid,
@@ -78,7 +79,9 @@ pub async fn resume(
         // a park under way holds the partition's lease until its TSQ entry is written: wait for
         // it, so the entry is there to retry below (the parked head keeps every other pass of
         // this partition out, so the wait is short)
+        // bounded: past it, `55P03` and the partition stays parked; the operator tries again
         let tx = c.transaction().await?;
+        tx.batch_execute("SET LOCAL lock_timeout = '30s'").await?;
         tx.execute(
             "SELECT pg_advisory_xact_lock(hashtext('batch_partition'), $1::int4)",
             &[&i32::from(partition)],
