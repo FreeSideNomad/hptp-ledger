@@ -106,7 +106,9 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
       <Part name="Workers" of={r.workers}>
         {(cs) => cs.map((c) => (
           <div key={c.instance}>
-            <h3>{c.instance} ({c.host ?? DASH}) · handle {num(c.handle_count, 0)} commands, inner stages cover {pct(c.inner_coverage)}, JSON decode {pct(c.decode_remainder)}</h3>
+            <h3>{c.instance} ({c.host ?? DASH}) · {c.workers.length === 0
+              ? "no workers on this mechanism: the inner stages are the api's"
+              : <>handle {num(c.handle_count, 0)} commands, inner stages cover {pct(c.inner_coverage)}, JSON decode {pct(c.decode_remainder)}</>}</h3>
             {c.workers.map((w) => (
               <Table key={w.worker} label={`worker ${w.worker}`} head={[`worker ${w.worker}`, "count", "mean ms", "p50", "p99", "share of wall"]}
                 rows={[...stageRows(w.stages), ["unaccounted", "", "", "", "", pct(w.unaccounted)],

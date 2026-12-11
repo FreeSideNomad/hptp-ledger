@@ -181,6 +181,16 @@ describe("Profile", () => {
     const { getByRole } = render(<ProfileView report={r} />);
     expect(within(getByRole("region", { name: "Workers" })).getByText(/Prometheus was off/)).toBeTruthy();
   });
+  test("a container with no workers (A) says so and still lists the api's inner stages (final review A, Minor 18)", async () => {
+    const r = await report();
+    if (!("taken" in r.workers)) throw new Error("the fixture's workers are taken");
+    const c = r.workers.taken[0]!;
+    r.workers = { taken: [{ ...c, workers: [], handle_s: 0, handle_count: 0, inner_coverage: null, decode_remainder: null, over_depth: [] }] };
+    const w = within(render(<ProfileView report={r} />).getByRole("region", { name: "Workers" }));
+    expect(w.getByText(/no workers on this mechanism/)).toBeTruthy();
+    expect(w.queryByText(/handle 0 commands/)).toBeNull();
+    for (const s of c.inner) expect(w.getAllByText(s.stage).length).toBeGreaterThan(0);
+  });
   test("Profile fetches GET /runs/{id}/profile; a 404 says there is no profile", async () => {
     const spy = spyOn(harness, "profile").mockResolvedValue(await report());
     const { getByRole } = render(<Profile runId="r9" />);

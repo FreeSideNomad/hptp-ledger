@@ -59,8 +59,8 @@ impl<T> Section<T> {
     }
 }
 
-/// The workers' section of a run in which no worker ran (sync-posting A decides each command in
-/// the api, which records the ledger's inner stages without a `worker` label).
+/// A container of the workers' section with no worker: sync-posting A decides each command in
+/// the api, which records the ledger's inner stages without a `worker` label (and no `handle`).
 pub const NO_WORKERS: &str = "no workers on this mechanism";
 
 /// A list, or off when empty (no section is left empty without saying why).
@@ -770,10 +770,19 @@ pub fn checks(r: &Report) -> Vec<Check> {
                 .filter(|(_, v)| *v < 0.9)
                 .map(|(i, v)| format!("{i}: {:.1}%", v * 100.0))
                 .collect();
+            let from_api = cs
+                .iter()
+                .filter(|c| c.workers.is_empty() && !c.inner.is_empty())
+                .count();
             Check {
                 name: "inner_stages".into(),
                 ok: (!known.is_empty()).then_some(bad.is_empty()),
-                detail: if bad.is_empty() {
+                detail: if known.is_empty() && from_api > 0 {
+                    format!(
+                        "{from_api} container(s) with the inner stages from the api ({NO_WORKERS}): \
+                         no handle to compare them with"
+                    )
+                } else if bad.is_empty() {
                     format!("{} container(s), each at least 90% of handle", known.len())
                 } else {
                     format!("under 90% of handle: {}", bad.join("; "))
@@ -1034,16 +1043,11 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         Some(p) => sections::series(p, span.at_s).await.ok(),
         None => None,
     };
-    let workers: Section<Vec<WorkerContainer>> = match from_prom!(
+    // with no worker (A), a container's only rows are the ledger's inner stages, from the api
+    let workers: Section<Vec<WorkerContainer>> = from_prom!(
         p => sections::workers(p, span, &depth, &hosts),
         "no worker stages in the window"
-    ) {
-        // the ledger's inner stages without a single worker: they came from the api
-        Section::Taken(cs) if cs.iter().all(|c| c.workers.is_empty()) => {
-            Section::Off(NO_WORKERS.into())
-        }
-        s => s,
-    };
+    );
     let consumer_legs: Section<Vec<ConsumerLegs>> =
         from_prom!(p => sections::legs(p, span), "no event legs in the window");
     let split = match (prom, consumer_legs.taken(), workers.taken()) {

@@ -298,12 +298,20 @@ pub fn render(r: &Report) -> String {
                 );
                 stage_table(&mut o, &wk.stages);
             }
-            let _ = writeln!(
-                o,
-                "Inner stages (share of handle; they cover {}, decode and the rest {}):\n",
-                pct(c.inner_coverage),
-                pct(c.decode_remainder)
-            );
+            if c.workers.is_empty() {
+                let _ = writeln!(
+                    o,
+                    "Inner stages, recorded by the api ({}, so no handle to share them of):\n",
+                    super::NO_WORKERS
+                );
+            } else {
+                let _ = writeln!(
+                    o,
+                    "Inner stages (share of handle; they cover {}, decode and the rest {}):\n",
+                    pct(c.inner_coverage),
+                    pct(c.decode_remainder)
+                );
+            }
             stage_table(&mut o, &c.inner);
             if !c.over_depth.is_empty() {
                 o.push_str("Against queue depth, 10 s steps (outer share / mean):\n\n| t | depth | stages |\n|---|---:|---|\n");

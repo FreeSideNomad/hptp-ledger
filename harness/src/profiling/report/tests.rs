@@ -1075,8 +1075,11 @@ fn without_workers(name: &str) -> Value {
     v
 }
 
+/// Final review A, Minor 18: with no worker, the ledger's inner stages (recorded by the api
+/// without a `worker` label) are still the workers' section's `inner` rows, and the
+/// `inner_stages` check still sees them.
 #[tokio::test]
-async fn a_run_with_no_live_worker_says_no_workers_on_this_mechanism() {
+async fn a_run_with_no_live_worker_keeps_the_apis_inner_stages() {
     let mut prom = canned();
     for (needle, file) in [
         ("hptp_worker_stage_seconds_count[", "worker_count.json"),
@@ -1091,11 +1094,28 @@ async fn a_run_with_no_live_worker_says_no_workers_on_this_mechanism() {
         &results("passed", Value::Null),
     )
     .await;
-    assert!(
-        matches!(&r.workers, Section::Off(w) if w == NO_WORKERS),
-        "{:?}",
-        r.workers
-    );
+    let cs = r
+        .workers
+        .taken()
+        .unwrap_or_else(|| panic!("{:?}", r.workers));
+    assert_eq!(cs.len(), 1, "{cs:?}");
+    let c = &cs[0];
+    assert!(c.workers.is_empty(), "{:?}", c.workers);
+    let stages: Vec<&str> = c.inner.iter().map(|s| s.stage.as_str()).collect();
+    for s in ["lock_command", "decide", "write", "commit"] {
+        assert!(stages.contains(&s), "{s} in {stages:?}");
+    }
+    let decide = c.inner.iter().find(|s| s.stage == "decide").unwrap();
+    assert_eq!(decide.count, 1000.0);
+    assert!(decide.mean_s.is_some_and(|m| m > 0.0), "{decide:?}");
+    let inner = r.checks.iter().find(|c| c.name == "inner_stages").unwrap();
+    assert!(!inner.detail.contains("section is off"), "{}", inner.detail);
+    assert!(inner.detail.contains("api"), "{}", inner.detail);
     let md = markdown::render(&r);
-    assert!(md.contains("no workers on this mechanism"), "{md}");
+    let workers = &md[md.find("## Workers").unwrap()..md.find("## api").unwrap()];
+    assert!(
+        workers.contains("no workers on this mechanism"),
+        "{workers}"
+    );
+    assert!(workers.contains("| decide |"), "{workers}");
 }
