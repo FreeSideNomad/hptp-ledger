@@ -77,27 +77,29 @@ pub const QUEUED: &str = "queued";
 
 impl CommandPath for QueuePath {
     async fn run(&self, cmd: Command) -> Answer {
-        // no transaction: the lease is given back as it is
+        // no transaction: once its statements have finished, the lease is given back as it
+        // is; cut short (the deadline drops this future), it is not marked ended, and its drop
+        // rolls back or replaces the connection
         let mut lease = self.api.pool.get(None).await;
-        lease.ended();
-        let (db, prepared) = (lease.client(), lease.prepared());
-        let result = match submit::check_with(db, prepared, &cmd).await {
-            Ok(Checked::Stored(decided)) => Ok(decided),
-            Ok(Checked::New) => match submit::send_with(db, &cmd).await {
-                Ok(_) => {
-                    return Answer {
+        let answered = {
+            let (db, prepared) = (lease.client(), lease.prepared());
+            match submit::check_with(db, prepared, &cmd).await {
+                Ok(Checked::Stored(decided)) => answer(&cmd, Ok(decided)),
+                Ok(Checked::New) => match submit::send_with(db, &cmd).await {
+                    Ok(_) => Answer {
                         status: StatusCode::ACCEPTED,
                         body: json!({ "txn_id": cmd.txn_id() }),
                         retry_after: None,
                         label: QUEUED,
-                    };
-                }
-                Err(e) => Err(e.into_ledger()),
-            },
-            Err(SubmitError::Invalid(p)) => return invalid(Some(cmd.txn_id()), p),
-            Err(e) => Err(e.into_ledger()),
+                    },
+                    Err(e) => answer(&cmd, Err(e.into_ledger())),
+                },
+                Err(SubmitError::Invalid(p)) => invalid(Some(cmd.txn_id()), p),
+                Err(e) => answer(&cmd, Err(e.into_ledger())),
+            }
         };
-        answer(&cmd, result)
+        lease.ended();
+        answered
     }
 }
 

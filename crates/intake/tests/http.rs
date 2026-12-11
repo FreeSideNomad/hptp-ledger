@@ -464,6 +464,59 @@ async fn a_path_slower_than_the_deadline_is_answered_unknown() {
     );
 }
 
+/// The base's path gives its lease back as it is only once its statements have finished: one
+/// cut short by the deadline still runs on its connection, which is not handed to the next
+/// request until it ends (review M6).
+#[tokio::test]
+async fn a_statement_cut_short_keeps_its_connection_until_it_ends() {
+    let mut db = support::start().await;
+    let id = opened(&mut db).await;
+    let api = api(&db.url).await;
+    let app = command_router(
+        api.clone(),
+        Arc::new(QueuePath::new(api.clone())),
+        Duration::from_millis(300),
+    );
+    // a second session holds the queue's table, so the send waits on it
+    let mut holder = ledger::db::connect(&db.url).await.unwrap();
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE pgmq.q_ledger_commands IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let body = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/accounts/{id}/deposits"),
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        api.pool.free(),
+        0,
+        "the cut statement's connection was given back"
+    );
+    tx.commit().await.unwrap();
+    let t0 = std::time::Instant::now();
+    while api.pool.free() == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the connection never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let body = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/accounts/{id}/deposits"),
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
 /// A command with problems is answered `400` before the path is called, and the `400` and
 /// the `unknown` are counted under `hptp_api_commands_total{kind,status}`.
 #[tokio::test]
