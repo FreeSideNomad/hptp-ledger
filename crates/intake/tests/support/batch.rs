@@ -354,3 +354,144 @@ pub async fn hold_account(url: &str, account: i64, hold: Duration) -> tokio::tas
     held_rx.await.unwrap();
     task
 }
+
+use intake::batch::worker::{Session, WorkerSettings};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+/// Worker connections `batch-worker-test-{i}` with `session`; refused while `refuse` is set.
+pub fn worker_connect(url: &str, session: Session, refuse: Arc<AtomicBool>) -> Connect {
+    let base = named(url, "batch-worker-test");
+    Arc::new(move |i| {
+        let (base, refuse) = (base.clone(), refuse.clone());
+        Box::pin(async move {
+            if refuse.load(Ordering::SeqCst) {
+                return Err("refused by the test".into());
+            }
+            let c = base(i).await?;
+            c.batch_execute(&session.sql())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(c)
+        })
+    })
+}
+
+pub fn quick() -> WorkerSettings {
+    WorkerSettings {
+        poll: Duration::from_millis(100),
+        backoff: Duration::from_millis(200),
+        prepared_statements: false,
+    }
+}
+
+pub struct Workers {
+    stop: watch::Sender<bool>,
+    tasks: JoinSet<()>,
+    pub stats: Vec<Arc<Stats>>,
+    pub refuse: Arc<AtomicBool>,
+}
+
+impl Workers {
+    pub fn start(
+        url: &str,
+        d: Arc<Decider>,
+        s: WorkerSettings,
+        session: Session,
+        n: usize,
+    ) -> Workers {
+        let (stop, rx) = watch::channel(false);
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mut tasks = JoinSet::new();
+        let mut stats = Vec::new();
+        for i in 1..=n {
+            let st = Arc::new(Stats::default());
+            stats.push(st.clone());
+            tasks.spawn(intake::batch::worker::run(
+                i,
+                d.clone(),
+                s,
+                worker_connect(url, session, refuse.clone()),
+                st,
+                rx.clone(),
+            ));
+        }
+        Workers {
+            stop,
+            tasks,
+            stats,
+            refuse,
+        }
+    }
+
+    pub fn sum(&self, f: impl Fn(&Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
+        self.stats.iter().map(|s| f(s).load(Ordering::SeqCst)).sum()
+    }
+
+    pub async fn stop(mut self) {
+        let _ = self.stop.send(true);
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+pub async fn kill(c: &Client, like: &str) -> i64 {
+    c.query_one(
+        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name LIKE $1",
+        &[&like],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Whether backend `pid` is still connected.
+pub async fn alive(c: &Client, pid: i32) -> bool {
+    c.query_one(
+        "SELECT count(*) > 0 FROM pg_stat_activity WHERE pid = $1",
+        &[&pid],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// The test workers' connections.
+pub async fn worker_connections(c: &Client) -> i64 {
+    c.query_one(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'batch-worker-test-%'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// The advisory locks the test workers' sessions hold.
+pub async fn worker_advisory_locks(c: &Client) -> i64 {
+    c.query_one(
+        "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s ON s.pid = l.pid
+          WHERE l.locktype = 'advisory' AND s.application_name LIKE 'batch-worker-test-%'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Every line's txn_id has exactly one outcome event in the outbox.
+pub async fn decided_once(c: &Client, id: Uuid) {
+    let twice: i64 = c
+        .query_one(
+            "SELECT count(*) FROM (
+               SELECT l.txn_id, count(o.*) n FROM batch_line l
+                 LEFT JOIN test.outbox o ON o.payload::jsonb->>'txn_id' = l.txn_id::text
+                      AND o.payload::jsonb->>'event_type' IN ('deposited', 'withdrawn', 'transaction_rejected')
+                WHERE l.batch_id = $1 GROUP BY l.txn_id) x WHERE n <> 1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(twice, 0, "a line decided twice or never");
+}

@@ -17,7 +17,9 @@ use std::net::SocketAddr;
 /// The only label names any metric may carry: no id (account, transit, transaction) is ever one.
 /// Recon's are bounded enums too: `cause` (what holds a day), `object` (which of its objects),
 /// `store` (which store a query read), `source` and `kind` (a discrepancy's check and kind).
-pub const LABELS: [&str; 11] = [
+/// So are batch intake's: `reason` (why a line failed), `cause` (why a pass ended abnormally)
+/// and `state` (a batch's).
+pub const LABELS: [&str; 13] = [
     "worker",
     "status",
     "outcome",
@@ -29,7 +31,34 @@ pub const LABELS: [&str; 11] = [
     "store",
     "source",
     "kind",
+    "reason",
+    "state",
 ];
+
+/// A batch line's `status` (`hptp_batch_lines_total`).
+pub const LINE_STATUSES: [&str; 5] = [
+    "accepted",
+    "rejected",
+    "txn_id_conflict",
+    "not_found",
+    "failed",
+];
+
+/// A failed batch line's `reason` (`hptp_batch_failed_lines_total`).
+pub const FAIL_REASONS: [&str; 6] = [
+    "account_under_repair",
+    "lock_contention",
+    "engine",
+    "time_zone",
+    "db",
+    "earlier_line_failed",
+];
+
+/// Why a batch pass ended abnormally: `cause` on `hptp_batch_pass_restarts_total`.
+pub const PASS_CAUSES: [&str; 2] = ["global", "panic"];
+
+/// A batch's `state` (`hptp_batches`).
+pub const BATCH_STATES: [&str; 3] = ["queued", "finished", "expired"];
 
 /// The values `kind` may take: the command, in `hptp_api_commands_total`.
 pub const KINDS: [&str; 3] = ["open", "deposit", "withdrawal"];
@@ -191,8 +220,10 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 /// [`RECON_KINDS`] on a metric named `hptp_recon_*` (recon's discrepancies), else one of
 /// [`KINDS`] (the api's commands);
 /// `worker` a positive integer; `collection` one of [`COLLECTIONS`]; recon's `cause`, `object`,
-/// `store` and `source` one of [`CAUSES`], [`OBJECTS`], [`STORES`] and [`SOURCES`]. Each is
-/// `name=value`.
+/// `store` and `source` one of [`CAUSES`], [`OBJECTS`], [`STORES`] and [`SOURCES`]. On a metric
+/// named `hptp_batch*` (batch intake's), `status` is one of [`LINE_STATUSES`] and `cause` one of
+/// [`PASS_CAUSES`]; `reason` is one of [`FAIL_REASONS`] and `state` one of [`BATCH_STATES`].
+/// Each is `name=value`.
 pub fn unexpected_label_values(text: &str) -> Vec<String> {
     let mut bad = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
@@ -204,6 +235,8 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
         } else {
             &KINDS
         };
+        let batch = line[..open].starts_with("hptp_batch");
+        let causes: &[&str] = if batch { &PASS_CAUSES } else { &CAUSES };
         for pair in line[open + 1..close].split(',') {
             let Some((name, value)) = pair.split_once('=') else {
                 continue;
@@ -214,13 +247,16 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
                 "by" => ["command", "catch_up"].contains(&value),
                 "stage" => stages::STAGES.contains(&value),
                 "collection" => COLLECTIONS.contains(&value),
+                "status" if batch => LINE_STATUSES.contains(&value),
                 "status" => {
                     (value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()))
                         || ANSWER_STATUSES.contains(&value)
                 }
                 "kind" => kinds.contains(&value),
                 "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),
-                "cause" => CAUSES.contains(&value),
+                "cause" => causes.contains(&value),
+                "reason" => FAIL_REASONS.contains(&value),
+                "state" => BATCH_STATES.contains(&value),
                 "object" => OBJECTS.contains(&value),
                 "store" => STORES.contains(&value),
                 "source" => SOURCES.contains(&value),

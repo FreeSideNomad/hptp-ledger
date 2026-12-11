@@ -112,3 +112,12 @@ fn sqlstates_fall_in_the_specs_classes() {
     );
     assert_eq!(class(&LedgerError::Clock("x".into())), Class::Global);
 }
+
+#[test]
+fn the_batch_words_are_the_telemetry_lists() {
+    assert_eq!(telemetry::LINE_STATUSES, STATUSES);
+    let reasons: Vec<&str> = FailReason::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(telemetry::FAIL_REASONS.to_vec(), reasons);
+    assert_eq!(telemetry::PASS_CAUSES, ["global", "panic"]);
+    assert_eq!(telemetry::BATCH_STATES, ["queued", "finished", "expired"]);
+}

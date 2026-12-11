@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod park;
 pub mod pass;
 pub mod spool;
+pub mod worker;
 
 use ledger::LedgerError;
 use ledger::commands::Outcome;

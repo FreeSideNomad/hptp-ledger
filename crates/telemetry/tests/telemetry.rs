@@ -112,6 +112,44 @@ fn a_kind_is_checked_against_its_own_metrics_list() {
     );
 }
 
+#[test]
+fn the_batch_labels_and_values_pass_the_rule_and_others_do_not() {
+    let ok = "hptp_batch_lines_total{status=\"failed\"} 1\n\
+              hptp_batch_failed_lines_total{reason=\"earlier_line_failed\"} 1\n\
+              hptp_batch_pass_restarts_total{cause=\"global\"} 1\n\
+              hptp_batches{state=\"queued\"} 2\n";
+    assert!(telemetry::unexpected_label_names(ok).is_empty());
+    assert!(telemetry::unexpected_label_values(ok).is_empty());
+    let bad = "hptp_batch_failed_lines_total{reason=\"oops\"} 1\n\
+               hptp_batch_pass_restarts_total{cause=\"oom\"} 1\n\
+               hptp_batches{state=\"running\"} 1\n";
+    assert_eq!(
+        telemetry::unexpected_label_values(bad),
+        vec!["reason=oops", "cause=oom", "state=running"]
+    );
+}
+
+#[test]
+fn a_cause_and_a_status_are_checked_against_their_own_metrics_list() {
+    // `cause` is recon's on `hptp_recon_*` and a pass restart's on `hptp_batch_*`; a batch
+    // line's `status` is one of its own five words
+    let ok = concat!(
+        "hptp_recon_held_accounts{cause=\"error\"} 1\n",
+        "hptp_batch_pass_restarts_total{cause=\"panic\"} 1\n",
+        "hptp_api_commands_total{status=\"opened\"} 1\n",
+    );
+    assert!(unexpected_label_values(ok).is_empty(), "{ok}");
+    let bad = concat!(
+        "hptp_recon_held_accounts{cause=\"panic\"} 1\n",
+        "hptp_batch_pass_restarts_total{cause=\"error\"} 1\n",
+        "hptp_batch_lines_total{status=\"opened\"} 1\n",
+    );
+    assert_eq!(
+        unexpected_label_values(bad),
+        ["cause=panic", "cause=error", "status=opened"]
+    );
+}
+
 /// The only test here that installs the global recorder.
 #[tokio::test]
 async fn install_serves_the_counters_on_its_own_listener() {
