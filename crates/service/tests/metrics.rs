@@ -63,7 +63,7 @@ async fn metrics_count_requests_workers_and_rolls() {
     let http = reqwest::Client::new();
     let metrics = format!("http://{metrics_addr}");
 
-    // an opening and nine deposits: ten answers, all 202
+    // an opening and nine deposits, each decided in its request (mechanism A): 201, then 200s
     let txn = Uuid::now_v7();
     let r = http
         .post(format!("{base}/accounts"))
@@ -71,68 +71,42 @@ async fn metrics_count_requests_workers_and_rolls() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 202);
-    let opened = eventually(|| {
-        event(&db.client, "account_opened", |e| {
-            e["txn_id"] == txn.to_string()
-        })
-    })
-    .await;
-    let id = opened["account_id"].as_i64().unwrap();
+    assert_eq!(r.status(), 201);
+    let id = r.json::<serde_json::Value>().await.unwrap()["account_id"]
+        .as_i64()
+        .unwrap();
     let deposit = |day: &str| {
         http.post(format!("{base}/accounts/{id}/deposits"))
             .json(&json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": day }))
             .send()
     };
     for _ in 0..9 {
-        assert_eq!(deposit("2027-01-01").await.unwrap().status(), 202);
+        assert_eq!(deposit("2027-01-01").await.unwrap().status(), 200);
     }
-    let text = eventually(|| async {
-        let t = scrape(&http, &metrics).await;
-        (sum(&t, "hptp_worker_commands_total", "") >= 10.0).then_some(t)
-    })
-    .await;
+    let text = scrape(&http, &metrics).await;
     assert!(
-        text.contains("hptp_intake_requests_total{status=\"202\"} 10"),
+        text.contains("hptp_intake_requests_total{status=\"201\"} 1"),
         "{text}"
     );
-    let workers: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("hptp_worker_commands_total{"))
-        .map(|l| {
-            l.split("worker=\"")
-                .nth(1)
-                .unwrap()
-                .split('"')
-                .next()
-                .unwrap()
-        })
-        .collect();
     assert!(
-        !workers.is_empty() && workers.iter().all(|w| *w == "1" || *w == "2"),
-        "{workers:?}"
+        text.contains("hptp_intake_requests_total{status=\"200\"} 9"),
+        "{text}"
     );
-    assert!(
-        text.contains("# TYPE hptp_worker_handle_seconds histogram"),
+    assert_eq!(
+        sum(&text, "hptp_api_commands_total", "status=\"accepted\""),
+        9.0,
+        "{text}"
+    );
+    // no worker runs: no worker counts
+    assert_eq!(sum(&text, "hptp_worker_commands_total", ""), 0.0, "{text}");
+    // the wait for a pool connection, once per command
+    assert_eq!(
+        sum(&text, "hptp_api_stage_seconds_count", "stage=\"pool_wait\""),
+        10.0,
         "{text}"
     );
 
-    // the outer stages per worker (`read` once per handled command, read after `run_once`
-    // returns, so a moment after the count), the inner stages per process (no `worker` label)
-    let text = eventually(|| async {
-        let t = scrape(&http, &metrics).await;
-        let read = sum(&t, "hptp_worker_stage_seconds_count", "stage=\"read\"");
-        (read >= 10.0).then_some(t)
-    })
-    .await;
-    let read = |w: &str| {
-        sum(
-            &text,
-            "hptp_worker_stage_seconds_count",
-            &format!("{{worker=\"{w}\",stage=\"read\"}}"),
-        )
-    };
-    assert!(read("1") + read("2") >= 10.0, "{text}");
+    // the ledger's inner stages, per process (no `worker` label), recorded by the api
     assert!(
         text.contains("# TYPE hptp_worker_stage_seconds histogram"),
         "{text}"
@@ -155,28 +129,20 @@ async fn metrics_count_requests_workers_and_rolls() {
         let want = if stage == "lock_account" { 9.0 } else { 10.0 };
         assert!(n >= want, "{stage}: {n}\n{text}");
     }
-    let host = service::db::host();
-    let names: Vec<String> = db
+    let workers: i64 = db
         .client
-        .query(
-            "SELECT DISTINCT application_name FROM pg_stat_activity
-             WHERE application_name LIKE 'worker-%' ORDER BY 1",
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'worker-%'",
             &[],
         )
         .await
         .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert_eq!(
-        names,
-        [format!("worker-{host}-1"), format!("worker-{host}-2")],
-        "{names:?}"
-    );
+        .get(0);
+    assert_eq!(workers, 0, "no worker connection");
 
     // the first command after midnight rolls the day
     at(&db.client, "2027-01-02T01:00").await;
-    assert_eq!(deposit("2027-01-02").await.unwrap().status(), 202);
+    assert_eq!(deposit("2027-01-02").await.unwrap().status(), 200);
     eventually(|| event(&db.client, "day_closed", |e| e["account_id"] == id)).await;
     let t = scrape(&http, &metrics).await;
     assert!(sum(&t, "hptp_rolls_total", "by=\"command\"") >= 1.0, "{t}");

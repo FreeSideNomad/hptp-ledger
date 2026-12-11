@@ -19,9 +19,16 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 async fn api(url: &str) -> Api {
+    let url_ = url.to_string();
+    let connect: intake::direct::Connect = Arc::new(move |_| {
+        let url = url_.clone();
+        Box::pin(async move { ledger::db::connect(&url).await.map_err(|e| e.to_string()) })
+    });
+    let pool = intake::direct::Pool::open(1, false, Duration::from_secs(1), connect)
+        .await
+        .unwrap();
     Api::new(
-        vec![ledger::db::connect(url).await.unwrap()],
-        false,
+        pool,
         ledger::db::connect(url).await.unwrap(),
         Arc::new(LedgerHandler {
             rt: v2(),
@@ -517,40 +524,4 @@ async fn an_amount_of_29_significant_digits_is_refused_naming_the_cap() {
         json.to_string().contains("at most 28 significant digits"),
         "{json}"
     );
-}
-
-/// `API_DB_CONNECTIONS`: submissions are handed to the connections round-robin, so 30 over 3
-/// connections are 10 each, from any number of threads.
-#[test]
-fn the_round_robin_spreads_submissions_evenly() {
-    use intake::http::round_robin;
-    use std::sync::atomic::AtomicUsize;
-    let next = AtomicUsize::new(0);
-    let mut counts = [0usize; 3];
-    for _ in 0..30 {
-        counts[round_robin(&next, 3)] += 1;
-    }
-    assert_eq!(counts, [10, 10, 10]);
-    // one connection: always the first (API_DB_CONNECTIONS=1)
-    let one = AtomicUsize::new(0);
-    assert!((0..10).all(|_| round_robin(&one, 1) == 0));
-    // concurrent callers
-    let next = Arc::new(AtomicUsize::new(0));
-    let picks: Vec<usize> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..6)
-            .map(|_| {
-                let next = next.clone();
-                s.spawn(move || (0..5).map(|_| round_robin(&next, 3)).collect::<Vec<_>>())
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
-    let mut counts = [0usize; 3];
-    for i in picks {
-        counts[i] += 1;
-    }
-    assert_eq!(counts, [10, 10, 10]);
 }

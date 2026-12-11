@@ -5,10 +5,8 @@
 //! nothing starts), and `Err` when it cannot go on, as `serve` does.
 use crate::app::{self, api_listeners, open_api, run_until};
 use crate::config::{ApiConfig, MigrateConfig, SweepConfig, WorkerConfig};
-use crate::{db, health, schema, sweep, workers};
+use crate::{db, health, schema, sweep};
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -25,7 +23,8 @@ pub async fn migrate(cfg: MigrateConfig) -> Result<(), String> {
 }
 
 /// Once the schema is right: the command API (and `/health`) on `command`, the operator API on
-/// `operator`. It ends with `Err` when it loses either connection.
+/// `operator`. It ends with `Err` when its pool has had no connection for
+/// [`app::POOL_LOST_AFTER`], or it loses the operator connection.
 pub async fn api(
     cfg: ApiConfig,
     command: TcpListener,
@@ -36,12 +35,12 @@ pub async fn api(
     let url = cfg.database_url.clone();
     let setup = async {
         schema::wait(&url, cfg.schema_wait).await?;
-        let c = db::api(&url).await.map_err(|e| format!("database: {e}"))?;
         let submissions = app::Submissions {
             connections: cfg.api_db_connections,
             prepared_statements: cfg.prepared_statements,
+            lease: cfg.lease,
         };
-        open_api(&url, c, submissions, &cfg.product_path, cfg.clock).await
+        open_api(&url, submissions, &cfg.product_path, cfg.clock).await
     };
     let api = tokio::select! {
         api = setup => api?,
@@ -52,8 +51,10 @@ pub async fn api(
     run_until(listeners, JoinSet::new(), Some(&api), stop, shutdown).await
 }
 
-/// Once the schema is right: `cfg.workers` intake workers, and `/health` on `health`, 200 while
-/// every worker holds a connection. A worker that ends unexpectedly (a panic) ends the role.
+/// Once the schema is right: `/health` on `health`, 200 at once. On this branch the api decides
+/// each command in its request, so the role starts no intake worker, whatever `cfg.workers`
+/// says, and is ready with none (the stack's health checks and the harness's shape check pass
+/// unchanged).
 pub async fn worker(
     cfg: WorkerConfig,
     health: TcpListener,
@@ -64,32 +65,18 @@ pub async fn worker(
         schema::wait(&cfg.database_url, cfg.schema_wait).await?;
         app::handler(&cfg.product_path, cfg.clock)
     };
-    let handler = tokio::select! {
-        h = setup => h?,
+    tokio::select! {
+        h = setup => { h?; }
         _ = &mut shutdown => return Ok(()),
     };
-    let (stop, stopped) = watch::channel(false);
-    let live = Arc::new(AtomicUsize::new(0));
-    let mut tasks = JoinSet::new();
-    for n in 1..=cfg.workers {
-        let counted = Arc::new(workers::Counted::new(handler.clone(), n));
-        let cell = counted.cell();
-        tasks.spawn(workers::supervise(
-            cfg.database_url.clone(),
-            counted,
-            n,
-            cell,
-            cfg.lease.worker_config(),
-            cfg.prepared_statements,
-            stopped.clone(),
-            live.clone(),
-        ));
-    }
-    let workers = cfg.workers;
-    let ready = move || live.load(Ordering::SeqCst) == workers;
+    tracing::info!(
+        workers = cfg.workers,
+        "the api decides each command in its request: no intake worker starts"
+    );
+    let (stop, _) = watch::channel(false);
     run_until(
-        vec![(health, health::router(ready))],
-        tasks,
+        vec![(health, health::router(|| true))],
+        JoinSet::new(),
         None,
         stop,
         shutdown,

@@ -1,33 +1,58 @@
-//! Wiring: migrate, then serve both APIs and run the workers and the sweep until shutdown, or
-//! until a part the process cannot renew in place is lost. The parts are shared with the
-//! roles (`crate::roles`), each of which runs some of them.
+//! Wiring: migrate, then serve both APIs and run the sweep until shutdown, or until a part the
+//! process cannot renew in place is lost. The parts are shared with the roles (`crate::roles`),
+//! each of which runs some of them.
+//!
+//! On this branch (mechanism A) the api decides each command in its request
+//! (`intake::direct`): no command is queued, and no intake worker runs, whatever `WORKERS` says.
 use crate::config::Config;
-use crate::{db, health, operator, shutdown, sweep, workers};
+use crate::config::Lease;
+use crate::workers::RESTART_AFTER;
+use crate::{db, health, operator, shutdown, sweep};
 use axum::Router;
+use intake::direct::{Connect, DirectPath, Pool};
 use intake::handler::LedgerHandler;
-use intake::http::{Api, QueuePath, command_router};
+use intake::http::{Api, command_router};
 use ledger::clock::Clock;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio_postgres::Client;
 
 /// How often the API's connections are checked.
 pub const WATCH_EVERY: Duration = Duration::from_secs(1);
 
-/// Completes, with what was lost, once any API connection is closed. The operator
-/// connection is checked only while no operator request holds it.
+/// How long the pool may have no open connection before the process gives up: the pool
+/// replaces a closed connection in the background, so only a database gone this long ends it.
+pub const POOL_LOST_AFTER: Duration = Duration::from_secs(WATCH_EVERY.as_secs() * 10);
+
+/// The watchdog's rule for the pool: `open` connections now, and `none_since`, when it last
+/// saw none (updated). True once it has seen none for [`POOL_LOST_AFTER`].
+pub fn pool_lost(open: usize, none_since: &mut Option<Instant>, now: Instant) -> bool {
+    if open > 0 {
+        *none_since = None;
+        return false;
+    }
+    let since = *none_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= POOL_LOST_AFTER
+}
+
+/// Completes, with what was lost, once no pool connection has been open for
+/// [`POOL_LOST_AFTER`], or the operator connection is closed. A single pool connection that
+/// closes is replaced in the background, and is not a loss. The operator connection is checked
+/// only while no operator request holds it.
 async fn lost(api: &Api) -> String {
+    let mut none_since = None;
     loop {
         tokio::time::sleep(WATCH_EVERY).await;
-        if api.dbs.iter().any(Client::is_closed) {
-            return "the API's database connection was lost".into();
+        if pool_lost(api.pool.open_connections(), &mut none_since, Instant::now()) {
+            return format!(
+                "no API pool connection has been open for {} s",
+                POOL_LOST_AFTER.as_secs()
+            );
         }
         if api.operator.try_lock().is_ok_and(|c| c.is_closed()) {
             return "the operator database connection was lost".into();
@@ -41,46 +66,54 @@ pub(crate) fn handler(product_path: &Path, clock: Clock) -> Result<Arc<LedgerHan
     Ok(Arc::new(LedgerHandler { rt, clock }))
 }
 
-/// How the api's submissions reach the database: `API_DB_CONNECTIONS` and
-/// `PREPARED_STATEMENTS`.
+/// How the api's commands reach the database: `API_DB_CONNECTIONS`, `PREPARED_STATEMENTS`, and
+/// the lease, whose `COMMAND_STATEMENT_TIMEOUT_SECS` is the pool's `statement_timeout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Submissions {
     pub connections: usize,
     pub prepared_statements: bool,
+    pub lease: Lease,
+}
+
+/// The pool's connector: connection `i` is `api-<host>-<i>` ([`db::api_transactions`]).
+pub fn pool_connect(url: &str, statement_timeout_secs: i32) -> Connect {
+    let url = url.to_string();
+    Arc::new(move |i| {
+        let url = url.clone();
+        Box::pin(async move {
+            db::api_transactions(&url, i, statement_timeout_secs)
+                .await
+                .map_err(|e| format!("database: {e}"))
+        })
+    })
 }
 
 /// The APIs' setup, once the schema is right: the handler, the operator connection, and the
-/// connections for submissions: `first` (`api-<host>-1`) and, with more than one, the rest.
+/// pool of `API_DB_CONNECTIONS` connections for commands.
 pub(crate) async fn open_api(
     url: &str,
-    first: Client,
     submissions: Submissions,
     product_path: &Path,
     clock: Clock,
 ) -> Result<Api, String> {
     let handler = handler(product_path, clock)?;
-    let mut dbs = vec![first];
-    for i in 2..=submissions.connections {
-        dbs.push(
-            db::api_at(url, i)
-                .await
-                .map_err(|e| format!("database: {e}"))?,
-        );
-    }
+    let pool = Pool::open(
+        submissions.connections,
+        submissions.prepared_statements,
+        RESTART_AFTER,
+        pool_connect(url, submissions.lease.statement_timeout_secs),
+    )
+    .await?;
     let operator = db::operator(url)
         .await
         .map_err(|e| format!("database: {e}"))?;
-    Ok(Api::new(
-        dbs,
-        submissions.prepared_statements,
-        operator,
-        handler,
-    ))
+    Ok(Api::new(pool, operator, handler))
 }
 
-/// The command API, with `/health` (200 while the process serves: one that loses an API
-/// connection exits instead), on `command`, and the operator API on `operator`. A command
-/// request is answered within `deadline`.
+/// The command API, with `/health` (200 while the process serves: one whose pool has had no
+/// connection for [`POOL_LOST_AFTER`] exits instead), on `command`, and the operator API on
+/// `operator`. A command request is decided in the request ([`DirectPath`]) and answered within
+/// `deadline`.
 pub(crate) fn api_listeners(
     api: &Api,
     operator_token: &str,
@@ -88,7 +121,7 @@ pub(crate) fn api_listeners(
     command: TcpListener,
     operator: TcpListener,
 ) -> Vec<(TcpListener, Router)> {
-    let path = Arc::new(QueuePath::new(api.clone()));
+    let path = Arc::new(DirectPath::new(api.pool.clone(), api.handler.clone()));
     vec![
         (
             command,
@@ -133,8 +166,8 @@ pub(crate) async fn run_until(
         _ = shutdown => None,
         lost = lost => Some(lost),
         Some(ended) = tasks.join_next() => Some(match ended {
-            Ok(()) => "a worker or the sweep ended".to_string(),
-            Err(e) => format!("a worker or the sweep failed: {e}"),
+            Ok(()) => "the sweep ended".to_string(),
+            Err(e) => format!("the sweep failed: {e}"),
         }),
     };
     match &failure {
@@ -152,14 +185,14 @@ pub(crate) async fn run_until(
 }
 
 /// Migrate the schema (the ledger's, reliable-command's, the command queue), load the product,
-/// then serve the command API on `command` and the operator API on `operator`, with
-/// `config.workers` intake workers and the sweep. This is the `all` role.
+/// then serve the command API on `command` and the operator API on `operator`, with the sweep.
+/// No intake worker runs on this branch (`config.workers` is ignored). This is the `all` role.
 ///
 /// Returns `Ok` once `shutdown` completes, even during setup. Returns `Err` when setup fails,
-/// when an API connection is lost (they are not renewed in place), or when a worker or the
-/// sweep ends unexpectedly (a panic): the process exits non-zero and its supervisor restarts
-/// it. Either way both listeners first stop accepting, requests in flight finish, each worker
-/// finishes its command, and the sweep stops before its next account.
+/// when the pool has had no connection for [`POOL_LOST_AFTER`] or the operator connection is
+/// lost, or when the sweep ends unexpectedly (a panic): the process exits non-zero and its
+/// supervisor restarts it. Either way both listeners first stop accepting, requests in flight
+/// finish, and the sweep stops before its next account.
 pub async fn serve(
     config: Config,
     command: TcpListener,
@@ -169,15 +202,19 @@ pub async fn serve(
     let mut shutdown = std::pin::pin!(shutdown);
     let url = config.database_url.clone();
     let setup = async {
-        let mut c = db::api(&url).await.map_err(|e| format!("database: {e}"))?;
+        let mut c = db::connect_as(&url, "hptp-ledger migrate")
+            .await
+            .map_err(|e| format!("database: {e}"))?;
         intake::db::migrate(&mut c)
             .await
             .map_err(|e| format!("schema: {e}"))?;
+        drop(c);
         let submissions = Submissions {
             connections: config.api_db_connections,
             prepared_statements: config.prepared_statements,
+            lease: config.lease,
         };
-        open_api(&url, c, submissions, &config.product_path, config.clock).await
+        open_api(&url, submissions, &config.product_path, config.clock).await
     };
     let api = tokio::select! {
         api = setup => api?,
@@ -185,22 +222,13 @@ pub async fn serve(
     };
     let handler = api.handler.clone();
     let (stop, stopped) = watch::channel(false);
-    let live = Arc::new(AtomicUsize::new(0));
-    let mut tasks = JoinSet::new();
-    for n in 1..=config.workers {
-        let counted = Arc::new(workers::Counted::new(handler.clone(), n));
-        let cell = counted.cell();
-        tasks.spawn(workers::supervise(
-            url.clone(),
-            counted,
-            n,
-            cell,
-            config.lease.worker_config(),
-            config.prepared_statements,
-            stopped.clone(),
-            live.clone(),
-        ));
+    if config.workers > 0 {
+        tracing::info!(
+            workers = config.workers,
+            "the api decides each command in its request: no intake worker starts"
+        );
     }
+    let mut tasks = JoinSet::new();
     tasks.spawn(sweep::run(
         url.clone(),
         handler,
@@ -215,4 +243,35 @@ pub async fn serve(
         operator,
     );
     run_until(listeners, tasks, Some(&api), stop, shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_watchdog_exits_only_after_the_pool_has_had_no_connection_for_ten_periods() {
+        let t0 = Instant::now();
+        let mut none_since = None;
+        // one connection or more open: never lost, however long
+        assert!(!pool_lost(1, &mut none_since, t0));
+        assert!(!pool_lost(3, &mut none_since, t0 + POOL_LOST_AFTER * 5));
+        assert_eq!(none_since, None);
+        // none from t1: lost once ten periods have passed
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(!pool_lost(0, &mut none_since, t1));
+        assert!(!pool_lost(
+            0,
+            &mut none_since,
+            t1 + POOL_LOST_AFTER - WATCH_EVERY
+        ));
+        assert!(pool_lost(0, &mut none_since, t1 + POOL_LOST_AFTER));
+        // one reopened in between starts the count again
+        let mut none_since = None;
+        assert!(!pool_lost(0, &mut none_since, t1));
+        assert!(!pool_lost(1, &mut none_since, t1 + WATCH_EVERY * 9));
+        assert!(!pool_lost(0, &mut none_since, t1 + POOL_LOST_AFTER));
+        assert!(pool_lost(0, &mut none_since, t1 + POOL_LOST_AFTER * 2));
+        assert_eq!(POOL_LOST_AFTER, WATCH_EVERY * 10);
+    }
 }

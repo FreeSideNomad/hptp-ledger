@@ -109,21 +109,25 @@ async fn api_and_worker_wait_for_migrate() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 202);
+    // decided in the request (mechanism A): the answer carries the account
+    assert_eq!(r.status(), 201);
+    let id = r.json::<serde_json::Value>().await.unwrap()["account_id"]
+        .as_i64()
+        .unwrap();
     let opened = eventually(|| {
         event(&db.client, "account_opened", |e| {
             e["txn_id"] == txn.to_string()
         })
     })
     .await;
-    let id = opened["account_id"].as_i64().unwrap();
+    assert_eq!(opened["account_id"], id);
     let r = http
         .post(format!("{base}/accounts/{id}/deposits"))
         .json(&json!({ "txn_id": Uuid::now_v7(), "amount": "10.00", "value_date": "2027-01-01" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 202);
+    assert_eq!(r.status(), 200);
     eventually(|| {
         event(&db.client, "deposited", |e| {
             e["account_id"] == id && e["amount"] == "10.00"
@@ -214,44 +218,28 @@ async fn an_older_binary_refuses_a_newer_schema() {
 }
 
 /// `worker`'s health is 200 only while each of its workers holds a connection.
+/// Mechanism A: the worker role starts no intake worker, whatever `WORKERS` says, and is
+/// healthy with none.
 #[tokio::test]
-async fn worker_health_counts_connections() {
+async fn the_worker_role_is_healthy_with_no_workers() {
     let _serial = SERIAL.lock().await;
     let db = support::start().await;
-    let mut worker = Proc::start("worker", &[url(&db), ("WORKERS", "3".into())]);
-    worker.addr("health").await;
+    let worker = Proc::start("worker", &[url(&db), ("WORKERS", "3".into())]);
     health_within(&worker, 200, Duration::from_secs(10)).await;
-
-    // PostgreSQL refuses to disallow connections to the database a session is on: the test
-    // does it from template1, and kills the workers' backends from there too.
-    let template1 = format!("{}/template1", db.url.strip_suffix("/postgres").unwrap());
-    let admin = ledger::db::connect(&template1).await.unwrap();
-    admin
-        .batch_execute("ALTER DATABASE postgres ALLOW_CONNECTIONS false")
-        .await
-        .unwrap();
-    let killed: i64 = admin
-        .query_one(
-            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
-             WHERE application_name LIKE 'worker-%'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(killed, 3);
-    health_within(&worker, 503, Duration::from_secs(10)).await;
-    // not 200: a busy host may let the 1 s health request time out (`None`) instead of 503
     for _ in 0..3 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_ne!(worker.health().await, Some(200));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(worker.health().await, Some(200));
+        let workers: i64 = db
+            .client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'worker-%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(workers, 0, "no worker connection");
     }
-
-    admin
-        .batch_execute("ALTER DATABASE postgres ALLOW_CONNECTIONS true")
-        .await
-        .unwrap();
-    health_within(&worker, 200, Duration::from_secs(10)).await;
 }
 
 /// Each long-running role exits 0 on SIGTERM: while it waits for the schema, and idle and
@@ -543,6 +531,7 @@ where
 /// Spec test 1: three worker processes, two workers each, keep each account's order, and run
 /// each command once.
 #[tokio::test]
+#[ignore = "mechanism A: the worker role starts no intake worker; the queue's worker processes are not used"]
 async fn three_worker_processes_keep_order() {
     let _serial = SERIAL.lock().await;
     let mut db = support::start().await;
@@ -632,6 +621,7 @@ async fn a_lease_expiring_inside_the_ledger() {
 /// Spec test 3b: test 3 with two worker processes, one worker each, checked from the database:
 /// D1 was read a second time while A's transaction was open.
 #[tokio::test]
+#[ignore = "mechanism A: the worker role starts no intake worker; the queue's worker processes are not used"]
 async fn a_lease_expiring_across_processes() {
     let _serial = SERIAL.lock().await;
     let mut db = support::start().await;
@@ -672,6 +662,7 @@ async fn a_lease_expiring_across_processes() {
 /// waiting on the row). Its backend rolls back and leaves; D1 applies once, by a second
 /// process's read after the lease, not after a backoff; D2 after it.
 #[tokio::test]
+#[ignore = "mechanism A: the worker role starts no intake worker; the queue's worker processes are not used"]
 async fn a_worker_process_killed_mid_command() {
     let _serial = SERIAL.lock().await;
     let mut db = support::start().await;
@@ -869,8 +860,9 @@ async fn a_cancel_races_a_stale_worker() {
     assert_eq!(support::queued(c).await, 0);
 }
 
-/// Spec test 10: two `api` processes and two `worker` processes on one database: a duplicate
-/// across replicas, two cancels of one entry at once, and concurrent sends for one account.
+/// Spec test 10: two `api` processes on one database (mechanism A: each decides its commands
+/// in the request, no worker): a duplicate across replicas, two cancels of one entry at once,
+/// and concurrent sends for one account.
 #[tokio::test]
 async fn two_api_replicas() {
     let _serial = SERIAL.lock().await;
@@ -904,7 +896,6 @@ async fn two_api_replicas() {
     let [v, s] = lease_env();
     let mut a = Proc::start("api", &[url(&db), v.clone(), s.clone()]);
     let mut b = Proc::start("api", &[url(&db), v, s]);
-    let _workers = [worker_process(&db, 2), worker_process(&db, 2)];
     let (ca, oa) = (
         format!("http://{}", a.addr("command").await),
         format!("http://{}", a.addr("operator").await),
@@ -914,37 +905,37 @@ async fn two_api_replicas() {
         format!("http://{}", b.addr("operator").await),
     );
     let http = reqwest::Client::new();
-    let send = |base: String, account: i64, body: serde_json::Value| {
-        let http = http.clone();
+    let client = http.clone();
+    let send_answer = move |base: String, account: i64, body: serde_json::Value| {
+        let http = client.clone();
         async move {
-            http.post(format!("{base}/accounts/{account}/deposits"))
+            let r = http
+                .post(format!("{base}/accounts/{account}/deposits"))
                 .json(&body)
                 .send()
                 .await
-                .unwrap()
-                .status()
-                .as_u16()
+                .unwrap();
+            (r.status().as_u16(), r.bytes().await.unwrap())
         }
     };
+    let sender = send_answer.clone();
+    let send = move |base: String, account: i64, body: serde_json::Value| {
+        let send_answer = sender.clone();
+        async move { send_answer(base, account, body).await.0 }
+    };
 
-    // a duplicate across replicas
+    // a duplicate across replicas: the same answer from each
     let t = Uuid::now_v7();
     let body = json!({ "txn_id": t, "amount": "5.00", "value_date": today });
-    assert_eq!(send(ca.clone(), m, body.clone()).await, 202);
-    assert_eq!(send(cb.clone(), m, body).await, 202);
-    eventually(|| event(c, "deposited", |e| e["txn_id"] == t.to_string())).await;
-    within(Duration::from_secs(30), "both copies run", || async {
-        let waiting: i64 = c
-            .query_one(
-                "SELECT count(*) FROM pgmq.q_ledger_commands WHERE vt <> 'infinity'",
-                &[],
-            )
+    let first = send_answer(ca.clone(), m, body.clone()).await;
+    let again = send_answer(cb.clone(), m, body).await;
+    assert_eq!(first.0, 200);
+    assert_eq!(first, again);
+    assert!(
+        event(c, "deposited", |e| e["txn_id"] == t.to_string())
             .await
-            .unwrap()
-            .get(0);
-        (waiting == 0).then_some(())
-    })
-    .await;
+            .is_some()
+    );
     assert_eq!(entries(c, t).await, 1);
     let other = json!({ "txn_id": t, "amount": "6.00", "value_date": today });
     assert_eq!(send(cb.clone(), m, other).await, 409);
@@ -992,7 +983,7 @@ async fn two_api_replicas() {
         sends.spawn(send(base, z, body));
     }
     while let Some(status) = sends.join_next().await {
-        assert_eq!(status.unwrap(), 202);
+        assert_eq!(status.unwrap(), 200);
     }
     drained(c, Duration::from_secs(60)).await;
     let mut deposits = sent.clone();

@@ -14,6 +14,7 @@ pub const STAGES: &[&str] = &[
     "prepare",
     "execute",
     "send",
+    "pool_wait",
     // worker, outer
     "read",
     "handle",

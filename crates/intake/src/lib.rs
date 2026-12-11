@@ -4,6 +4,7 @@
 pub mod answer;
 pub mod command;
 pub mod db;
+pub mod direct;
 pub mod handler;
 pub mod http;
 pub mod submit;

@@ -4,7 +4,7 @@ use ledger::clock::Clock;
 use serde_json::json;
 use service::config::Config;
 use std::time::Duration;
-use support::{at, event, eventually, queued};
+use support::{at, event, eventually};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -65,9 +65,9 @@ async fn kill(c: &tokio_postgres::Client, names: &[&str]) -> i64 {
     .get(0)
 }
 
-/// The whole process against one database: commands through HTTP to events, workers and the
-/// sweep whose connections are killed coming back, the sweep rolling after midnight, the
-/// operator listener, and a clean shutdown.
+/// The whole process against one database: commands through HTTP, each decided in its answer
+/// (mechanism A), to events; the pool's and the sweep's connections killed and coming back, the
+/// sweep rolling after midnight, the operator listener, and a clean shutdown.
 #[tokio::test]
 async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
     let db = support::start().await;
@@ -88,14 +88,17 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 202);
+    assert_eq!(r.status(), 201);
+    let id = r.json::<serde_json::Value>().await.unwrap()["account_id"]
+        .as_i64()
+        .unwrap();
     let opened = eventually(|| {
         event(&db.client, "account_opened", |e| {
             e["txn_id"] == txn.to_string()
         })
     })
     .await;
-    let id = opened["account_id"].as_i64().unwrap();
+    assert_eq!(opened["account_id"], id);
     let deposit = |amount: &str| {
         http.post(format!("{base}/accounts/{id}/deposits"))
             .json(
@@ -103,15 +106,28 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
             )
             .send()
     };
-    assert_eq!(deposit("10.00").await.unwrap().status(), 202);
-    eventually(|| event(&db.client, "deposited", |e| e["amount"] == "10.00")).await;
+    assert_eq!(deposit("10.00").await.unwrap().status(), 200);
+    assert!(
+        event(&db.client, "deposited", |e| e["amount"] == "10.00")
+            .await
+            .is_some()
+    );
 
-    // the workers' and the sweep's connections are killed (between commands): they reconnect
-    // and go on
-    eventually(|| async { (queued(&db.client).await == 0).then_some(()) }).await;
-    assert_eq!(kill(&db.client, &["worker-%", "sweep"]).await, 3);
-    assert_eq!(deposit("20.00").await.unwrap().status(), 202);
-    eventually(|| event(&db.client, "deposited", |e| e["amount"] == "20.00")).await;
+    // the pool's and the sweep's connections are killed (between commands; no worker runs):
+    // they reconnect and go on
+    assert_eq!(kill(&db.client, &["worker-%", "api-%", "sweep"]).await, 2);
+    let decided = eventually(|| async {
+        let r = deposit("20.00").await.ok()?;
+        (r.status() == 200).then_some(())
+    });
+    // a fresh txn_id each try: the earlier tries were answered `unknown` before reaching the
+    // ledger (a closed connection), so none of them deposited
+    decided.await;
+    assert!(
+        event(&db.client, "deposited", |e| e["amount"] == "20.00")
+            .await
+            .is_some()
+    );
 
     // after midnight the sweep, on its new connection, closes the day
     at(&db.client, "2027-01-02T01:00").await;
@@ -156,38 +172,77 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
     assert!(matches!(done, Ok(Ok(Ok(())))), "{done:?}");
 }
 
-/// The API's connections are not renewed in place: losing either ends the process with an
-/// error, for its supervisor to restart it.
+/// The operator connection is not renewed in place: losing it ends the process with an error,
+/// for its supervisor to restart it. A pool connection is replaced in the background, so the
+/// process ends only when the pool has had no connection for 10 s (here: the database refusing
+/// new connections after the pool's is killed).
 #[tokio::test]
-async fn losing_an_api_connection_ends_the_process() {
+async fn losing_the_operator_connection_or_the_whole_pool_ends_the_process() {
     let db = support::start().await;
     at(&db.client, "2027-01-01T09:00").await;
     let http = reqwest::Client::new();
-    for (name, lost) in [
-        (
-            service::db::api_name(1),
-            "the API's database connection was lost",
-        ),
-        (
-            service::db::OPERATOR_NAME.to_string(),
-            "the operator database connection was lost",
-        ),
-    ] {
-        let Running {
-            base,
-            stop: _stop,
-            service,
-            ..
-        } = start(&db.url).await;
-        eventually(|| async {
-            let r = http.get(format!("{base}/health")).send().await.ok()?;
-            (r.status() == 200).then_some(())
-        })
-        .await;
-        assert_eq!(kill(&db.client, &[name.as_str()]).await, 1);
-        let done = tokio::time::timeout(Duration::from_secs(10), service).await;
-        assert_eq!(done.unwrap().unwrap(), Err(lost.to_string()));
-    }
+    let healthy = |base: String| {
+        let http = http.clone();
+        async move {
+            eventually(|| async {
+                let r = http.get(format!("{base}/health")).send().await.ok()?;
+                (r.status() == 200).then_some(())
+            })
+            .await
+        }
+    };
+
+    let Running {
+        base,
+        stop: _stop,
+        service,
+        ..
+    } = start(&db.url).await;
+    healthy(base).await;
+    assert_eq!(kill(&db.client, &[service::db::OPERATOR_NAME]).await, 1);
+    let done = tokio::time::timeout(Duration::from_secs(10), service).await;
+    assert_eq!(
+        done.unwrap().unwrap(),
+        Err("the operator database connection was lost".to_string())
+    );
+
+    let Running {
+        base,
+        stop: _stop,
+        service,
+        ..
+    } = start(&db.url).await;
+    healthy(base).await;
+    // PostgreSQL refuses to disallow connections to the database a session is on: from
+    // template1
+    let template1 = format!("{}/template1", db.url.strip_suffix("/postgres").unwrap());
+    let admin = ledger::db::connect(&template1).await.unwrap();
+    admin
+        .batch_execute("ALTER DATABASE postgres ALLOW_CONNECTIONS false")
+        .await
+        .unwrap();
+    let killed: i64 = admin
+        .query_one(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+             WHERE application_name LIKE 'api-%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(killed, 1);
+    let t0 = std::time::Instant::now();
+    let done = tokio::time::timeout(Duration::from_secs(20), service).await;
+    let took = t0.elapsed();
+    admin
+        .batch_execute("ALTER DATABASE postgres ALLOW_CONNECTIONS true")
+        .await
+        .unwrap();
+    assert_eq!(
+        done.unwrap().unwrap(),
+        Err("no API pool connection has been open for 10 s".to_string())
+    );
+    assert!(took >= service::app::POOL_LOST_AFTER, "{took:?}");
 }
 
 /// The binary refuses to start without its settings, and says which is missing.

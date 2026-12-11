@@ -1,43 +1,48 @@
-//! `API_DB_CONNECTIONS`: the api holds N named connections for submissions and hands each
-//! submission to the next, round-robin; each connection still pipelines concurrent queries.
+//! `API_DB_CONNECTIONS` on mechanism A: the api's pool holds N named connections, each with the
+//! transaction settings and its own statement cache, and each serves one request at a time.
 mod support;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use intake::direct::{DirectPath, Pool};
 use intake::handler::LedgerHandler;
-use intake::http::{Api, QueuePath, command_router};
+use intake::http::{Api, command_router};
 use ledger::open::{self, OpenAccount};
 use ledger::store::Stamps;
 use serde_json::json;
-use std::collections::HashMap;
 use std::sync::Arc;
-use support::{SIM, at, queued, v2};
+use std::time::Duration;
+use support::{SIM, at, v2};
 use tokio_postgres::Client;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-async fn api(url: &str, n: usize, prepared: bool) -> Api {
-    let mut dbs = Vec::new();
-    for i in 1..=n {
-        dbs.push(service::db::api_at(url, i).await.unwrap());
-    }
-    Api::new(
-        dbs,
+async fn pool(url: &str, n: usize, prepared: bool) -> Pool {
+    Pool::open(
+        n,
         prepared,
-        service::db::operator(url).await.unwrap(),
-        Arc::new(LedgerHandler {
-            rt: v2(),
-            clock: SIM,
-        }),
+        Duration::from_secs(1),
+        service::app::pool_connect(url, 20),
     )
+    .await
+    .unwrap()
 }
 
-/// The command API on the base's queueing path.
-fn router(api: &Api) -> axum::Router {
+/// The command API on A's path over `pool`.
+async fn router(url: &str, pool: &Pool) -> axum::Router {
+    let handler = Arc::new(LedgerHandler {
+        rt: v2(),
+        clock: SIM,
+    });
+    let api = Api::new(
+        pool.clone(),
+        service::db::operator(url).await.unwrap(),
+        handler.clone(),
+    );
     command_router(
-        api.clone(),
-        Arc::new(QueuePath::new(api.clone())),
-        std::time::Duration::from_secs(5),
+        api,
+        Arc::new(DirectPath::new(pool.clone(), handler)),
+        Duration::from_secs(5),
     )
 }
 
@@ -67,49 +72,46 @@ async fn opened(db: &mut support::Db) -> i64 {
         .account_id
 }
 
-/// 30 concurrent deposits through the command API.
-async fn thirty_deposits(app: &axum::Router, id: i64) {
-    let sends = (0..30).map(|_| {
-        let app = app.clone();
-        async move {
-            let body = json!({
-                "txn_id": Uuid::now_v7(),
-                "amount": "10.00",
-                "value_date": "2027-01-01",
-            });
-            let req = Request::post(format!("/accounts/{id}/deposits"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            app.oneshot(req).await.unwrap().status()
-        }
-    });
-    let statuses = futures_join_all(sends).await;
-    assert!(
-        statuses.iter().all(|s| *s == StatusCode::ACCEPTED),
-        "{statuses:?}"
-    );
-}
-
-/// `join_all` without a dependency: spawn each and await them in order.
-async fn futures_join_all<F>(fs: impl Iterator<Item = F>) -> Vec<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let handles: Vec<_> = fs.map(tokio::spawn).collect();
-    let mut out = Vec::new();
-    for h in handles {
-        out.push(h.await.unwrap());
+/// 30 concurrent deposits through the command API, to `accounts` in turn: each decided.
+async fn thirty_deposits(app: &axum::Router, accounts: &[i64]) {
+    let sends: Vec<_> = (0..30)
+        .map(|i| {
+            let app = app.clone();
+            let id = accounts[i % accounts.len()];
+            tokio::spawn(async move {
+                let body = json!({
+                    "txn_id": Uuid::now_v7(),
+                    "amount": "10.00",
+                    "value_date": "2027-01-01",
+                });
+                let req = Request::post(format!("/accounts/{id}/deposits"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            })
+        })
+        .collect();
+    for s in sends {
+        assert_eq!(s.await.unwrap(), StatusCode::OK);
     }
-    out
 }
 
-#[tokio::test]
-async fn three_connections_named_1_to_3_share_30_concurrent_submissions() {
+async fn decided(c: &Client) -> i64 {
+    c.query_one("SELECT count(*) FROM command_outcome", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_connections_named_1_to_3_decide_30_concurrent_deposits() {
     let mut db = support::start().await;
-    let id = opened(&mut db).await;
-    let api = api(&db.url, 3, false).await;
+    let mut accounts = Vec::new();
+    for _ in 0..3 {
+        accounts.push(opened(&mut db).await);
+    }
+    let pool = pool(&db.url, 3, false).await;
     let host = service::db::host();
     assert_eq!(
         api_sessions(&db.client).await,
@@ -117,48 +119,79 @@ async fn three_connections_named_1_to_3_share_30_concurrent_submissions() {
             .map(|i| format!("api-{host}-{i}"))
             .collect::<Vec<_>>()
     );
-    // each connection is handed out every third time: 10 of 30 each
-    let mut per: HashMap<*const Client, usize> = HashMap::new();
-    for _ in 0..30 {
-        let (c, _) = api.next();
-        *per.entry(c as *const Client).or_default() += 1;
+    // each lease holds its own slot: three at once, a fourth waits
+    let leases = [
+        pool.get(None).await,
+        pool.get(None).await,
+        pool.get(None).await,
+    ];
+    let mut slots: Vec<usize> = leases.iter().map(|l| l.slot()).collect();
+    slots.sort();
+    assert_eq!(slots, [0, 1, 2]);
+    assert_eq!(pool.free(), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), pool.get(None))
+            .await
+            .is_err()
+    );
+    // the transaction settings, and no lock_timeout
+    for l in &leases {
+        let show = |name: &'static str| async move {
+            l.client()
+                .query_one(&format!("SHOW {name}"), &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        };
+        assert_eq!(show("statement_timeout").await, "20s");
+        assert_eq!(show("idle_in_transaction_session_timeout").await, "20s");
+        assert_eq!(show("lock_timeout").await, "0");
     }
-    assert_eq!(per.len(), 3);
-    assert!(per.values().all(|n| *n == 10), "{per:?}");
-    // 30 concurrent submissions finish with the 3 connections open, each pipelined
-    let app = router(&api);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        thirty_deposits(&app, id),
-    )
-    .await
-    .expect("30 concurrent submissions finish");
-    assert_eq!(queued(&db.client).await, 30);
+    // given back unended, each rolls back first, then is free again
+    drop(leases);
+    support::concurrency::within(Duration::from_secs(5), "the slots free", || async {
+        (pool.free() == 3).then_some(())
+    })
+    .await;
+
+    let before = decided(&db.client).await;
+    let app = router(&db.url, &pool).await;
+    tokio::time::timeout(Duration::from_secs(30), thirty_deposits(&app, &accounts))
+        .await
+        .expect("30 concurrent deposits finish");
+    assert_eq!(decided(&db.client).await - before, 30);
     assert_eq!(api_sessions(&db.client).await.len(), 3);
+    assert_eq!(pool.free(), 3);
 }
 
-#[tokio::test]
-async fn one_connection_is_todays_behaviour_and_the_cache_works_with_three() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_connection_has_its_own_statement_cache() {
     let mut db = support::start().await;
     let id = opened(&mut db).await;
-    let one = api(&db.url, 1, false).await;
-    let host = service::db::host();
-    assert_eq!(api_sessions(&db.client).await, [format!("api-{host}-1")]);
-    let (a, pa) = one.next();
-    let (b, _) = one.next();
-    assert!(std::ptr::eq(a, b));
-    assert!(!pa.is_on());
-    thirty_deposits(&router(&one), id).await;
-    assert_eq!(queued(&db.client).await, 30);
-    drop(one);
+    let off = pool(&db.url, 1, false).await;
+    assert!(!off.get(None).await.prepared().is_on());
+    drop(off);
 
-    // with the cache on, each connection has its own
-    let three = api(&db.url, 3, true).await;
-    thirty_deposits(&router(&three), id).await;
-    assert_eq!(queued(&db.client).await, 60);
-    for _ in 0..3 {
-        let (_, p) = three.next();
-        assert!(p.is_on());
-        assert!(p.cached(intake::submit::OUTCOME_LOOKUP).is_some());
+    let three = pool(&db.url, 3, true).await;
+    let app = router(&db.url, &three).await;
+    thirty_deposits(&app, &[id]).await;
+    let leases = [
+        three.get(None).await,
+        three.get(None).await,
+        three.get(None).await,
+    ];
+    let mut warm = 0;
+    for l in &leases {
+        assert!(l.prepared().is_on());
+        if l.prepared()
+            .cached("SELECT command, outcome FROM command_outcome WHERE txn_id = $1")
+            .is_some()
+        {
+            warm += 1;
+        }
     }
+    assert!(
+        warm >= 1,
+        "a slot that decided commands caches their statements"
+    );
 }

@@ -20,9 +20,16 @@ use uuid::Uuid;
 const TOKEN: &str = "operator-token-0123456789";
 
 async fn ops(url: &str, rt: AccountTypeRuntime) -> axum::Router {
-    let api = Api::new(
-        vec![service::db::api(url).await.unwrap()],
+    let pool = intake::direct::Pool::open(
+        1,
         false,
+        std::time::Duration::from_secs(1),
+        service::app::pool_connect(url, 20),
+    )
+    .await
+    .unwrap();
+    let api = Api::new(
+        pool,
         service::db::operator(url).await.unwrap(),
         Arc::new(LedgerHandler { rt, clock: SIM }),
     );

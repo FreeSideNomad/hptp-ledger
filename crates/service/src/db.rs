@@ -125,6 +125,23 @@ pub async fn api_at(url: &str, i: usize) -> Result<Client, Error> {
     connect_as(url, &api_name(i)).await
 }
 
+/// The api's pool connection `i` (1 for the first), named [`api_name`], with the settings of
+/// every connection that runs ledger transactions: `statement_timeout` (the lease's
+/// `COMMAND_STATEMENT_TIMEOUT_SECS`), [`IDLE_IN_TRANSACTION_TIMEOUT`], and no `lock_timeout`.
+pub async fn api_transactions(
+    url: &str,
+    i: usize,
+    statement_timeout_secs: i32,
+) -> Result<Client, Error> {
+    let c = api_at(url, i).await?;
+    c.batch_execute(&format!(
+        "SET statement_timeout = '{statement_timeout_secs}s'; \
+         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
+}
+
 /// The operator endpoints' connection.
 pub async fn operator(url: &str) -> Result<Client, Error> {
     let c = connect_as(url, OPERATOR_NAME).await?;
