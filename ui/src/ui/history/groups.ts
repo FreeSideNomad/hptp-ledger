@@ -4,7 +4,7 @@ import { fmt, fmtMs } from "../live/format";
 export type Axis = "workers" | "volume";
 
 /** What the comparison needs of a run: its parameters and whether metrics were on. */
-export type Comparable = Pick<Results, "params" | "metrics">;
+export type Comparable = Pick<Results, "params" | "metrics" | "commits">;
 
 /**
  * The key two runs share when they may be joined by a line (spec, "Comparable group").
@@ -13,6 +13,8 @@ export type Comparable = Pick<Results, "params" | "metrics">;
  * The workers axis plots workers in all, so 4 containers × 4 and 1 × 16 sit at one x on two lines.
  * Both add the profiling experiments' switches: api_replicas, api_db_connections and
  * prepared_statements (results written before them ran 1, 1, off; a deployed run now defaults to 1, 8, on).
+ * Both end with the commit the run's image was built from (`commits.image`), so that two candidates
+ * of one shape (sync-posting's A and B) are never one series. Runs without one share "".
  */
 export function comparableKey(run: Comparable, axis: Axis): string {
   const p = run.params;
@@ -20,8 +22,10 @@ export function comparableKey(run: Comparable, axis: Axis): string {
   const parts = axis === "workers"
     ? [p.profile, p.accounts, p.commands_per_day, JSON.stringify(p.shape), run.metrics.on, containers]
     : [p.profile, p.workers, JSON.stringify(p.shape), run.metrics.on, containers];
-  return [...parts, ...switches(run)].join("|");
+  return [...parts, ...switches(run), image(run)].join("|");
 }
+
+const image = (run: Comparable): string => run.commits?.image ?? "";
 
 const switches = (run: Comparable): [number, number, boolean] =>
   [run.params.api_replicas ?? 1, run.params.api_db_connections ?? 1, run.params.prepared_statements ?? false];
@@ -137,9 +141,10 @@ export function groupLabel(run: Comparable, axis: Axis): string {
   const experiment = [...(replicas !== 1 ? [`api×${replicas}`] : []), ...(connections !== 1 ? [`conn ${connections}`] : []), ...(prepared ? ["prepared"] : [])];
   const { containers } = workerShape(p);
   const ctr = containers === 1 ? [] : [`${containers} containers`]; // one container reads as before
+  const img = image(run) ? [`img ${image(run).slice(0, 7)}`] : [];
   return (axis === "workers"
-    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics, ...ctr, ...experiment]
-    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics, ...ctr, ...experiment]).join(" · ");
+    ? [p.profile, `${fmt(p.accounts)} acc`, `k${p.commands_per_day}`, shapeText(p.shape), metrics, ...ctr, ...experiment, ...img]
+    : [p.profile, `W${p.workers}`, shapeText(p.shape), metrics, ...ctr, ...experiment, ...img]).join(" · ");
 }
 /** Colour of a dot that is in no selection: its group's. */
 export const GROUP_COLORS = ["#6f78c8", "#c88f6f", "#6fc8a2", "#c86fb0", "#a2c86f"] as const;

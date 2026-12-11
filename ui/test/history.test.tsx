@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { Results, RunListItem } from "../src/api/types";
 import { harness } from "../src/api/harness";
 import { createHistoryStore, historyStore } from "../src/store/history";
-import { comparableKey, intakeSeries, selColor, slowMachines, SLOW_MACHINE_RATIO } from "../src/ui/history/groups";
+import { comparableKey, groupLabel, intakeSeries, selColor, slowMachines, SLOW_MACHINE_RATIO } from "../src/ui/history/groups";
 import { fixture } from "./fixtures";
 
 const uplotCalls: Array<{ opts: any; data: any[][] }> = [];
@@ -60,6 +60,37 @@ describe("comparableKey", () => {
     expect(comparableKey(mk({ metricsOn: false }), "workers")).not.toBe(comparableKey(mk({}), "workers"));
     const open = base(); open.params.shape = { open: { rate: 100 } };
     expect(comparableKey(open, "volume")).not.toBe(comparableKey(base(), "volume"));
+  });
+});
+
+describe("the image a run was built from (sync-posting)", () => {
+  const withImage = (image: string | null | undefined): Results => {
+    const r = mk({});
+    if (image !== undefined) r.commits = { image };
+    return r;
+  };
+  test("runs that differ only in commits.image fall in two groups, on both axes", () => {
+    const a = withImage("aaaaaaa"), b = withImage("bbbbbbb");
+    expect(comparableKey(a, "workers")).not.toBe(comparableKey(b, "workers"));
+    expect(comparableKey(a, "volume")).not.toBe(comparableKey(b, "volume"));
+    expect(comparableKey(withImage("aaaaaaa"), "workers")).toBe(comparableKey(a, "workers"));
+  });
+  test("runs without an image (before it, or an unknown one) stay together", () => {
+    expect(comparableKey(withImage(undefined), "workers")).toBe(comparableKey(withImage(null), "workers"));
+    expect(comparableKey(withImage(undefined), "volume")).toBe(comparableKey(mk({}), "volume"));
+  });
+  test("the group's label names the image's short commit; none, no suffix", () => {
+    expect(groupLabel(withImage("0123456789abcdef"), "workers")).toContain("img 0123456");
+    expect(groupLabel(withImage(null), "workers")).not.toContain("img");
+  });
+  test("two images draw as two lines in the history chart", () => {
+    historyStore.setState({
+      runs: [item("a"), item("b"), item("c"), item("d")],
+      results: { a: withImage("aaaaaaa"), b: { ...withImage("aaaaaaa"), params: { ...base().params, workers: 8 } }, c: withImage("bbbbbbb"), d: { ...withImage("bbbbbbb"), params: { ...base().params, workers: 8 } } },
+    });
+    render(<History />);
+    const chart = screen.getByRole("region", { name: /against workers/ });
+    expect(within(chart).getAllByText(/^━/)).toHaveLength(2);
   });
 });
 

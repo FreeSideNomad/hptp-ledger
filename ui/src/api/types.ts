@@ -155,6 +155,9 @@ export interface Results {
     decided_per_s_median?: number | null; decided_per_s_p5?: number | null; answered_p99_ms?: number | null;
   };
   published_per_s: Series;
+  /** The commits behind the run (control.rs `commits`); `image` is the commit the stack's image was
+   *  built from (`HPTP_IMAGE_COMMIT`), `null` where unknown. Only `image` is read here. */
+  commits?: { image?: string | null; [key: string]: unknown };
   /** The CPU probe (harness cpu_probe.rs): a fixed piece of work timed before and during the
    *  load, in µs; absent in results written before it existed. */
   machine?: { idle_us: number | null; during_p50_us: number | null; during_p90_us: number | null; samples: number };
@@ -168,13 +171,15 @@ export interface Results {
 /** The keys of results.json beyond the ones `Results` types, as the harness writes them
  *  (control.rs `finish`; checked against a recording of ce57557 in test/recording.test.tsx).
  *  Sync-posting adds `decided` (commands decided; `accepted` is its old name, kept for one
- *  release) and `unresolved` (V3's `unresolved` findings).
+ *  release), `unresolved` (V3's `unresolved` findings) and `wal` (`bytes_per_decided`,
+ *  `syncs_per_decided`, `records_per_decided` over the full-volume day's intake; `null` when
+ *  `pg_stat_wal` was not read).
  *  `stack` is `{kind, limits}` with `limits` a string ("none") when no limits are set;
  *  `commits` fields are `null` when unknown; `figures` has `judged`, `notes`,
  *  `negative_publish_latencies`, `published_by_type`, `rejection_share`. */
 export const RESULTS_IGNORED_KEYS: readonly string[] = ["accepted", "commits", "criteria", "decided", "error",
   "faults", "figures", "findings", "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status",
-  "unresolved"];
+  "unresolved", "wal"];
 
 /** A run's worker containers and its workers in all; results without the plan 11 fields
  *  (older runs) are one container, `workers` in all. */
