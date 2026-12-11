@@ -203,3 +203,40 @@ async fn with_the_cache_on_a_second_submission_records_no_prepare() {
         assert_eq!(count(&text, "execute"), 2.0, "off round {round}: {text}");
     }
 }
+
+/// Mechanism A: the wait for a pool connection is recorded as `pool_wait` even when the
+/// deadline ends it before a connection is free (review M2).
+#[tokio::test]
+async fn a_pool_wait_cut_short_by_the_deadline_is_recorded() {
+    use intake::direct::{DirectPath, Pool};
+    use intake::handler::LedgerHandler;
+    use intake::http::CommandPath;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (recorder, handle) = telemetry::recorder(&[]);
+    let _guard = set_default_local_recorder(&recorder);
+    let db = support::start().await;
+    let url = db.url.clone();
+    let connect: intake::direct::Connect = Arc::new(move |_| {
+        let url = url.clone();
+        Box::pin(async move { ledger::db::connect(&url).await.map_err(|e| e.to_string()) })
+    });
+    let pool = Pool::open(1, false, Duration::from_secs(1), connect)
+        .await
+        .unwrap();
+    let path = DirectPath::new(
+        pool.clone(),
+        Arc::new(LedgerHandler {
+            rt: v2(),
+            clock: SIM,
+        }),
+    );
+    // the only connection is out: the request waits in the pool until the deadline
+    let held = pool.get(None).await;
+    let cut = tokio::time::timeout(Duration::from_millis(200), path.run(deposit(1))).await;
+    assert!(cut.is_err(), "the request was not cut short");
+    drop(held);
+    let text = handle.render();
+    assert_eq!(count(&text, "pool_wait"), 1.0, "{text}");
+}

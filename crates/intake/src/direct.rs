@@ -454,6 +454,16 @@ impl DirectPath {
     }
 }
 
+/// The wait for a lease, recorded as api stage `pool_wait` when it ends: with the lease, or
+/// cut short when the deadline drops the request.
+struct PoolWait(Instant);
+
+impl Drop for PoolWait {
+    fn drop(&mut self) {
+        stages::record(stages::API_STAGE, "pool_wait", self.0.elapsed());
+    }
+}
+
 impl CommandPath for DirectPath {
     /// A posting takes its account's admission, then a lease; an opening only a lease. The wait
     /// for the lease is recorded as api stage `pool_wait`. The events are stamped with the
@@ -464,9 +474,9 @@ impl CommandPath for DirectPath {
             Command::Post(p) => Some(self.admissions.enter(p.account_id).await),
             Command::Open(_) => None,
         };
-        let t0 = Instant::now();
+        let waiting = PoolWait(Instant::now());
         let mut lease = self.pool.get(admission).await;
-        stages::record(stages::API_STAGE, "pool_wait", t0.elapsed());
+        drop(waiting);
         let stamps = Stamps {
             accepted_at: Some(accepted_at),
             handled_at: Some(Timestamp::now()),
