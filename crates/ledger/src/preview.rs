@@ -122,7 +122,8 @@ pub fn compute(rt: &AccountTypeRuntime, read: Read, cmd: &Posting) -> Result<Pre
         business,
         history,
     } = a;
-    let phase = commands::roll_phase(rt, &row, business)?;
+    let phase = commands::roll_phase(rt, &row, business)
+        .map_err(|e| ViewError::Conflict(format!("the roll stopped: {e}")))?;
     let before = names.state(&rt.save_state(&phase.acc)?, phase.rolled.pending.as_ref());
     let rolled = phase.rolled.days.iter().map(|d| names.rolled(d)).collect();
     let d = commands::post_phase(rt, &row, cmd, business, cmd.value_date, history, phase)?;

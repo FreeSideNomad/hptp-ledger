@@ -79,6 +79,11 @@ async fn walk(c: &Client, rt: &AccountTypeRuntime, f: Filter, scan: i64) -> (Vec
 #[tokio::test]
 async fn keyset_pages_cover_every_matching_account_once_in_order() {
     let mut db = support::start().await;
+    // An autovacuum pass would set `reltuples` before the test's own ANALYZE.
+    db.client
+        .batch_execute("ALTER TABLE account SET (autovacuum_enabled = off)")
+        .await
+        .unwrap();
     let rt = v2();
     let all = accounts(&mut db.client, &rt).await;
     assert_eq!(all.len(), 250);
