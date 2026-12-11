@@ -37,6 +37,7 @@ async fn start(url: &str) -> Running {
         metrics_addr: None,
         api_db_connections: 1,
         prepared_statements: false,
+        deadline: Duration::from_secs(5),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {

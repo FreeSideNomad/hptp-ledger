@@ -54,6 +54,7 @@ async fn metrics_count_requests_workers_and_rolls() {
         metrics_addr: Some(metrics_addr),
         api_db_connections: 1,
         prepared_statements: false,
+        deadline: Duration::from_secs(5),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {

@@ -364,3 +364,57 @@ fn prepared_statements_is_on_or_off_default_on() {
     // the sweep and migrate run no hot path
     SweepConfig::from_env(env(&[("PREPARED_STATEMENTS", "maybe")])).unwrap();
 }
+
+#[test]
+fn api_request_deadline_ms_is_at_least_100_default_5000() {
+    assert_eq!(
+        ApiConfig::from_env(env(&[])).unwrap().deadline,
+        Duration::from_millis(5000)
+    );
+    assert_eq!(
+        Config::from_env(env(&[])).unwrap().deadline,
+        Duration::from_millis(5000)
+    );
+    for ms in ["100", "250", "5000", "60000"] {
+        let pairs = [("API_REQUEST_DEADLINE_MS", ms)];
+        let want = Duration::from_millis(ms.parse().unwrap());
+        assert_eq!(ApiConfig::from_env(env(&pairs)).unwrap().deadline, want);
+        assert_eq!(Config::from_env(env(&pairs)).unwrap().deadline, want);
+    }
+    for bad in ["99", "0", "-1", "soon", "1.5", ""] {
+        let pairs = [("API_REQUEST_DEADLINE_MS", bad)];
+        for e in [
+            ApiConfig::from_env(env(&pairs)).unwrap_err(),
+            Config::from_env(env(&pairs)).unwrap_err(),
+        ] {
+            assert!(e.contains("API_REQUEST_DEADLINE_MS"), "{bad:?}: {e}");
+        }
+    }
+    // the api's setting only
+    WorkerConfig::from_env(env(&[("API_REQUEST_DEADLINE_MS", "0")])).unwrap();
+    SweepConfig::from_env(env(&[("API_REQUEST_DEADLINE_MS", "0")])).unwrap();
+}
+
+/// The api's connections run ledger transactions in the candidates, so the api reads the same
+/// lease (`COMMAND_STATEMENT_TIMEOUT_SECS`) the workers do.
+#[test]
+fn the_api_reads_the_lease_too() {
+    assert_eq!(
+        ApiConfig::from_env(env(&[])).unwrap().lease,
+        Lease::default()
+    );
+    let a = ApiConfig::from_env(env(&[
+        ("COMMAND_VISIBILITY_SECS", "60"),
+        ("COMMAND_STATEMENT_TIMEOUT_SECS", "15"),
+    ]))
+    .unwrap();
+    assert_eq!(
+        a.lease,
+        Lease {
+            visibility_secs: 60,
+            statement_timeout_secs: 15
+        }
+    );
+    let e = ApiConfig::from_env(env(&[("COMMAND_STATEMENT_TIMEOUT_SECS", "30")])).unwrap_err();
+    assert!(e.contains("COMMAND_STATEMENT_TIMEOUT_SECS"), "{e}");
+}

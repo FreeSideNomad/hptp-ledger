@@ -41,6 +41,9 @@ pub struct Config {
     /// `PREPARED_STATEMENTS`, `on` (default) or `off`: each connection caches its hot statements
     /// (`off` prepares per query; the profiling runs measured `on` faster).
     pub prepared_statements: bool,
+    /// `API_REQUEST_DEADLINE_MS`, default 5,000, at least 100: how long a command request may
+    /// take, whole; at the deadline the api answers `503 unknown`.
+    pub deadline: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -59,6 +62,7 @@ impl fmt::Debug for Config {
             .field("metrics_addr", &self.metrics_addr)
             .field("api_db_connections", &self.api_db_connections)
             .field("prepared_statements", &self.prepared_statements)
+            .field("deadline", &self.deadline)
             .finish()
     }
 }
@@ -173,6 +177,11 @@ pub struct ApiConfig {
     pub api_db_connections: usize,
     /// `PREPARED_STATEMENTS`, `on` (default) or `off`.
     pub prepared_statements: bool,
+    /// `API_REQUEST_DEADLINE_MS`, default 5,000, at least 100.
+    pub deadline: Duration,
+    /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the lease. The api's
+    /// connections that run ledger transactions take their `statement_timeout` from it.
+    pub lease: Lease,
 }
 
 /// The `worker` role's settings.
@@ -225,7 +234,9 @@ debug_hiding_secrets!(ApiConfig {
     schema_wait,
     metrics_addr,
     api_db_connections,
-    prepared_statements
+    prepared_statements,
+    deadline,
+    lease
 });
 debug_hiding_secrets!(WorkerConfig {
     product_path,
@@ -313,6 +324,19 @@ fn api_db_connections(var: &impl Fn(&str) -> Option<String>) -> Result<usize, St
     Ok(n)
 }
 
+/// The shortest `API_REQUEST_DEADLINE_MS` accepted.
+pub const MIN_DEADLINE_MS: u64 = 100;
+
+fn deadline(var: &impl Fn(&str) -> Option<String>) -> Result<Duration, String> {
+    let ms: u64 = parse(var, "API_REQUEST_DEADLINE_MS", "5000")?;
+    if ms < MIN_DEADLINE_MS {
+        return Err(format!(
+            "API_REQUEST_DEADLINE_MS must be at least {MIN_DEADLINE_MS}, not {ms}"
+        ));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
 fn prepared_statements(var: &impl Fn(&str) -> Option<String>) -> Result<bool, String> {
     match var("PREPARED_STATEMENTS").as_deref().unwrap_or("on") {
         "on" => Ok(true),
@@ -346,6 +370,8 @@ impl ApiConfig {
             metrics_addr: metrics_addr(&var)?,
             api_db_connections: api_db_connections(&var)?,
             prepared_statements: prepared_statements(&var)?,
+            deadline: deadline(&var)?,
+            lease: Lease::from_env(&var)?,
         })
     }
 }
@@ -396,6 +422,7 @@ impl Config {
             metrics_addr: metrics_addr(&var)?,
             api_db_connections: api_db_connections(&var)?,
             prepared_statements: prepared_statements(&var)?,
+            deadline: deadline(&var)?,
         })
     }
 }
