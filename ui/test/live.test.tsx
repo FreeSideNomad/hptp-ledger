@@ -155,6 +155,22 @@ describe("Diagram", () => {
     expect(edge.classList.contains("paused")).toBe(false);
     expect(edge.style.animationDuration).toBe(`${edgeState(rate).durationS.toFixed(2)}s`);
   });
+  test("the intake API node shows the API's decided answers per second (200, 201 and 422)", () => {
+    const intake = within(render(<Diagram />).getByRole("region", { name: "intake API" }));
+    expect(intake.getByText("decided/s")).toBeTruthy();
+    expect(intake.getByText("830/s")).toBeTruthy();
+    expect(intake.queryByText("202/s")).toBeNull();
+  });
+  test("the API's outgoing edge runs at the decided rate, and a 202 alone leaves it still", () => {
+    const { container } = render(<Diagram />);
+    const edge = container.querySelector<SVGPathElement>('path.flow[d="M420 90 L460 90"]')!;
+    expect(edge.classList.contains("paused")).toBe(false);
+    expect(edge.style.animationDuration).toBe(`${edgeState(830).durationS.toFixed(2)}s`);
+    cleanup();
+    promStore.getState().set({ ...promOn(), "intake.by_status": [{ labels: { status: "202" }, value: 500 }] });
+    const queued = render(<Diagram />).container.querySelector<SVGPathElement>('path.flow[d="M420 90 L460 90"]')!;
+    expect(queued.classList.contains("paused")).toBe(true);
+  });
   test("with metrics on there is no 'metrics off'", () => {
     const { queryAllByText } = render(<Diagram />);
     expect(queryAllByText("metrics off").length).toBe(0);

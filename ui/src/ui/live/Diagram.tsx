@@ -19,6 +19,8 @@ const storeH = (rows: number) => 18 + 36 + rows * 18 + 20;
 
 const lagColor = (n: number | null) => (n !== null && n > 50000 ? T.magenta : n !== null && n > 5000 ? T.amber : T.lime);
 const isNull = (...s: Samples[]) => s.every((x) => !x);
+/** The HTTP statuses of a decided command: accepted, opened, rejected. */
+const DECIDED = ["200", "201", "422"];
 
 /** The component diagram: SVG edges and HTML nodes at fixed coordinates, 1240 px wide. */
 export function Diagram() {
@@ -33,7 +35,8 @@ export function Diagram() {
   const acceptedRate = snap ? recentRate(snap.throughput.accepted_per_s) : null;
   const publishedRate = snap ? recentRate(snap.throughput.published_per_s) : null;
   const status = v["intake.by_status"];
-  const r202 = where(status, "status", "202");
+  // A decides each command in the request: its answers are 200 (accepted), 201 (opened), 422 (rejected)
+  const decided = status ? DECIDED.reduce((a, c) => a + (where(status, "status", c) ?? 0), 0) : null;
   const workerRate = sum(v["workers.commands_per_s"]);
   const rolls = sum(v["rolls.by"]);
   // events/s into the topic: Prometheus when it answers, the harness's published/s otherwise
@@ -48,7 +51,7 @@ export function Diagram() {
 
   const edges: Array<{ d: string; color: string; rate: number | null }> = [
     { d: "M210 90 L250 90", color: C.cyan, rate: acceptedRate },
-    { d: "M420 90 L460 90", color: C.cyan, rate: r202 },
+    { d: "M420 90 L460 90", color: C.cyan, rate: decided },
     { d: "M650 90 L690 90", color: C.cyan, rate: workerRate },
     { d: "M970 110 L1010 110", color: C.lime, rate: workerRate },
     { d: `M970 ${278 + dy} L1010 ${278 + dy}`, color: C.lime, rate: rolls },
@@ -71,7 +74,6 @@ export function Diagram() {
 
   const lag = snap?.lag, outLag = snap?.output_lag_s;
   const byRoll = (by: string) => fmtRate(where(v["rolls.by"], "by", by));
-  const stat = (s: string) => fmtRate(where(status, "status", s));
   const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
   const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
 
@@ -96,7 +98,7 @@ export function Diagram() {
         </Node>
 
         <Node name="intake API" title="intake API" sub="hptp-ledger :8080" color={T.cyan} box={{ x: 250, y: 20, w: 170, h: 140 }} off={off("intake.by_status")}>
-          <Row k="202/s" v={stat("202")} />
+          <Row k="decided/s" v={fmtRate(decided)} />
           <Row k="400/404/409" v={bad === null ? DASH : fmtRate(bad)} />
           <Row k="5xx/s" v={serverErr === null ? DASH : fmtRate(serverErr)} />
         </Node>

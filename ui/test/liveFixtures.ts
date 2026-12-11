@@ -23,7 +23,7 @@ export const promOff = (): PollResult => Object.fromEntries(QUERIES.map((q) => [
 /** A plausible answer for every key, four workers; worker 3 is nearly idle. */
 export const promOn = (): PollResult => ({
   ...promOff(),
-  "intake.by_status": [s(830, { status: "202" }), s(1.5, { status: "400" }), s(0.5, { status: "409" }), s(0.25, { status: "500" })],
+  "intake.by_status": [s(780, { status: "200" }), s(20, { status: "201" }), s(30, { status: "422" }), s(1.5, { status: "400" }), s(0.5, { status: "409" }), s(0.25, { status: "500" })],
   "workers.commands_per_s": [1, 2, 3, 4].map((n) => s(200 + n, { worker: String(n) })),
   "workers.busy": [s(0.8, { worker: "1" }), s(0.6, { worker: "2" }), s(0.03, { worker: "3" }), s(0.5, { worker: "4" })],
   "workers.p99_s": [1, 2, 3, 4].map((n) => s(0.004 * n, { worker: String(n) })),
