@@ -22,25 +22,23 @@ const q = (node: string, field: string, promql: string | ((d: number) => string)
 
 const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`;
 
-// The `worker` label repeats in every worker container (each labels its workers 1..W), so the
-// worker queries keep `instance`; `workers.busy` is unaggregated and carries it already.
+// The batch metrics carry `instance` only (no `worker` label): one series per batch-worker
+// container, so `batch.busy` is summed by instance and the rest over all containers.
 /** The stream consumers, which export `hptp_<consumer>_events_total` and `hptp_<consumer>_stage_seconds`.
  *  Reconciliation reads no stream: it queries the stores, and shows its days pending. */
 export const CONSUMERS = ["gl", "readstore", "archiver"] as const;
 
 /** Stage seconds per second over 30 s (a stage's share of time) and its p99, for each role (profiling spec, "The UI").
- *  The workers' outer stages carry a `worker` label; the inner ones (per container) do not. */
+ *  `worker_inner` is the posting steps (`hptp_worker_stage_seconds`, no `worker` label: per process), recorded by
+ *  every process that posts: the batch workers, and the api replicas on the direct path. */
 function stageQueries(): Query[] {
   const sum = (role: string, by: string, sel = "") => `sum by (${by}) (rate(hptp_${role}_stage_seconds_sum${sel}[30s]))`;
   const p99 = (role: string, by: string, sel = "") =>
     `histogram_quantile(0.99, sum by (${by}, le) (rate(hptp_${role}_stage_seconds_bucket${sel}[30s])))`;
   const out: Query[] = [
     q("stages", "api", sum("api", "stage")), q("stages", "api_p99", p99("api", "stage")),
-    q("stages", "worker", sum("worker", "instance, stage", '{worker!=""}')),
-    q("stages", "worker_p99", p99("worker", "instance, stage", '{worker!=""}')),
     q("stages", "worker_inner", sum("worker", "instance, stage", '{worker=""}')),
     q("stages", "worker_inner_p99", p99("worker", "instance, stage", '{worker=""}')),
-    q("stages", "worker_count", 'count by (instance) (count by (instance, worker) (hptp_worker_stage_seconds_count{worker!=""}))'),
   ];
   for (const c of CONSUMERS) out.push(q("stages", c, sum(c, "stage")), q("stages", `${c}_p99`, p99(c, "stage")));
   return out;
@@ -48,9 +46,19 @@ function stageQueries(): Query[] {
 
 export const QUERIES: readonly Query[] = [
   q("intake", "by_status", "sum by (status) (rate(hptp_intake_requests_total[10s]))"),
-  q("workers", "commands_per_s", "sum by (instance, worker) (rate(hptp_worker_commands_total[10s]))"),
-  q("workers", "busy", "rate(hptp_worker_handle_seconds_sum[10s])"),
-  q("workers", "p99_s", "histogram_quantile(0.99, sum by (instance, worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))"),
+  // batch intake (the batch queue and the batch-worker containers)
+  q("batch", "lines_per_s", "sum by (status) (rate(hptp_batch_lines_total[10s]))"),
+  q("batch", "failed_per_s", "sum by (reason) (rate(hptp_batch_failed_lines_total[10s]))"),
+  q("batch", "lock_retries_per_s", "sum(rate(hptp_batch_lock_retries_total[10s]))"),
+  q("batch", "pass_restarts", (d) => `sum by (cause) (increase(hptp_batch_pass_restarts_total[${d}s]))`),
+  q("batch", "group_p99_s", "histogram_quantile(0.99, sum by (le) (rate(hptp_batch_group_seconds_bucket[30s])))"),
+  // gauges every batch-worker container's monitor sets alike (from the database): max, not sum
+  q("batch", "batches", "max by (state) (hptp_batches)"),
+  q("batch", "partitions_open", "max(hptp_batch_partitions_open)"),
+  q("batch", "partitions_parked", "max(hptp_batch_partitions_parked)"),
+  q("batch", "stalled_s", "max(hptp_batch_partition_stalled_seconds)"),
+  // group seconds per second: the container's workers busy in groups (1 = one worker all the time)
+  q("batch", "busy", "sum by (instance) (rate(hptp_batch_group_seconds_sum[10s]))"),
   q("rolls", "by", "sum by (by) (rate(hptp_rolls_total[10s]))"),
   q("postgres", "commits_per_s", 'rate(pg_stat_database_xact_commit{datname="ledger"}[10s])'),
   q("postgres", "live_rows", 'pg_stat_user_tables_n_live_tup{schemaname="public",relname=~"account|ledger_entry|command_outcome"}'),

@@ -28,7 +28,6 @@ describe("the stage and consume queries", () => {
   test("stage shares are rates of the _sum over 30 s, p99s are histogram quantiles, per role", () => {
     expect(q("stages.api")).toBe("sum by (stage) (rate(hptp_api_stage_seconds_sum[30s]))");
     expect(q("stages.api_p99")).toBe("histogram_quantile(0.99, sum by (stage, le) (rate(hptp_api_stage_seconds_bucket[30s])))");
-    expect(q("stages.worker")).toBe('sum by (instance, stage) (rate(hptp_worker_stage_seconds_sum{worker!=""}[30s]))');
     expect(q("stages.worker_inner")).toBe('sum by (instance, stage) (rate(hptp_worker_stage_seconds_sum{worker=""}[30s]))');
     for (const c of ["gl", "readstore", "archiver"]) {
       expect(q(`stages.${c}`)).toBe(`sum by (stage) (rate(hptp_${c}_stage_seconds_sum[30s]))`);
@@ -46,12 +45,23 @@ describe("the stage and consume queries", () => {
 
 describe("Stages", () => {
   const bar = (id: string) => stageBars(promOn()).find((b) => b.id === id)!;
-  test("a worker container stacks only the outer stages, and lists the inner ones beneath, as shares of handle", () => {
-    const b = bar("workers 10.0.0.5:9100");
-    expect(b.segments.map((s) => s.stage)).toEqual(["read", "handle", "ack", "tsq_unread", "read_empty", "idle", "reconnect"]);
-    expect(b.segments.find((s) => s.stage === "handle")!.share).toBeCloseTo(2.0 / 3.0 * 4 / 4, 5); // 4/3 * 2.0 over 4 workers
-    expect(b.nested.map((s) => s.stage)).toEqual(["begin", "lock_account", "commit"]);
-    expect(b.nested.find((s) => s.stage === "lock_account")!.share).toBeCloseTo(0.8 / (2.0 * 4 / 3), 5);
+  test("a batch-worker container's bar is its posting steps only, labelled by instance", () => {
+    const b = bar("batch-worker 10.0.0.5:9100");
+    expect(b.segments.map((s) => s.stage)).toEqual(["begin", "lock_account", "commit"]);
+    expect(b.segments.find((s) => s.stage === "lock_account")!.share).toBeCloseTo(0.8 / 1.6, 5); // of the steps' sum
+    expect(b.segments.find((s) => s.stage === "lock_account")!.p99).toBe(0.09);
+    expect(b.nested).toEqual([]);
+    for (const old of ["read", "handle", "ack", "tsq_unread", "read_empty", "idle", "reconnect"])
+      expect(b.segments.some((s) => s.stage === old)).toBe(false);
+    expect(stageBars(promOn()).some((x) => x.id.startsWith("workers "))).toBe(false);
+  });
+  test("an instance with posting steps but no batch groups (an api replica's direct path) is not called a batch-worker", () => {
+    const v = promOn();
+    v["stages.worker_inner"] = [...v["stages.worker_inner"]!, { labels: { instance: "10.0.0.7:9100", stage: "lock_account" }, value: 0.3 }];
+    const ids = stageBars(v).map((b) => b.id);
+    expect(ids).toContain("batch-worker 10.0.0.5:9100");
+    expect(ids).toContain("posting steps 10.0.0.7:9100");
+    expect(ids).not.toContain("batch-worker 10.0.0.7:9100");
   });
   test("the api stacks prepare, execute, send and the rest of request", () => {
     const b = bar("api");
@@ -74,11 +84,11 @@ describe("Stages", () => {
   });
   test("it renders a bar and a nested list per role, and says metrics off when nothing answers", () => {
     const { getByRole, queryByRole, rerender } = render(<Stages />);
-    const w = within(getByRole("group", { name: "stages workers 10.0.0.5:9100" }));
-    expect(w.getAllByRole("listitem", { name: /^stacked / }).length).toBe(7);
-    const nested = within(w.getByRole("list", { name: "nested" }));
-    expect(nested.getByText("lock_account")).toBeTruthy();
-    expect(nested.queryByText("handle")).toBeNull();
+    const w = within(getByRole("group", { name: "stages batch-worker 10.0.0.5:9100" }));
+    expect(w.getAllByRole("listitem", { name: /^stacked / }).length).toBe(3);
+    expect(w.getByText("lock_account")).toBeTruthy();
+    expect(w.queryByText("handle")).toBeNull();
+    expect(w.queryByRole("list", { name: "nested" })).toBeNull();
     expect(within(getByRole("group", { name: "stages api" })).getByText("prepare")).toBeTruthy();
     promStore.getState().set(promOff());
     rerender(<Stages />);
@@ -146,7 +156,7 @@ describe("consumer rates on the diagram", () => {
 
 describe("Profile", () => {
   const report = () => fixture<ProfileReport>("profile.json");
-  const sections = ["Window and settings", "Summary", "Checks", "Workers", "Worker round trips", "Api", "Event legs", "Drain",
+  const sections = ["Window and settings", "Summary", "Checks", "Batch-worker stages", "Worker round trips", "Api", "Event legs", "Drain",
     "Consumers", "Read store over the run", "Database waits", "Top statements", "Slow plans", "Containers", "Flame graphs", "Harness", "Notes"];
   test("the fixture is what the guard accepts", async () => expect(isProfileReport(await report())).toBe(true));
   test("every section of the fixture profile.json is rendered", async () => {
@@ -157,11 +167,15 @@ describe("Profile", () => {
     const r = await report();
     const { getByRole } = render(<ProfileView report={r} />);
     expect(within(getByRole("region", { name: "Window and settings" })).getByText(/api_replicas/)).toBeTruthy();
-    expect(within(getByRole("region", { name: "Workers" })).getAllByText("read").length).toBeGreaterThan(0);
+    const w = within(getByRole("region", { name: "Batch-worker stages" }));
+    expect(w.getByText(/10\.0\.0\.5:9100 \(abc123\) · 1,000 postings, 102 s in posting steps/)).toBeTruthy();
+    expect(w.getAllByText("lock_account").length).toBeGreaterThan(0);
+    expect(w.getByText("39.2%")).toBeTruthy(); // lock_account's share of the steps' sum
+    expect(w.queryByText("read")).toBeNull();
     expect(within(getByRole("region", { name: "Summary" })).getByText(/accept → applied 230.00 ms/)).toBeTruthy();
     expect(within(getByRole("region", { name: "Slow plans" })).getByText(/Function Scan on read_grouped_head/)).toBeTruthy();
     expect(within(getByRole("region", { name: "Flame graphs" })).getByText(/flame-api-def456.svg/)).toBeTruthy();
-    expect(within(getByRole("region", { name: "Checks" })).getByText(/over 3\.00% \(2% \+ 1 s scrape \/ 100 s window\) unaccounted/)).toBeTruthy();
+    expect(within(getByRole("region", { name: "Checks" })).getByText(/off by more than 2\.00% \(1% \+ 1 s scrape \/ 100 s window\)/)).toBeTruthy();
   });
   test("the flame graphs and auto_explain.log are links to the run's files; the plans stay in the page (final review B, I5)", async () => {
     const r = await report();
@@ -185,17 +199,18 @@ describe("Profile", () => {
     const r = await report();
     r.workers = { off: "Prometheus was off" };
     const { getByRole } = render(<ProfileView report={r} />);
-    expect(within(getByRole("region", { name: "Workers" })).getByText(/Prometheus was off/)).toBeTruthy();
+    expect(within(getByRole("region", { name: "Batch-worker stages" })).getByText(/Prometheus was off/)).toBeTruthy();
   });
-  test("a container with no workers (A) says so and still lists the api's inner stages (final review A, Minor 18)", async () => {
-    const r = await report();
-    if (!("taken" in r.workers)) throw new Error("the fixture's workers are taken");
-    const c = r.workers.taken[0]!;
-    r.workers = { taken: [{ ...c, workers: [], handle_s: 0, handle_count: 0, inner_coverage: null, decode_remainder: null, over_depth: [] }] };
-    const w = within(render(<ProfileView report={r} />).getByRole("region", { name: "Workers" }));
-    expect(w.getByText(/no workers on this mechanism/)).toBeTruthy();
-    expect(w.queryByText(/handle 0 commands/)).toBeNull();
-    for (const s of c.inner) expect(w.getAllByText(s.stage).length).toBeGreaterThan(0);
+  test("a profile.json from before batch intake (per-worker outer stages) still renders, with its workers' tables", async () => {
+    const old = await fixture<ProfileReport>("profile-pre-batch.json");
+    expect(isProfileReport(old)).toBe(true);
+    const { getByRole } = render(<ProfileView report={old} />);
+    const w = within(getByRole("region", { name: "Batch-worker stages" }));
+    expect(w.getByText(/handle 1,000 commands/)).toBeTruthy();
+    expect(w.getByRole("table", { name: "worker 1" })).toBeTruthy();
+    expect(w.getAllByText("read").length).toBeGreaterThan(0);
+    expect(within(w.getByRole("table", { name: "over queue depth" })).getByText(/read 20\.0%/)).toBeTruthy();
+    expect(getByRole("region", { name: "Worker round trips" })).toBeTruthy();
   });
   test("Profile fetches GET /runs/{id}/profile; a 404 says there is no profile", async () => {
     const spy = spyOn(harness, "profile").mockResolvedValue(await report());
@@ -235,7 +250,9 @@ describe("history", () => {
     const r = await report();
     const read = metricDef("worker_read_share"), prep = metricDef("api_prepare_share");
     expect(read.source).toBe("profile");
-    expect(read.pick!(r)).toBeCloseTo(0.25, 6); // the fixture's two workers: read shares 0.3 and 0.2
+    // batch workers have no `read` stage: none in a new report, the two workers' mean in an old one
+    expect(read.pick!(r)).toBeNull();
+    expect(read.pick!(await fixture<ProfileReport>("profile-pre-batch.json"))).toBeCloseTo(0.25, 6); // read shares 0.3 and 0.2
     expect(prep.pick!(r)).toBeCloseTo(0.2, 6); // the api's `all` prepare row
     r.workers = { off: "x" }; r.api.stages = { off: "x" };
     expect(read.pick!(r)).toBeNull();

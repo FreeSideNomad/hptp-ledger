@@ -10,11 +10,11 @@ import { DEFAULT_PLAN, historyCommands, historyErrors, planErrors, summary } fro
 export type ControlApi = Pick<Harness, "profiles" | "stack" | "resetStack" | "start">;
 
 export const WORKERS = [1, 2, 4, 8, 16];
-/** Worker containers (plan 11), offered for the deployed stack only. */
+/** Batch-worker containers (plan 11), offered for the deployed stack only. */
 export const WORKER_CONTAINERS = [1, 2, 4, 8];
-/** A deployed run's worker containers when none is picked (control.rs `RUN_WORKER_CONTAINERS`:
- *  the profiling runs' 4 workers × 8 containers). */
-export const DEFAULT_WORKER_CONTAINERS = 8;
+/** A deployed run's batch-worker containers when none is picked (control.rs `RUN_WORKER_CONTAINERS`:
+ *  8 batch workers × 1 container). */
+export const DEFAULT_WORKER_CONTAINERS = 1;
 export const ACCOUNTS: Array<[number, string]> = [[1000, "1k"], [10_000, "10k"], [100_000, "100k"], [1_000_000, "1M"]];
 export const COMMANDS = [10, 20, 50];
 export const CLOSED_C = [128, 256, 512, 1024];
@@ -83,7 +83,7 @@ const plain = (xs: number[]): Array<[number, string]> => xs.map((x) => [x, Strin
  *  `workers` left to the stack's default the harness checks it (its `bad_override` is the authority). */
 export function workersTotalError(workers: number | null, containers: number | null): string | null {
   if (workers === null || containers === null || workers * containers <= MAX_WORKERS_TOTAL) return null;
-  return `workers ${workers} × worker containers ${containers} = ${workers * containers} is above ${MAX_WORKERS_TOTAL}`;
+  return `batch workers ${workers} × batch-worker containers ${containers} = ${workers * containers} is above ${MAX_WORKERS_TOTAL}`;
 }
 
 /** The start form (plan 13): profile, load shape (a staircase by default), override pills, Start, and the stack.
@@ -241,13 +241,13 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
 
       {noStackApi ? (
         <div className="stack-box">
-          <div>accounts: {prof ? fmt(prof.accounts) : "—"} · workers, commands per day, shape: profile</div>
+          <div>accounts: {prof ? fmt(prof.accounts) : "—"} · batch workers, commands per day, shape: profile</div>
           <div className="hint">overrides need plan 10 ask 1</div>
         </div>
       ) : (
         <>
-          <Pills label="workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
-          {deployed && <Pills label="worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint={String(DEFAULT_WORKER_CONTAINERS)} />}
+          <Pills label="batch workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
+          {deployed && <Pills label="batch-worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint={String(DEFAULT_WORKER_CONTAINERS)} />}
           {totalBad && <div className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{totalBad}</div>}
           <Pills label="accounts" options={ACCOUNTS} value={accounts} onPick={setAccounts} disabled={lock} hint={`profile: ${prof ? fmt(prof.accounts) : "—"}`} />
           <KindPills value={shape?.kind ?? null} disabled={lock} noStair={noStair}

@@ -6,7 +6,7 @@ import type { Snapshot } from "../src/api/types";
 import { baseSnapshot, baseStatus, promContainers, promOff, promOn } from "./liveFixtures";
 import { fixture } from "./fixtures";
 import { edgeState } from "../src/ui/live/Edge";
-import { busyShare } from "../src/ui/live/WorkerTiles";
+import { BatchTiles, batchInstances, busyShare } from "../src/ui/live/BatchTiles";
 import { recentRate } from "../src/ui/live/format";
 import { Diagram } from "../src/ui/live/Diagram";
 import { Kpis } from "../src/ui/live/Kpis";
@@ -59,7 +59,7 @@ describe("busyShare", () => {
 
 describe("Diagram", () => {
   const names = [
-    "hptp-load driver", "intake API", "pgmq queue", "intake workers", "day rolls", "PostgreSQL", "Debezium",
+    "hptp-load driver", "intake API", "batch queue", "batch workers", "day rolls", "PostgreSQL", "Debezium",
     "Kafka events", "archiver", "MinIO archive bucket", "GL", "GL schema + bucket", "read store", "MongoDB",
     "reconciliation", "reports bucket", "harness observe",
   ];
@@ -69,7 +69,7 @@ describe("Diagram", () => {
   });
   test("nodes carry the names hptp-ledger gives them", () => {
     const { getAllByText } = render(<Diagram />);
-    for (const t of ["ledger_commands", "ledger-outbox", "account", "ledger_entry", "command_outcome", "hptp-archiver", "hptp-gl", "hptp-readstore", "hptp-recon", "accounts", "postings", "rejections", "position_history"])
+    for (const t of ["batch", "ledger-outbox", "account", "ledger_entry", "command_outcome", "hptp-archiver", "hptp-gl", "hptp-readstore", "hptp-recon", "accounts", "postings", "rejections", "position_history"])
       expect(getAllByText(t, { exact: false }).length, t).toBeGreaterThan(0);
     expect(getAllByText("events").length).toBeGreaterThan(0);
   });
@@ -77,27 +77,56 @@ describe("Diagram", () => {
     const pg = within(render(<Diagram />).getByRole("region", { name: "PostgreSQL" }));
     expect(pg.queryByText("outbox")).toBeNull();
   });
-  test("the worker block has one tile per worker label, with commands/s, p99 and the busy bar", () => {
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    for (const n of [1, 2, 3, 4]) {
-      const tile = within(w.getByRole("group", { name: `worker ${n}` }));
-      expect(tile.getByText(`${200 + n}/s`)).toBeTruthy();
-      expect(tile.getByText(`p99 ${4 * n} ms`)).toBeTruthy();
-      expect(tile.getByRole("meter")).toBeTruthy();
-    }
-    expect(w.queryByRole("group", { name: "worker 5" })).toBeNull();
+  test("the batch node shows queued batches, open and parked partitions, lines per second and restarts", () => {
+    const node = render(<Diagram />).getByRole("region", { name: "batch queue" });
+    expect(node.textContent).toContain("queued batches1");
+    expect(node.textContent).toContain("open partitions17");
+    expect(node.textContent).toContain("parked partitions1");
+    expect(node.textContent).toContain("lines/s942");
+    expect(node.textContent).toContain("lock retries/s5");
+    expect(node.textContent).toContain("pass restarts1");
+    expect(node.textContent).toContain("stalled s0");
   });
-  test("a worker tile follows the worker label, however many there are", () => {
-    const v = promOn();
-    v["workers.commands_per_s"] = [1, 2, 3, 4, 5, 6].map((n) => ({ labels: { worker: String(n) }, value: 10 }));
-    promStore.getState().set(v);
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getAllByRole("group").length).toBe(6);
+  test("a parked partition is magenta (it waits for an operator); none is not", () => {
+    const style = (n: HTMLElement) => within(n).getByText("parked partitions").nextElementSibling!.getAttribute("style") ?? "";
+    expect(style(render(<Diagram />).getByRole("region", { name: "batch queue" }))).toContain("magenta");
+    cleanup();
+    promStore.getState().set({ ...promOn(), "batch.partitions_parked": [{ labels: {}, value: 0 }] });
+    expect(style(render(<Diagram />).getByRole("region", { name: "batch queue" }))).not.toContain("magenta");
+  });
+  test("a stalled partition is amber above 60 s and magenta above 300 s", () => {
+    const style = () => within(render(<Diagram />).getByRole("region", { name: "batch queue" })).getByText("stalled s").nextElementSibling!.getAttribute("style") ?? "";
+    for (const [secs, want, not] of [[30, null, "amber"], [61, "amber", "magenta"], [301, "magenta", "amber"]] as const) {
+      cleanup();
+      promStore.getState().set({ ...promOn(), "batch.stalled_s": [{ labels: {}, value: secs }] });
+      const st = style();
+      if (want) expect(st).toContain(want);
+      expect(st).not.toContain(not);
+    }
+  });
+  test("without the partitions gauge the open partitions come from the harness's snapshot", () => {
+    promStore.getState().set({ ...promOn(), "batch.partitions_open": null });
+    const node = render(<Diagram />).getByRole("region", { name: "batch queue" });
+    expect(node.textContent).toContain("open partitions0"); // runs-id-metrics.json: queue.parked 0, read as partitions_open
+  });
+  test("a batch-worker tile per instance, with its busy share and the group p99", () => {
+    const { getAllByRole } = render(<BatchTiles values={promOn()} />);
+    const tiles = getAllByRole("listitem");
+    expect(tiles).toHaveLength(1);
+    expect(tiles[0]!.textContent).toContain("10.0.0.5:9100");
+    expect(tiles[0]!.textContent).toContain("70%");
+    expect(tiles[0]!.textContent).toContain("31 ms");
+    expect(within(tiles[0]!).getByRole("meter")).toBeTruthy();
+  });
+  test("the batch workers node counts its containers and holds their tiles", () => {
+    const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
+    expect(w.getByText("batch-worker × 1")).toBeTruthy();
+    expect(w.getAllByRole("listitem")).toHaveLength(1);
   });
   test("a busy share below 0.05 is labelled idle in words", () => {
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(within(w.getByRole("group", { name: "worker 3" })).getByText("idle")).toBeTruthy();
-    expect(within(w.getByRole("group", { name: "worker 1" })).queryByText("idle")).toBeNull();
+    promStore.getState().set({ ...promOn(), "batch.busy": [{ labels: { instance: "10.0.0.5:9100" }, value: 0.01 }] });
+    const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
+    expect(within(w.getByRole("listitem")).getByText("idle")).toBeTruthy();
   });
   test("every edge svg is aria-hidden", () => {
     const { container } = render(<Diagram />);
@@ -130,9 +159,11 @@ describe("Diagram", () => {
     const intake = within(getByRole("region", { name: "intake API" }));
     expect(intake.getByText("metrics off")).toBeTruthy();
     expect(intake.getAllByText("—").length).toBeGreaterThan(0);
-    const queue = within(getByRole("region", { name: "pgmq queue" }));
+    const queue = within(getByRole("region", { name: "batch queue" }));
+    // the harness's own figures stay: the queue's messages and (no gauge) the snapshot's open partitions
     expect(queue.getByText("118")).toBeTruthy();
-    expect(queue.queryByText("metrics off")).toBeNull();
+    expect(queue.getByText("open partitions").nextElementSibling!.textContent).toBe("0");
+    expect(queue.getByText("lines/s").nextElementSibling!.textContent).toBe("—");
     expect(within(getByRole("region", { name: "archiver" })).getByText("9")).toBeTruthy();
     expect(within(getByRole("region", { name: "GL" })).getByText("17")).toBeTruthy();
     expect(within(getByRole("region", { name: "read store" })).getByText("42")).toBeTruthy();
@@ -144,15 +175,18 @@ describe("Diagram", () => {
     expect(driver.getByText("841")).toBeTruthy();
     expect(driver.getByText("14.2 ms")).toBeTruthy();
   });
-  test("with metrics off the workers node reads x dash, not x 0", () => {
+  test("with metrics off the batch workers node reads x dash, not x 0", () => {
     promStore.getState().set(promOff());
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("intake workers × —")).toBeTruthy();
-    expect(w.queryByText("intake workers × 0")).toBeNull();
+    const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
+    expect(w.getByText("batch-worker × —")).toBeTruthy();
+    expect(w.queryByText("batch-worker × 0")).toBeNull();
   });
-  test("with metrics on the workers node counts the workers", () => {
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("intake workers × 4")).toBeTruthy();
+  test("the workers' edges run at the batch lines per second", () => {
+    const { container } = render(<Diagram />);
+    for (const d of ["M650 90 L690 90", "M970 110 L1010 110"]) {
+      const edge = container.querySelector<SVGPathElement>(`path.flow[d="${d}"]`)!;
+      expect(edge.style.animationDuration).toBe(`${edgeState(942).durationS.toFixed(2)}s`);
+    }
   });
   test("an animated edge carries the animationDuration of edgeState for its rate", async () => {
     const snap = await baseSnapshot();
@@ -212,9 +246,13 @@ describe("Diagram", () => {
   });
   test("a snapshot before the first sample: no 'null' text, the queue and lags show dashes", async () => {
     runStore.setState({ snapshots: [await fixture<Snapshot>("runs-id-metrics-early.json")] });
+    // messages and open partitions from the early snapshot (null), the gauge off
+    promStore.getState().set({ ...promOn(), "batch.partitions_open": null });
     const { container, getByRole } = render(<Diagram />);
     expect(container.textContent).not.toContain("null");
-    expect(within(getByRole("region", { name: "pgmq queue" })).getAllByText("—").length).toBe(2);
+    const queue = within(getByRole("region", { name: "batch queue" }));
+    expect(queue.getByText("messages").nextElementSibling!.textContent).toBe("—");
+    expect(queue.getByText("open partitions").nextElementSibling!.textContent).toBe("—");
     expect(within(getByRole("region", { name: "GL" })).getAllByText("—").length).toBeGreaterThan(0);
   });
   test("day rolls show rolls/s by catch_up and command", () => {
@@ -224,85 +262,39 @@ describe("Diagram", () => {
   });
 });
 
-describe("Diagram on a mechanism with no workers (sync-posting A)", () => {
-  test("no worker series: the panel says so, not an empty block", () => {
-    const p = promOn();
-    for (const k of ["workers.commands_per_s", "workers.busy", "workers.p99_s"] as const) p[k] = [];
-    promStore.getState().set(p);
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("no workers on this mechanism")).toBeTruthy();
-    expect(w.queryAllByRole("group", { name: /worker/ })).toHaveLength(0);
+describe("Diagram before any batch (the online path only)", () => {
+  test("no batch-worker series: the panel says so, not an empty block", () => {
+    promStore.getState().set({ ...promOn(), "batch.busy": [] });
+    const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
+    expect(w.getByText("no batch-worker samples yet")).toBeTruthy();
+    expect(w.queryAllByRole("listitem")).toHaveLength(0);
   });
 });
 
-describe("Diagram with several worker containers (plan 11)", () => {
-  const ips = (n: number) => Array.from({ length: n }, (_, i) => `172.18.0.${20 - 2 * i}:9100`); // listed highest first
-  test("2 containers × 4 workers: tiles grouped by instance, in address order, values per (instance, worker)", () => {
-    promStore.getState().set(promContainers(["172.18.0.12:9100", "172.18.0.9:9100"], 4));
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("intake workers × 8")).toBeTruthy();
-    const groups = w.getAllByRole("group", { name: /^container \d+$/ });
-    expect(groups.map((g) => g.getAttribute("aria-label"))).toEqual(["container 1", "container 2"]);
-    expect(groups.map((g) => g.getAttribute("title"))).toEqual(["172.18.0.9:9100", "172.18.0.12:9100"]);
-    // 172.18.0.12 is the first instance of the fixture (index 0): 101..104/s; 172.18.0.9 is 201..204/s
-    const c1 = within(groups[0]!), c2 = within(groups[1]!);
-    for (const n of [1, 2, 3, 4]) {
-      expect(within(c1.getByRole("group", { name: `container 1 worker ${n}` })).getByText(`${200 + n}/s`)).toBeTruthy();
-      expect(within(c2.getByRole("group", { name: `container 2 worker ${n}` })).getByText(`${100 + n}/s`)).toBeTruthy();
-      expect(within(c2.getByRole("group", { name: `container 2 worker ${n}` })).getByText(`p99 ${10 + n} ms`)).toBeTruthy();
-    }
-    expect(w.getAllByRole("meter")).toHaveLength(8);
+describe("Diagram with several batch-worker containers", () => {
+  test("one tile per instance, in address order, each with its own busy share", () => {
+    promStore.getState().set(promContainers(["172.18.0.12:9100", "172.18.0.9:9100"]));
+    const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
+    expect(w.getByText("batch-worker × 2")).toBeTruthy();
+    const tiles = w.getAllByRole("listitem");
+    expect(tiles.map((t) => t.getAttribute("aria-label"))).toEqual(["batch-worker 172.18.0.9:9100", "batch-worker 172.18.0.12:9100"]);
+    expect(tiles[0]!.textContent).toContain("60%"); // 172.18.0.9 is the fixture's second instance: 0.6
+    expect(tiles[1]!.textContent).toContain("50%");
+    expect(w.getAllByRole("meter")).toHaveLength(2);
   });
-  test("tiles and busy meters name their container when there are several", () => {
-    promStore.getState().set(promContainers(["172.18.0.12:9100", "172.18.0.9:9100"], 2));
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByRole("group", { name: "container 2 worker 1" })).toBeTruthy();
-    expect(w.getByRole("meter", { name: "container 2 worker 1 busy share" })).toBeTruthy();
-    expect(w.queryByRole("group", { name: "worker 1" })).toBeNull();
+  test("batchInstances reads the busy query's instances in address order", () => {
+    expect(batchInstances(promContainers(["10.0.0.20:9100", "10.0.0.3:9100"]))).toEqual(["10.0.0.3:9100", "10.0.0.20:9100"]);
+    expect(batchInstances(promOff())).toEqual([]);
   });
-  test("an instance only in the 30 s p99 query (a dead container) makes no group and is not counted", () => {
-    const p = promContainers(["172.18.0.9:9100"], 2);
-    p["workers.p99_s"] = [...p["workers.p99_s"]!, ...[1, 2].map((n) => ({ labels: { instance: "172.18.0.50:9100", worker: String(n) }, value: 0.01 }))];
-    promStore.getState().set(p);
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("intake workers × 2")).toBeTruthy();
-    expect(w.queryByRole("group", { name: /^container/ })).toBeNull();
-    expect(w.getAllByRole("group", { name: /^worker \d+$/ })).toHaveLength(2);
+  test("8 containers render within the diagram's width, and the node holds its rows of tiles", () => {
+    const ips = Array.from({ length: 8 }, (_, i) => `172.18.0.${20 - 2 * i}:9100`);
+    promStore.getState().set(promContainers(ips));
+    const { getByRole } = render(<Diagram />);
+    const node = getByRole("region", { name: "batch workers" });
+    expect(within(node).getAllByRole("listitem")).toHaveLength(8);
+    expect(parseFloat(node.style.left) + parseFloat(node.style.width)).toBeLessThanOrEqual(1240);
+    expect(parseFloat(node.style.height)).toBeGreaterThanOrEqual(2 * 80); // two rows of four
   });
-  test("one instance shows no container heading, as before", () => {
-    promStore.getState().set(promContainers(["ledger:9100"], 4));
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.queryByRole("group", { name: /^container/ })).toBeNull();
-    expect(w.getAllByRole("group", { name: /^worker \d+$/ })).toHaveLength(4);
-  });
-  test("more than 16 workers in all use compact tiles: commands/s and a busy bar only", () => {
-    promStore.getState().set(promContainers(ips(2), 9));
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    const tiles = w.getAllByRole("group", { name: /^container \d+ worker \d+$/ });
-    expect(tiles).toHaveLength(18);
-    for (const t of tiles) {
-      expect(within(t).queryByText(/^p99/)).toBeNull();
-      expect(within(t).getAllByText(/^\d+$/)).toHaveLength(1); // commands/s, the number alone
-      expect(within(t).getByRole("meter")).toBeTruthy();
-    }
-  });
-  for (const [containers, per] of [[8, 16], [4, 32], [2, 64]] as const) {
-    test(`${containers} containers × ${per} workers (128) render within the diagram's width and one screen more of height`, () => {
-      promStore.getState().set(promContainers(ips(containers), per));
-      const { container, getByRole } = render(<Diagram />);
-      const node = getByRole("region", { name: "intake workers" });
-      expect(within(node).getByText("intake workers × 128")).toBeTruthy();
-      expect(within(node).getAllByRole("group", { name: /^container \d+ worker \d+$/ })).toHaveLength(128);
-      expect(within(node).getAllByRole("group", { name: /^container \d+$/ })).toHaveLength(containers);
-      expect(parseFloat(node.style.left) + parseFloat(node.style.width)).toBeLessThanOrEqual(1240);
-      for (const grid of node.querySelectorAll<HTMLElement>(".workers")) expect(grid.className).toContain("compact");
-      const h = parseFloat((container.querySelector(".diagram") as HTMLElement).style.height);
-      expect(h).toBeLessThanOrEqual(1490); // 876 with four workers (the recon node holds 8 rows); at most about one screen more
-      // the node is tall enough for its rows of compact tiles
-      const rows = Math.ceil(per / 8) * containers;
-      expect(parseFloat(node.style.height)).toBeGreaterThanOrEqual(rows * 32);
-    });
-  }
 });
 
 describe("Kpis", () => {
@@ -389,7 +381,7 @@ describe("chartData", () => {
   const iso = (t: number) => new Date(t * 1000 + 418).toISOString();
   const snapAt = async (t: number, depth: number | null, series: Array<[number, number]>): Promise<Snapshot> => {
     const b = await baseSnapshot();
-    return { ...b, at: iso(t), throughput: { ...b.throughput, decided_per_s: series, published_per_s: series }, queue: { depth, parked: 0 } };
+    return { ...b, at: iso(t), throughput: { ...b.throughput, decided_per_s: series, published_per_s: series }, queue: { depth, partitions_open: 0 } };
   };
   test("decided/s is the newest series without its 2 partial buckets; published/s at the same seconds", async () => {
     const [xs, dec, pub] = chartData([await snapAt(105, 1, [[100, 5], [101, 6], [102, 7], [103, 8], [104, 9], [105, 0]])]);
@@ -445,8 +437,8 @@ describe("RecentChart", () => {
     const at = (t: number) => new Date(t * 1000).toISOString();
     const tp = { ...base.throughput, decided_per_s: series, published_per_s: series };
     runStore.setState({ snapshots: [
-      { ...base, at: at(1100), throughput: tp, queue: { depth: 7, parked: 0 } },
-      { ...base, at: at(1297), throughput: tp, queue: { depth: 608, parked: 0 } },
+      { ...base, at: at(1100), throughput: tp, queue: { depth: 7, partitions_open: 0 } },
+      { ...base, at: at(1297), throughput: tp, queue: { depth: 608, partitions_open: 0 } },
     ] });
     const { getByLabelText } = render(<RecentChart />);
     const [xs, dec, pub, depth] = uplotCalls[0]!.data as number[][];
@@ -534,19 +526,5 @@ describe("live wiring", () => {
     await new Promise((r) => setTimeout(r, 20));
     stop(); a.mockRestore(); b.mockRestore();
     expect(runStore.getState().status?.state).toBe("draining");
-  });
-});
-
-describe("worker samples without instance (a recording made before plan 11)", () => {
-  test("belong to the one instance the other worker queries carry: one tile per worker, values joined", () => {
-    const v = promContainers(["ledger:9100"], 4);
-    v["workers.commands_per_s"] = [1, 2, 3, 4].map((n) => ({ labels: { worker: String(n) }, value: 300 + n }));
-    promStore.getState().set(v);
-    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
-    expect(w.getByText("intake workers × 4")).toBeTruthy();
-    const tiles = w.getAllByRole("group");
-    expect(tiles).toHaveLength(4);
-    expect(within(w.getByRole("group", { name: "worker 2" })).getByText("302/s")).toBeTruthy();
-    expect(within(w.getByRole("group", { name: "worker 2" })).getByRole("meter")).toBeTruthy();
   });
 });

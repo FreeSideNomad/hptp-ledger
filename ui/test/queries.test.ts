@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { QUERIES, poll, buildQuery } from "../src/prom/queries";
+import { QUERIES, poll, buildQuery, keyOf } from "../src/prom/queries";
 
 let stub: ReturnType<typeof Bun.serve> | undefined;
 afterEach(() => { stub?.stop(true); stub = undefined; });
@@ -12,7 +12,9 @@ describe("queries", () => {
   test("every query is keyed by node and field and uses the spec's metric names", () => {
     const text = QUERIES.map((q) => buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })).join("\n");
     for (const m of [
-      "hptp_worker_commands_total", "hptp_worker_handle_seconds_bucket",
+      "hptp_batch_lines_total", "hptp_batch_failed_lines_total", "hptp_batch_lock_retries_total",
+      "hptp_batch_pass_restarts_total", "hptp_batch_group_seconds_bucket", "hptp_batch_group_seconds_sum", "hptp_batches",
+      "hptp_batch_partitions_open", "hptp_batch_partitions_parked", "hptp_batch_partition_stalled_seconds",
       "hptp_intake_requests_total", "hptp_rolls_total", "kafka_topic_partition_current_offset",
       "pg_stat_user_tables_n_live_tup", "pg_stat_database_xact_commit",
       // postgres_exporter v0.21.1 names the collector replication_slots (plural)
@@ -39,14 +41,35 @@ describe("queries", () => {
     expect(q("postgres.commits_per_s")).toBe('rate(pg_stat_database_xact_commit{datname="ledger"}[10s])');
     expect(q("debezium.events_per_s")).toBe("rate(debezium_metrics_TotalNumberOfEventsSeen[10s])");
   });
-  test("the worker queries keep instance: worker labels repeat in every worker container", () => {
+  test("the batch queries: rates by status, reason and instance; restarts over the run; gauges by max", () => {
     const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
     const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);
-    expect(q("workers.commands_per_s")).toBe("sum by (instance, worker) (rate(hptp_worker_commands_total[10s]))");
-    expect(q("workers.busy")).toBe("rate(hptp_worker_handle_seconds_sum[10s])");
-    expect(q("workers.p99_s")).toBe("histogram_quantile(0.99, sum by (instance, worker, le) (rate(hptp_worker_handle_seconds_bucket[30s])))");
+    expect(q("batch.failed_per_s")).toBe("sum by (reason) (rate(hptp_batch_failed_lines_total[10s]))");
+    expect(q("batch.lock_retries_per_s")).toBe("sum(rate(hptp_batch_lock_retries_total[10s]))");
+    expect(q("batch.pass_restarts")).toBe("sum by (cause) (increase(hptp_batch_pass_restarts_total[60s]))");
+    expect(q("batch.group_p99_s")).toBe("histogram_quantile(0.99, sum by (le) (rate(hptp_batch_group_seconds_bucket[30s])))");
+    expect(q("batch.batches")).toBe("max by (state) (hptp_batches)");
+    expect(q("batch.partitions_open")).toBe("max(hptp_batch_partitions_open)");
+    expect(q("batch.partitions_parked")).toBe("max(hptp_batch_partitions_parked)");
+    expect(q("batch.stalled_s")).toBe("max(hptp_batch_partition_stalled_seconds)");
+    expect(q("batch.busy")).toBe("sum by (instance) (rate(hptp_batch_group_seconds_sum[10s]))");
     expect(q("intake.by_status")).toBe("sum by (status) (rate(hptp_intake_requests_total[10s]))");
     expect(q("rolls.by")).toBe("sum by (by) (rate(hptp_rolls_total[10s]))");
+  });
+  test("the batch queries replace the worker queries", () => {
+    const keys = QUERIES.map(keyOf);
+    for (const k of ["batch.lines_per_s", "batch.failed_per_s", "batch.lock_retries_per_s", "batch.pass_restarts",
+                     "batch.group_p99_s", "batch.batches", "batch.partitions_open", "batch.partitions_parked",
+                     "batch.stalled_s", "batch.busy"])
+      expect(keys).toContain(k);
+    for (const k of ["workers.commands_per_s", "workers.busy", "workers.p99_s", "stages.worker", "stages.worker_p99", "stages.worker_count"])
+      expect(keys).not.toContain(k);
+    expect(QUERIES.find((q) => keyOf(q) === "batch.lines_per_s")!.promql(60))
+      .toBe("sum by (status) (rate(hptp_batch_lines_total[10s]))");
+    // no query reads the per-command queue's worker metrics any more
+    const text = QUERIES.map((q) => q.promql(60)).join("\n");
+    expect(text).not.toContain("hptp_worker_commands_total");
+    expect(text).not.toContain("hptp_worker_handle_seconds");
   });
   test("increase() uses the run's duration in seconds, from its start time", () => {
     const q = QUERIES.find((x) => `${x.node}.${x.field}` === "archiver.objects")!;

@@ -4,7 +4,7 @@ import { useRun } from "../../store/run";
 import { answered, decidedSeries, type Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
-import { TILE_GRID, WorkerTiles, tilesHeight, workerCount, workerGroups } from "./WorkerTiles";
+import { BatchTiles, TILE_GRID, batchInstances, tilesHeight } from "./BatchTiles";
 import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, recentRate, sum, where, type Samples } from "./format";
 
 const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
@@ -31,9 +31,9 @@ export function Diagram() {
   const v = useProm((s) => s.values);
   const snap: Snapshot | undefined = useRun((s) => s.snapshots.at(-1));
 
-  // workers are (instance, worker) pairs: each worker container labels its workers 1..W
-  const groups = workerGroups(v);
-  const dy = tilesHeight(groups) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
+  // one tile per batch-worker container (an `instance` of batch.busy)
+  const instances = batchInstances(v);
+  const dy = tilesHeight(instances.length) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
   const consY = 500 + dy, storeY = consY + RECON_H + 40;
   const H = storeY + storeH(4) + 20;
 
@@ -42,7 +42,8 @@ export function Diagram() {
   const status = v["intake.by_status"];
   // A decides each command in the request: its answers are 200 (accepted), 201 (opened), 422 (rejected)
   const decided = status ? DECIDED.reduce((a, c) => a + (where(status, "status", c) ?? 0), 0) : null;
-  const workerRate = sum(v["workers.commands_per_s"]);
+  // lines decided per second by the batch workers, every status
+  const workerRate = sum(v["batch.lines_per_s"]);
   const rolls = sum(v["rolls.by"]);
   // events/s into the topic: Prometheus when it answers, the harness's published/s otherwise
   const kafkaIn = sum(v["kafka.in_per_s"]) ?? publishedRate;
@@ -84,6 +85,12 @@ export function Diagram() {
   const discrepancies = sum(q("recon.discrepancies"));
   const byRoll = (by: string) => fmtRate(where(v["rolls.by"], "by", by));
   const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
+  const parked = sum(q("batch.partitions_parked"));
+  const stalled = sum(q("batch.stalled_s"));
+  // the gauge when Prometheus answers; the harness's own sample of the database otherwise
+  const open = sum(q("batch.partitions_open")) ?? snap?.queue.partitions_open ?? null;
+  const BATCH_KEYS = ["batch.lines_per_s", "batch.lock_retries_per_s", "batch.pass_restarts", "batch.batches",
+    "batch.partitions_open", "batch.partitions_parked", "batch.stalled_s"];
   const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
 
   return (
@@ -112,15 +119,23 @@ export function Diagram() {
           <Row k="5xx/s" v={serverErr === null ? DASH : fmtRate(serverErr)} />
         </Node>
 
-        <Node name="pgmq queue" title="pgmq queue" sub="ledger_commands" color={(snap?.queue.depth ?? 0) > 2000 ? T.magenta : (snap?.queue.depth ?? 0) > 300 ? T.amber : T.cyan} glow box={{ x: 460, y: 20, w: 190, h: 140 }}>
-          <Row k="depth" v={snap ? fmt(snap.queue.depth) : DASH} bold />
-          <Row k="parked (TSQ)" v={snap ? fmt(snap.queue.parked) : DASH} />
+        <Node name="batch queue" title="batch queue" sub="batch" color={(open ?? 0) > 2000 ? T.magenta : (open ?? 0) > 300 ? T.amber : T.cyan} glow
+          box={{ x: 460, y: 20, w: 190, h: storeH(8) }} off={off(...BATCH_KEYS)}>
+          <Row k="messages" v={snap ? fmt(snap.queue.depth) : DASH} />
+          <Row k="queued batches" v={fmt(where(q("batch.batches"), "state", "queued"))} />
+          <Row k="open partitions" v={fmt(open)} bold />
+          {/* each parked partition waits for an operator's resume */}
+          <Row k="parked partitions" v={fmt(parked)} color={parked !== null && parked > 0 ? T.magenta : undefined} bold={parked !== null && parked > 0} />
+          <Row k="lines/s" v={fmtRate(workerRate)} />
+          <Row k="lock retries/s" v={val("batch.lock_retries_per_s", fmtRate)} />
+          <Row k="pass restarts" v={val("batch.pass_restarts", fmt)} />
+          <Row k="stalled s" v={fmt(stalled)} color={stalled !== null && stalled > 300 ? T.magenta : stalled !== null && stalled > 60 ? T.amber : undefined} />
         </Node>
 
-        <Node name="intake workers" title={`intake workers × ${off("workers.commands_per_s", "workers.busy", "workers.p99_s") ? DASH : workerCount(groups)}`}
-          sub="reliable-command · one PG connection each" color={T.cyan} glow box={wkBox}
-          off={off("workers.commands_per_s", "workers.busy", "workers.p99_s")}>
-          <WorkerTiles values={v} />
+        <Node name="batch workers" title={`batch-worker × ${off("batch.busy") ? DASH : instances.length}`}
+          sub="BATCH_WORKERS each · a lease per partition" color={T.cyan} glow box={wkBox}
+          off={off("batch.busy", "batch.group_p99_s")}>
+          <BatchTiles values={v} />
         </Node>
 
         <Node name="day rolls" title="day rolls" sub="ledger::dayend::book" color={T.lime} box={sweepBox} off={off("rolls.by")}>

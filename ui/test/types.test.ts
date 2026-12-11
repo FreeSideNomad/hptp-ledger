@@ -119,6 +119,24 @@ describe("guards reject a field removed or of the wrong type", () => {
 });
 
 describe("the harness's real wire shapes", () => {
+  test("a snapshot's queue: partitions_open, or the old name parked, both read as partitions_open", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    const old = clone(r.snapshot), now = clone(r.snapshot);
+    old.queue = { depth: 3, parked: 1 };
+    now.queue = { depth: 3, partitions_open: 1 };
+    for (const s of [old, now]) {
+      expect(t.isSnapshot(s)).toBe(true);
+      expect(s.queue.partitions_open).toBe(1);
+      expect(s.queue.depth).toBe(3);
+    }
+    const r2 = clone(r);
+    r2.snapshot.queue = { depth: 3, parked: 1 };
+    expect(t.isResults(r2)).toBe(true);
+    expect(t.isSnapshot(r2.snapshot) && r2.snapshot.queue.partitions_open).toBe(1);
+    for (const bad of [{ depth: 3 }, { depth: 3, partitions_open: "1" }, { depth: 3, parked: "1" }, { partitions_open: 1 }]) {
+      expect([bad, t.isSnapshot({ ...clone(r.snapshot), queue: bad })]).toEqual([bad, false]);
+    }
+  });
   test("a finding's transit and account are numbers (Rust i32 and i64), and a string is rejected", () => {
     expect(t.isFinding({ check: "V3", transit: 1, account: 7, day: "2026-01-02", detail: "d", expected: false })).toBe(true);
     expect(t.isFinding({ check: "V3", transit: "T1", detail: "d", expected: false })).toBe(false);

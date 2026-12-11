@@ -1,5 +1,5 @@
 import { QUERIES, keyOf, type PollResult, type Sample } from "../src/prom/queries";
-import type { Snapshot, Status } from "../src/api/types";
+import { isSnapshot, type Snapshot, type Status } from "../src/api/types";
 import { fixture } from "./fixtures";
 
 /**
@@ -9,6 +9,8 @@ import { fixture } from "./fixtures";
  */
 export const baseSnapshot = async (): Promise<Snapshot> => {
   const b = await fixture<Snapshot>("runs-id-metrics.json");
+  // the recording has the old `queue.parked`: the guard reads it as `partitions_open`, as the client does
+  if (!isSnapshot(b)) throw new Error("runs-id-metrics.json is not a snapshot");
   const t0 = 1796811705;
   const series = (v: number): Array<[number, number]> => Array.from({ length: 8 }, (_, i) => [t0 + i, i < 6 ? v : 0]);
   return { ...b, throughput: { ...b.throughput, published_per_s: series(830), accepted_per_s: series(841) } };
@@ -20,13 +22,20 @@ const s = (value: number, labels: Record<string, string> = {}): Sample => ({ lab
 /** Every query key null: Prometheus unreachable or the metrics profile off. */
 export const promOff = (): PollResult => Object.fromEntries(QUERIES.map((q) => [keyOf(q), null]));
 
-/** A plausible answer for every key, four workers; worker 3 is nearly idle. */
+/** A plausible answer for every key; one batch-worker container, 70% busy. */
 export const promOn = (): PollResult => ({
   ...promOff(),
   "intake.by_status": [s(780, { status: "200" }), s(20, { status: "201" }), s(30, { status: "422" }), s(1.5, { status: "400" }), s(0.5, { status: "409" }), s(0.25, { status: "500" })],
-  "workers.commands_per_s": [1, 2, 3, 4].map((n) => s(200 + n, { worker: String(n) })),
-  "workers.busy": [s(0.8, { worker: "1" }), s(0.6, { worker: "2" }), s(0.03, { worker: "3" }), s(0.5, { worker: "4" })],
-  "workers.p99_s": [1, 2, 3, 4].map((n) => s(0.004 * n, { worker: String(n) })),
+  "batch.lines_per_s": [s(900, { status: "accepted" }), s(40, { status: "rejected" }), s(2, { status: "failed" })],
+  "batch.failed_per_s": [s(2, { reason: "lock_contention" })],
+  "batch.lock_retries_per_s": [s(5, {})],
+  "batch.pass_restarts": [s(1, { cause: "global" })],
+  "batch.group_p99_s": [s(0.031, {})],
+  "batch.batches": [s(1, { state: "queued" }), s(3, { state: "finished" })],
+  "batch.partitions_open": [s(17, {})],
+  "batch.partitions_parked": [s(1, {})],
+  "batch.stalled_s": [s(0, {})],
+  "batch.busy": [s(0.7, { instance: "10.0.0.5:9100" })],
   "rolls.by": [s(0.2, { by: "catch_up" }), s(1.5, { by: "command" })],
   "postgres.commits_per_s": [s(1700)],
   "postgres.live_rows": [s(1000, { relname: "account" }), s(52000, { relname: "ledger_entry" }), s(26000, { relname: "command_outcome" })],
@@ -50,11 +59,6 @@ export const promOn = (): PollResult => ({
   // stage seconds per second over the last 30 s, and p99 in seconds
   "stages.api": [s(40, { stage: "request" }), s(8, { stage: "prepare" }), s(12, { stage: "execute" }), s(10, { stage: "send" })],
   "stages.api_p99": [s(0.5, { stage: "request" }), s(0.02, { stage: "prepare" }), s(0.03, { stage: "execute" }), s(0.04, { stage: "send" })],
-  "stages.worker_count": [s(4, { instance: "10.0.0.5:9100" })],
-  "stages.worker": [
-    ["read", 0.4], ["handle", 2.0], ["ack", 0.2], ["tsq_unread", 0], ["read_empty", 0.1], ["idle", 0.3], ["reconnect", 0],
-  ].map(([stage, n]) => s(n as number * 4 / 3, { instance: "10.0.0.5:9100", stage: stage as string })),
-  "stages.worker_p99": [s(0.01, { instance: "10.0.0.5:9100", stage: "read" }), s(0.2, { instance: "10.0.0.5:9100", stage: "handle" })],
   "stages.worker_inner": [
     s(0.4, { instance: "10.0.0.5:9100", stage: "begin" }), s(0.8, { instance: "10.0.0.5:9100", stage: "lock_account" }),
     s(0.4, { instance: "10.0.0.5:9100", stage: "commit" }),
@@ -70,14 +74,8 @@ export const promOn = (): PollResult => ({
   "consume.archiver": [s(410)], "consume.gl": [s(820)], "consume.readstore": [s(1234)],
 });
 
-/** promOn with its worker queries as `perContainer` workers (labelled 1..n) in each of `instances`. */
-export const promContainers = (instances: string[], perContainer: number): PollResult => {
-  const each = (f: (i: number, n: number) => number) => instances.flatMap((instance, i) =>
-    Array.from({ length: perContainer }, (_, w) => s(f(i, w + 1), { instance, job: "ledger", worker: String(w + 1) })));
-  return {
-    ...promOn(),
-    "workers.commands_per_s": each((i, n) => 100 * (i + 1) + n),
-    "workers.busy": each(() => 0.5),
-    "workers.p99_s": each((i, n) => 0.001 * (10 * (i + 1) + n)),
-  };
-};
+/** promOn with one batch-worker container per instance, busy 0.5 + 0.1 × its index. */
+export const promContainers = (instances: string[]): PollResult => ({
+  ...promOn(),
+  "batch.busy": instances.map((instance, i) => s(0.5 + 0.1 * i, { instance, job: "ledger" })),
+});

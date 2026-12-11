@@ -42,7 +42,7 @@ describe("StartForm start", () => {
   test("Start sends the chosen profile and the overrides that were set, and follows the run", async () => {
     const r = await mount();
     fireEvent.click(r.getByRole("button", { name: "throughput" }));
-    fireEvent.click(within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "8" }));
+    fireEvent.click(within(r.getByRole("group", { name: "batch workers" })).getByRole("button", { name: "8" }));
     fireEvent.click(within(r.getByRole("group", { name: "accounts" })).getByRole("button", { name: "10k" }));
     fireEvent.click(within(r.getByRole("group", { name: "commands per account per day" })).getByRole("button", { name: "20" }));
     fireEvent.click(r.getByRole("button", { name: "open loop" }));
@@ -70,7 +70,7 @@ describe("StartForm start", () => {
   });
   test("clicking a chosen pill again unsets it", async () => {
     const r = await mount();
-    const w = within(r.getByRole("group", { name: "workers" }));
+    const w = within(r.getByRole("group", { name: "batch workers" }));
     fireEvent.click(w.getByRole("button", { name: "4" }));
     expect(w.getByRole("button", { name: "4" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(w.getByRole("button", { name: "4" }));
@@ -81,7 +81,7 @@ describe("StartForm start", () => {
   test("the profile's accounts show on the accounts row, the rest say profile", async () => {
     const r = await mount();
     expect(within(r.getByRole("group", { name: "accounts" })).getByText(/profile: 200/)).toBeTruthy();
-    expect(within(r.getByRole("group", { name: "workers" })).getByText(/profile/)).toBeTruthy();
+    expect(within(r.getByRole("group", { name: "batch workers" })).getByText(/profile/)).toBeTruthy();
   });
 });
 
@@ -90,37 +90,37 @@ describe("StartForm worker containers (plan 11)", () => {
     fireEvent.click(within(r.getByRole("group", { name: group })).getByRole("button", { name }));
   test("the deployed stack offers 1, 2, 4 and 8 worker containers, and Start sends the one picked", async () => {
     const r = await mount();
-    const g = within(await r.findByRole("group", { name: "worker containers" }));
+    const g = within(await r.findByRole("group", { name: "batch-worker containers" }));
     expect(g.getAllByRole("button").map((b) => b.textContent)).toEqual(["1", "2", "4", "8"]);
-    pick(r, "workers", "16");
-    pick(r, "worker containers", "8");
+    pick(r, "batch workers", "16");
+    pick(r, "batch-worker containers", "8");
     expect(r.queryByText(/above 128/)).toBeNull();
     fireEvent.click(r.getByRole("button", { name: /start run/i }));
     await waitFor(() => expect(api.start).toHaveBeenCalled());
     expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, { workers: 16, worker_containers: 8 }]);
   });
-  test("with none picked, the deployed stack's default of 8 worker containers is shown", async () => {
+  test("with none picked, the deployed stack's default of 1 batch-worker container is shown", async () => {
     const r = await mount();
-    const g = await r.findByRole("group", { name: "worker containers" });
-    expect(g.querySelector(".lbl .hint")?.textContent).toBe("8");
+    const g = await r.findByRole("group", { name: "batch-worker containers" });
+    expect(g.querySelector(".lbl .hint")?.textContent).toBe("1");
   });
   test("the local stack does not offer worker containers", async () => {
     stackAns = { ...stackAns, stack: "local" };
     const r = await mount();
     await r.findByText(/local stack/);
-    expect(r.queryByRole("group", { name: "worker containers" })).toBeNull();
+    expect(r.queryByRole("group", { name: "batch-worker containers" })).toBeNull();
   });
   test("workers × worker containers above 128 is refused with the reason; 128 and below pass", () => {
     expect(workersTotalError(16, 8)).toBeNull();
     expect(workersTotalError(32, 4)).toBeNull();
-    expect(workersTotalError(32, 8)).toBe("workers 32 × worker containers 8 = 256 is above 128");
-    expect(workersTotalError(64, 4)).toBe("workers 64 × worker containers 4 = 256 is above 128");
+    expect(workersTotalError(32, 8)).toBe("batch workers 32 × batch-worker containers 8 = 256 is above 128");
+    expect(workersTotalError(64, 4)).toBe("batch workers 64 × batch-worker containers 4 = 256 is above 128");
     expect(workersTotalError(null, 8)).toBeNull();
   });
   test("with workers left to the stack's default the panel does not refuse", async () => {
     const r = await mount();
-    await r.findByRole("group", { name: "worker containers" });
-    pick(r, "worker containers", "8");
+    await r.findByRole("group", { name: "batch-worker containers" });
+    pick(r, "batch-worker containers", "8");
     expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
@@ -214,7 +214,7 @@ describe("StartForm during a run", () => {
     act(() => runningNow());
     expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(true);
     expect(r.queryByRole("button", { name: /stop/i })).toBeNull();
-    for (const b of within(r.getByRole("group", { name: "workers" })).getAllByRole("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
+    for (const b of within(r.getByRole("group", { name: "batch workers" })).getAllByRole("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
     expect((r.getByRole("button", { name: "smoke" }) as HTMLButtonElement).disabled).toBe(true);
     expect((r.getByLabelText("seed") as HTMLInputElement).disabled).toBe(true);
   });
@@ -231,7 +231,7 @@ describe("StartForm during a run", () => {
     act(() => runningNow());
     act(() => store.setState({ status: { ...status, state: "passed", ended_at: "2026-01-01T00:05:00Z" } }));
     expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
-    expect((within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "4" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((within(r.getByRole("group", { name: "batch workers" })).getByRole("button", { name: "4" }) as HTMLButtonElement).disabled).toBe(false);
   });
   test("Reset is disabled while a run is not ended, enabled after", async () => {
     stackAns = { stack: "deployed", fresh: false, reasons: ["ledger_entry has 3 rows"], reset: null, current_run: null };
@@ -317,7 +317,7 @@ describe("StartForm fallback (GET /stack answers 404)", () => {
   test("the pills are read-only values with the ask-1 note, and the compose command shows", async () => {
     const r = await mount();
     await r.findByText(/overrides need plan 10 ask 1/);
-    expect(r.queryByRole("group", { name: "workers" })).toBeNull();
+    expect(r.queryByRole("group", { name: "batch workers" })).toBeNull();
     expect(r.getByText(/200/)).toBeTruthy();
     expect(r.getByText(/docker compose -f deploy\/stack\/compose\.yaml down -v && .*up -d/)).toBeTruthy();
     expect(r.queryByRole("button", { name: /reset stack/i })).toBeNull();
@@ -334,7 +334,7 @@ describe("StartForm fallback (GET /stack answers 404)", () => {
     const r = await mount();
     await waitFor(() => expect(api.stack).toHaveBeenCalled());
     expect(r.queryByText(/overrides need plan 10 ask 1/)).toBeNull();
-    expect(r.getByRole("group", { name: "workers" })).toBeTruthy();
+    expect(r.getByRole("group", { name: "batch workers" })).toBeTruthy();
   });
 });
 

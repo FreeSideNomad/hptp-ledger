@@ -105,7 +105,9 @@ export interface Snapshot {
   };
   /** `accept` is the old name of `answered` (sync-posting), still written for one release. */
   latency_ms: { accept: Percentiles; answered?: Percentiles; publish: Percentiles };
-  queue: { depth: number | null; parked: number | null }; // null until sampled
+  /** The batch queue's messages and the batch partitions still open; null until sampled.
+   *  `partitions_open` is `parked` in an older answer (harness `Queue`'s serde alias): the guard reads it so. */
+  queue: { depth: number | null; partitions_open: number | null };
   lag: { readstore: number | null; gl: number | null; archiver: number | null }; // null until sampled
   output_lag_s: { gl: number | null; recon_report: number | null; recon_checks: number | null };
   roll_s: Array<{ transit: number; day: string; seconds: number }>;
@@ -183,7 +185,7 @@ export interface StackState {
   current_run: string | null; // the run not ended, if any (3c7bfe5)
 }
 
-/** The most intake workers a run may have in all, `workers` × `worker_containers`
+/** The most batch workers a run may have in all, `workers` × `worker_containers`
  *  (control.rs `MAX_WORKERS_TOTAL`); the harness's `bad_override` is the authority. */
 export const MAX_WORKERS_TOTAL = 128;
 
@@ -301,6 +303,16 @@ export const isStatus = (v: unknown): v is Status => shapeOf({
   started_at: str, ended_at: opt(str), criteria: isCriteria,
 })(v);
 
+/** A snapshot's queue: `{depth, partitions_open}`, or `{depth, parked}` as written before batch
+ *  intake. The old name is copied to the new one in place, so a guarded snapshot always has it. */
+const isQueue = (v: unknown): boolean => {
+  if (!isRec(v) || !nullable(num)(v.depth)) return false;
+  if ("partitions_open" in v) return nullable(num)(v.partitions_open);
+  if (!("parked" in v) || !nullable(num)(v.parked)) return false;
+  v.partitions_open = v.parked;
+  return true;
+};
+
 export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
   at: str, day: nullable(str), phase: nullable(str),
   throughput: shapeOf({
@@ -308,7 +320,7 @@ export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
     by_outcome: shapeOf({ deposited: num, withdrawn: num, rejected: num }),
   }),
   latency_ms: shapeOf({ accept: isP, publish: isP }),
-  queue: shapeOf({ depth: nullable(num), parked: nullable(num) }),
+  queue: isQueue,
   lag: shapeOf({ readstore: nullable(num), gl: nullable(num), archiver: nullable(num) }),
   output_lag_s: shapeOf({ gl: nullable(num), recon_report: nullable(num), recon_checks: nullable(num) }),
   roll_s: arrOf(shapeOf({ transit: num, day: str, seconds: num })),
@@ -382,15 +394,24 @@ export interface StageRow {
   stage: string; count: number; sum_s: number; mean_s: number | null;
   p50_s: Quantile | null; p99_s: Quantile | null; share: number | null;
 }
-export interface StepStage { stage: string; share: number | null; mean_s: number | null }
-export interface DepthStep { t: number; depth: number | null; outer: StepStage[]; inner: StepStage[] }
+/** A step's mean over one queue-depth window; `share` only in reports written before batch intake. */
+export interface StepStage { stage: string; share?: number | null; mean_s: number | null }
+/** `outer` (the old worker's outer stages) only in reports written before batch intake. */
+export interface DepthStep { t: number; depth: number | null; outer?: StepStage[]; inner: StepStage[] }
+/** One per-command worker's outer stages: reports written before batch intake only. */
 export interface WorkerSplit {
   worker: string; wall_s: number; stages: StageRow[]; queue_wait: StageRow | null; unaccounted: number;
 }
+/**
+ * One process's posting steps (harness sections.rs `WorkerContainer`): `inner` (shares of their
+ * sum), `inner_s` and `postings` (lock_command's count). A report written before batch intake has
+ * no `inner_s` or `postings` and has the per-command workers' `workers`, `handle_*`,
+ * `inner_coverage` and `decode_remainder` instead: the view shows whichever it finds.
+ */
 export interface WorkerContainer {
-  instance: string; host: string | null; workers: WorkerSplit[]; inner: StageRow[];
-  handle_s: number; handle_count: number; inner_coverage: number | null; decode_remainder: number | null;
-  over_depth: DepthStep[];
+  instance: string; host: string | null; inner: StageRow[]; over_depth: DepthStep[];
+  inner_s?: number; postings?: number;
+  workers?: WorkerSplit[]; handle_s?: number; handle_count?: number; inner_coverage?: number | null; decode_remainder?: number | null;
 }
 export interface Calls { per_command: number | null; calls: number; found: Record<string, number>; missing: string[] }
 export interface WorkerRoundTrips {

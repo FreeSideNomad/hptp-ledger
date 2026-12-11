@@ -69,6 +69,8 @@ a { color: var(--cyan); }
 
 .workers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .wtile { border: 1px solid; border-radius: 6px; padding: 4px 5px; font-size: 10px; line-height: 1.35; background: var(--panel); }
+ul.btiles { list-style: none; margin: 0; padding: 0; }
+.wtile .inst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wtile .bar { height: 4px; background: var(--bar-bg); border-radius: 2px; margin-top: 3px; }
 .wtile .bar > div { height: 4px; border-radius: 2px; background: currentColor; box-shadow: 0 0 6px currentColor; }
 
@@ -132,10 +134,8 @@ a { color: var(--cyan); }
 .table-card .hi { color: var(--text-cyan); font-weight: 700; }
 .table-card input[type="checkbox"] { width: 18px; height: 18px; }
 .res-passed { color: var(--text-lime); } .res-failed { color: var(--text-magenta); } .res-stopped { color: var(--text-amber); }
-/* worker containers (plan 11): one labelled group per instance; compact tiles above 16 workers in all.
-   Row pitches match TILE_GRID and GROUP_HEAD in WorkerTiles.tsx. */
-.wgroup { margin-bottom: 2px; }
-.wgroup-h { height: 14px; font-size: 9px; line-height: 14px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; }
+/* batch-worker containers: one tile per instance; compact tiles above 16 in all.
+   Row pitches match TILE_GRID in BatchTiles.tsx. */
 .workers.compact { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 2px; }
 .wtile.compact { padding: 1px 2px; font-size: 8px; line-height: 1.2; border-radius: 4px; overflow: hidden; white-space: nowrap; }
 .wtile.compact .bar { height: 3px; margin-top: 2px; }

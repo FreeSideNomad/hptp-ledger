@@ -72,9 +72,10 @@ export interface MetricDef {
 }
 const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
 const taken = <T,>(s: { taken: T } | { off: string } | undefined): T | null => (s && "taken" in s ? s.taken : null);
-/** The mean of the workers' `read` shares of wall time (spec: the worker's `read` stage). */
+/** The mean of the workers' `read` shares of wall time (spec: the worker's `read` stage). The
+ *  per-command workers' outer stages are gone with batch intake: null for a report written since. */
 const workerReadShare = (p: ProfileReport): number | null => {
-  const shares = (taken(p.workers) ?? []).flatMap((c) => c.workers.flatMap((w) => w.stages.filter((s) => s.stage === "read" && s.share !== null).map((s) => s.share!)));
+  const shares = (taken(p.workers) ?? []).flatMap((c) => (c.workers ?? []).flatMap((w) => w.stages.filter((s) => s.stage === "read" && s.share !== null).map((s) => s.share!)));
   return shares.length ? shares.reduce((a, b) => a + b, 0) / shares.length : null;
 };
 /** The api's `prepare` time over its `request` time, all replicas. */

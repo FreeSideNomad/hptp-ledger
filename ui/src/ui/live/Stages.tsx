@@ -1,16 +1,15 @@
 import type { PollResult, Sample } from "../../prom/queries";
 import { useProm } from "../../store/prom";
 import { DASH, fmtMs } from "./format";
+import { batchInstances, compareInstances } from "./BatchTiles";
 
-// The Stages panel (profiling spec, "The UI"): for the api, each worker container and each
+// The Stages panel (profiling spec, "The UI"): for the api, each batch-worker container and each
 // stream consumer, a stacked bar of the last 30 s by stage, and the p99 of each. A bar stacks only a
 // role's top-level stages, which do not contain one another; nested stages are listed beneath.
 
 export interface Seg { stage: string; share: number; p99: number | null }
 export interface StageBar { id: string; segments: Seg[]; nested: Seg[] }
 
-/** The worker's outer stages: top level, and the worker's wall time together. */
-export const WORKER_OUTER = ["read", "handle", "ack", "tsq_unread", "read_empty", "idle", "reconnect"] as const;
 const GL = ["wait", "gather", "apply", "store", "commit", "write_days"];
 const ARCHIVER = ["batch_open", "put", "commit"];
 /** The batched read store's loop (readstore spec): `write` sums its collections. */
@@ -50,14 +49,16 @@ export function stageBars(v: PollResult): StageBar[] {
     bars.push({ id: "api", segments: [...top, rest("rest of request", 1, top, new Map())], nested: [seg("request", 1, apiP)] });
   }
 
-  const outer = grouped(v["stages.worker"], "instance"), outerP = grouped(v["stages.worker_p99"], "instance");
+  // the posting steps, per process: each step's share of their sum. Every process that posts records
+  // them; those with batch groups (batch.busy) are batch-worker containers, the rest post on the
+  // direct path (the api replicas)
   const inner = grouped(v["stages.worker_inner"], "instance"), innerP = grouped(v["stages.worker_inner_p99"], "instance");
-  const counts = new Map((v["stages.worker_count"] ?? []).map((x) => [x.labels.instance ?? "", x.value] as const));
-  for (const [instance, r] of [...outer].sort(([a], [b]) => a.localeCompare(b))) {
-    const workers = Math.max(1, counts.get(instance) ?? 1); // wall time is one second per worker per second
-    const handle = r.get("handle") ?? 0;
-    const nested = pick(inner.get(instance) ?? new Map(), innerP.get(instance) ?? new Map(), INNER_ORDER, handle > 0 ? handle : Infinity);
-    bars.push({ id: `workers ${instance}`, segments: pick(r, outerP.get(instance) ?? new Map(), WORKER_OUTER, workers), nested });
+  const batch = new Set(batchInstances(v));
+  for (const [instance, r] of [...inner].sort(([a], [b]) => compareInstances(a, b))) {
+    const total = [...r.values()].reduce((a, x) => a + x, 0);
+    if (total <= 0) continue;
+    const id = batch.has(instance) ? `batch-worker ${instance}` : `posting steps ${instance}`;
+    bars.push({ id, segments: pick(r, innerP.get(instance) ?? new Map(), INNER_ORDER, total), nested: [] });
   }
 
   const gl = one(v["stages.gl"]);

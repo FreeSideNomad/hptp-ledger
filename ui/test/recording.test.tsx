@@ -28,8 +28,10 @@ const { Findings } = await import("../src/ui/live/Findings");
 const { Compare } = await import("../src/ui/history/History");
 const { StartForm } = await import("../src/ui/control/ControlPanel");
 
-/** The profiling queries (stages, consume) postdate the recording: the UI sends them, the recording lacks them. */
-const PROFILING_NODES = ["stages", "consume"];
+/** The profiling queries (stages, consume) and the batch queries postdate the recording: the UI sends them, the recording lacks them. */
+const PROFILING_NODES = ["stages", "consume", "batch"];
+/** The per-command queue's worker queries: in the recording, no longer sent (batch intake removed the queue). */
+const REMOVED_METRICS = ["hptp_worker_commands_total", "hptp_worker_handle_seconds"];
 /** Queries added after the recording, by `node.field`: recon by query's days pending, held accounts, pass p99 and discrepancies. */
 const LATER = ["recon.days_pending", "recon.held", "recon.pass_p99", "recon.discrepancies"];
 const recorded = (key: string) => !PROFILING_NODES.includes(key.split(".")[0]!) && !LATER.includes(key);
@@ -135,8 +137,9 @@ for (const dir of recordings) describe(`recording ${dir}: structure against type
       let at = -Infinity;
       for (const r of rows) {
         if (r.event === "snapshot") {
-          expect([run, t.isSnapshot(r.data)]).toEqual([run, true]);
+          // the recorded keys, before the guard adds `queue.partitions_open` from the old `queue.parked`
           for (const k of keyPaths(r.data)) expect([k, known.has(k)]).toEqual([k, true]);
+          expect([run, t.isSnapshot(r.data)]).toEqual([run, true]);
           const ts = t.epochSeconds(r.data.at);
           expect(ts).toBeGreaterThanOrEqual(at); at = ts;
         } else expect([run, t.isStatus(r.data), r.data.run_id]).toEqual([run, true, run]);
@@ -149,7 +152,7 @@ for (const dir of recordings) describe(`recording ${dir}: structure against type
     const norm = (q: string) => q.replace(/\[\d+s\]/g, "[Ns]");
     // a recording made before plan 11 holds the worker queries without `instance` (replay falls back to them)
     // the profiling queries (stages, consume) postdate this recording: sent by the UI, not recorded
-    const rec = new Set(P.map((r) => norm(r.query)));
+    const rec = new Set(P.map((r) => norm(r.query)).filter((q) => !REMOVED_METRICS.some((m) => q.includes(m))));
     const ui = new Set(QUERIES.filter((q) => recorded(`${q.node}.${q.field}`)).map((q) => norm(buildQuery(q, { runStartedAtMs: 0, nowMs: 60_000 })))
       .map((q) => (rec.has(q) ? q : preContainersQuery(q))));
     expect([...rec].filter((q) => !ui.has(q))).toEqual([]);
@@ -220,8 +223,10 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     runStore.setState({ runId: run, status: ended("passed"), snapshots: [last], findings: [], streaming: false, error: null });
     promStore.getState().set(values);
     const d = render(<><Diagram /><Kpis /><Findings /></>);
-    const workers = within(d.getByRole("region", { name: "intake workers" })).getAllByRole("group");
-    expect(workers.length).toBe(values["workers.commands_per_s"]!.length);
+    // the recording predates batch intake: no batch samples, so the batch nodes read "metrics off"
+    expect(values["batch.busy"]).toBeNull();
+    expect(within(d.getByRole("region", { name: "batch workers" })).getByText("batch-worker × —")).toBeTruthy();
+    expect(within(d.getByRole("region", { name: "batch queue" })).getByText("metrics off")).toBeTruthy();
     expect(within(d.getByRole("region", { name: "KPI day" })).getByText(last.day!)).toBeTruthy();
     expect(within(d.getByRole("region", { name: "KPI p99 answer" })).getByText(/ms$/)).toBeTruthy();
   });

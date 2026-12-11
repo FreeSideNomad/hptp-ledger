@@ -48,7 +48,7 @@ const stageRows = (rows: StageRow[]): ReactNode[][] => rows.map((r) => [
   r.stage, num(r.count, 0), num(r.mean_s === null ? null : r.mean_s * 1000), qms(r.p50_s), qms(r.p99_s), pct(r.share),
 ]);
 const STAGE_HEAD = ["stage", "count", "mean ms", "p50", "p99", "share"];
-const stepText = (s: StepStage[]) => s.map((x) => `${x.stage} ${x.share === null ? ms(x.mean_s) : pct(x.share)}`).join(", ");
+const stepText = (s: StepStage[] | undefined) => (s ?? []).map((x) => `${x.stage} ${x.share === null || x.share === undefined ? ms(x.mean_s) : pct(x.share)}`).join(", ");
 
 function ApiPart({ r }: { r: ProfileReport }) {
   const a = r.api;
@@ -103,24 +103,32 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
         {r.checks.length ? <ul>{r.checks.map((c) => <li key={c.name}>{c.ok === null ? "–" : c.ok ? "✓" : "✗"} {c.name}: {c.detail}</li>)}</ul> : <p className="mono-muted">no checks</p>}
       </Plain>
 
-      <Part name="Workers" of={r.workers}>
-        {(cs) => cs.map((c) => (
+      <Part name="Batch-worker stages" of={r.workers}>
+        {(cs) => cs.map((c) => {
+          const workers = c.workers ?? [];
+          // a report from before batch intake has the per-command workers' outer stages
+          const old = c.postings === undefined && c.handle_count !== undefined;
+          const outer = c.over_depth.some((d) => (d.outer ?? []).length > 0);
+          return (
           <div key={c.instance}>
-            <h3>{c.instance} ({c.host ?? DASH}) · {c.workers.length === 0
+            <h3>{c.instance} ({c.host ?? DASH}) · {!old
+              ? <>{num(c.postings, 0)} postings, {num(c.inner_s, 1)} s in posting steps</>
+              : workers.length === 0
               ? "no workers on this mechanism: the inner stages are the api's"
               : <>handle {num(c.handle_count, 0)} commands, inner stages cover {pct(c.inner_coverage)}, JSON decode {pct(c.decode_remainder)}</>}</h3>
-            {c.workers.map((w) => (
+            {workers.map((w) => (
               <Table key={w.worker} label={`worker ${w.worker}`} head={[`worker ${w.worker}`, "count", "mean ms", "p50", "p99", "share of wall"]}
                 rows={[...stageRows(w.stages), ["unaccounted", "", "", "", "", pct(w.unaccounted)],
                   ...(w.queue_wait ? [["queue_wait", num(w.queue_wait.count, 0), num(w.queue_wait.mean_s === null ? null : w.queue_wait.mean_s * 1000), qms(w.queue_wait.p50_s), qms(w.queue_wait.p99_s), "not wall time"]] : [])]} />
             ))}
-            <Table head={["inner stage", ...STAGE_HEAD.slice(1)]} rows={stageRows(c.inner)} label="inner stages" />
+            <Table head={["posting step", ...STAGE_HEAD.slice(1)]} rows={stageRows(c.inner)} label="inner stages" />
             {c.over_depth.length > 0 && (
-              <Table head={["until", "queue depth", "outer shares", "inner means"]} label="over queue depth"
-                rows={c.over_depth.map((d) => [when(d.t * 1000), fmt(d.depth), stepText(d.outer), stepText(d.inner)])} />
+              <Table head={["until", "queue depth", ...(outer ? ["outer shares"] : []), "step means"]} label="over queue depth"
+                rows={c.over_depth.map((d) => [when(d.t * 1000), fmt(d.depth), ...(outer ? [stepText(d.outer)] : []), stepText(d.inner)])} />
             )}
           </div>
-        ))}
+          );
+        })}
       </Part>
       <Part name="Worker round trips" of={r.worker_round_trips}>
         {(w) => (
