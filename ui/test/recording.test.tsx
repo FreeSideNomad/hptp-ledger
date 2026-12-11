@@ -30,8 +30,8 @@ const { ControlPanel } = await import("../src/ui/control/ControlPanel");
 
 /** The profiling queries (stages, consume) postdate the recording: the UI sends them, the recording lacks them. */
 const PROFILING_NODES = ["stages", "consume"];
-/** Queries added after the recording, by `node.field`: recon by query's days pending. */
-const LATER = ["recon.days_pending"];
+/** Queries added after the recording, by `node.field`: recon by query's days pending, held accounts, pass p99 and discrepancies. */
+const LATER = ["recon.days_pending", "recon.held", "recon.pass_p99", "recon.discrepancies"];
 const recorded = (key: string) => !PROFILING_NODES.includes(key.split(".")[0]!) && !LATER.includes(key);
 const root = join(import.meta.dir, "fixtures");
 const recordings = readdirSync(root).filter((d) => statSync(join(root, d)).isDirectory());
@@ -223,7 +223,7 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     const workers = within(d.getByRole("region", { name: "intake workers" })).getAllByRole("group");
     expect(workers.length).toBe(values["workers.commands_per_s"]!.length);
     expect(within(d.getByRole("region", { name: "KPI day" })).getByText(last.day!)).toBeTruthy();
-    expect(within(d.getByRole("region", { name: "KPI p99 accept" })).getByText(/ms$/)).toBeTruthy();
+    expect(within(d.getByRole("region", { name: "KPI p99 answer" })).getByText(/ms$/)).toBeTruthy();
   });
 
   test("the KPI tiles read complete seconds: published/s is non-zero mid-run although the newest bucket is partial", async () => {
@@ -235,7 +235,7 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     const d = render(<Kpis />);
     // (276 + 276 + 0 + 433 + 395) / 5, the 5 seconds before the newest 2 buckets
     expect(within(d.getByRole("region", { name: "KPI published/s" })).getByText("276")).toBeTruthy();
-    expect(within(d.getByRole("region", { name: "KPI accepted/s" })).queryByText("—")).toBeNull();
+    expect(within(d.getByRole("region", { name: "KPI decided/s" })).queryByText("—")).toBeNull();
   });
 
   test("the history screen lists every recorded run and charts the ones with comparison fields", async () => {

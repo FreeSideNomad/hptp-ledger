@@ -44,6 +44,9 @@ export const promOn = (): PollResult => ({
   "recon.reports": [s(4)],
   "recon.checks": [s(9)],
   "recon.days_pending": [s(2)],
+  "recon.held": [s(3, { cause: "readstore_pending" }), s(0, { cause: "gl_manifest" })],
+  "recon.pass_p99": [s(0.25)],
+  "recon.discrepancies": [s(0)],
   // stage seconds per second over the last 30 s, and p99 in seconds
   "stages.api": [s(40, { stage: "request" }), s(8, { stage: "prepare" }), s(12, { stage: "execute" }), s(10, { stage: "send" })],
   "stages.api_p99": [s(0.5, { stage: "request" }), s(0.02, { stage: "prepare" }), s(0.03, { stage: "execute" }), s(0.04, { stage: "send" })],

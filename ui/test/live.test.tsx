@@ -21,7 +21,7 @@ mock.module("uplot", () => ({
     destroy() {}
   },
 }));
-const { RecentChart, chartData } = await import("../src/ui/live/RecentChart");
+const { RecentChart, chartData, hasQueue } = await import("../src/ui/live/RecentChart");
 
 beforeEach(async () => {
   uplotCalls.length = 0;
@@ -183,6 +183,25 @@ describe("Diagram", () => {
     const { queryAllByText } = render(<Diagram />);
     expect(queryAllByText("metrics off").length).toBe(0);
   });
+  test("the reconciliation node shows held accounts by cause, pass p99 and discrepancies", () => {
+    const recon = within(render(<Diagram />).getByRole("region", { name: "reconciliation" }));
+    expect(recon.getByText("held readstore_pending")).toBeTruthy();
+    expect(recon.getByText("3")).toBeTruthy();
+    expect(recon.queryByText("held gl_manifest")).toBeNull();
+    expect(recon.getByText("0.3 s")).toBeTruthy();
+    expect(recon.getByText("discrepancies").nextElementSibling!.getAttribute("style") ?? "").not.toContain("magenta");
+    cleanup();
+    promStore.getState().set({ ...promOn(), "recon.held": [{ labels: { cause: "gl_manifest" }, value: 0 }], "recon.discrepancies": [{ labels: {}, value: 2 }] });
+    const r2 = within(render(<Diagram />).getByRole("region", { name: "reconciliation" }));
+    expect(r2.getByText("held: none")).toBeTruthy();
+    expect(r2.getByText("discrepancies").nextElementSibling!.getAttribute("style")).toContain("magenta");
+  });
+  test("the reconciliation node and the stores below it do not overlap", () => {
+    const { getByRole } = render(<Diagram />);
+    const box = (n: string) => getByRole("region", { name: n }) as HTMLElement;
+    const r = box("reconciliation"), b = box("reports bucket");
+    expect(parseFloat(r.style.top) + parseFloat(r.style.height)).toBeLessThan(parseFloat(b.style.top));
+  });
   test("the reconciliation node shows output lag and harness observe shows findings", () => {
     const { getByRole } = render(<Diagram />);
     const recon = within(getByRole("region", { name: "reconciliation" }));
@@ -278,7 +297,7 @@ describe("Diagram with several worker containers (plan 11)", () => {
       expect(parseFloat(node.style.left) + parseFloat(node.style.width)).toBeLessThanOrEqual(1240);
       for (const grid of node.querySelectorAll<HTMLElement>(".workers")) expect(grid.className).toContain("compact");
       const h = parseFloat((container.querySelector(".diagram") as HTMLElement).style.height);
-      expect(h).toBeLessThanOrEqual(1400); // 786 with four workers; at most about one screen more
+      expect(h).toBeLessThanOrEqual(1490); // 876 with four workers (the recon node holds 8 rows); at most about one screen more
       // the node is tall enough for its rows of compact tiles
       const rows = Math.ceil(per / 8) * containers;
       expect(parseFloat(node.style.height)).toBeGreaterThanOrEqual(rows * 32);
@@ -287,7 +306,7 @@ describe("Diagram with several worker containers (plan 11)", () => {
 });
 
 describe("Kpis", () => {
-  const tiles = ["published/s", "accepted/s", "p99 accept", "p99 publish", "queue depth", "max consumer lag", "day"];
+  const tiles = ["published/s", "decided/s", "p99 answer", "p99 publish", "queue depth", "max consumer lag", "day"];
   test("seven tiles, each names its source", () => {
     const { getByRole } = render(<Kpis />);
     for (const t of tiles) {
@@ -297,7 +316,7 @@ describe("Kpis", () => {
   });
   test("p99 values come from Snapshot.latency_ms", async () => {
     const { getByRole } = render(<Kpis />);
-    expect(within(getByRole("region", { name: "KPI p99 accept" })).getByText("14.2 ms")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI p99 answer" })).getByText("14.2 ms")).toBeTruthy();
     expect(within(getByRole("region", { name: "KPI p99 publish" })).getByText("130.8 ms")).toBeTruthy();
     expect(within(getByRole("region", { name: "KPI queue depth" })).getByText("118")).toBeTruthy();
     expect(within(getByRole("region", { name: "KPI max consumer lag" })).getByText("42")).toBeTruthy();
@@ -320,7 +339,20 @@ describe("Kpis", () => {
   test("no snapshot yet shows dashes", () => {
     runStore.setState({ snapshots: [] });
     const { getByRole } = render(<Kpis />);
-    expect(within(getByRole("region", { name: "KPI p99 accept" })).getByText("—")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI p99 answer" })).getByText("—")).toBeTruthy();
+  });
+  test("decided/s and p99 answer read decided_per_s and answered when present, accepted_per_s and accept otherwise", async () => {
+    const b = await baseSnapshot();
+    const ser = (v: number): Array<[number, number]> => Array.from({ length: 8 }, (_, i) => [1796811705 + i, i < 6 ? v : 0]);
+    const p = { ...b.latency_ms.accept, p99: 3.5 };
+    runStore.setState({ snapshots: [{ ...b, throughput: { ...b.throughput, decided_per_s: ser(500) }, latency_ms: { ...b.latency_ms, answered: p } }] });
+    const { getByRole } = render(<Kpis />);
+    expect(within(getByRole("region", { name: "KPI decided/s" })).getByText("500")).toBeTruthy();
+    expect(within(getByRole("region", { name: "KPI p99 answer" })).getByText("3.5 ms")).toBeTruthy();
+    cleanup();
+    runStore.setState({ snapshots: [b] });
+    const old = render(<Kpis />);
+    expect(within(old.getByRole("region", { name: "KPI decided/s" })).getByText("841")).toBeTruthy();
   });
 });
 
@@ -349,21 +381,45 @@ describe("chartData", () => {
   const iso = (t: number) => new Date(t * 1000 + 418).toISOString();
   const snapAt = async (t: number, depth: number | null, series: Array<[number, number]>): Promise<Snapshot> => {
     const b = await baseSnapshot();
-    return { ...b, at: iso(t), throughput: { ...b.throughput, published_per_s: series }, queue: { depth, parked: 0 } };
+    return { ...b, at: iso(t), throughput: { ...b.throughput, decided_per_s: series, published_per_s: series }, queue: { depth, parked: 0 } };
   };
-  test("published/s is the newest series without its 2 partial buckets", async () => {
-    const [xs, pub] = chartData([await snapAt(105, 1, [[100, 5], [101, 6], [102, 7], [103, 8], [104, 9], [105, 0]])]);
+  test("decided/s is the newest series without its 2 partial buckets; published/s at the same seconds", async () => {
+    const [xs, dec, pub] = chartData([await snapAt(105, 1, [[100, 5], [101, 6], [102, 7], [103, 8], [104, 9], [105, 0]])]);
     expect(xs).toEqual([100, 101, 102, 103]);
+    expect(dec).toEqual([5, 6, 7, 8]);
     expect(pub).toEqual([5, 6, 7, 8]);
+  });
+  test("without decided_per_s the chart reads accepted_per_s", async () => {
+    const b = await baseSnapshot();
+    const [, dec] = chartData([b]);
+    expect(dec.slice(0, 5)).toEqual([841, 841, 841, 841, 841]);
   });
   test("queue depth is aligned by the second of each snapshot, null where none fell", async () => {
     const series: Array<[number, number]> = [[100, 1], [101, 1], [102, 1], [103, 1], [104, 1], [105, 1], [106, 0], [107, 0]];
-    const [xs, , depth] = chartData([await snapAt(101, 11, []), await snapAt(103, 13, []), await snapAt(105, null, []), await snapAt(107, 17, series)]);
+    const [xs, , , depth] = chartData([await snapAt(101, 11, []), await snapAt(103, 13, []), await snapAt(105, null, []), await snapAt(107, 17, series)]);
     expect(xs).toEqual([100, 101, 102, 103, 104, 105]);
     expect(depth).toEqual([null, 11, null, 13, null, null]); // 105 sampled as null; 107 is beyond the plotted seconds
   });
+  test("a queue that stays at 0 (mechanism A) is no line at all", async () => {
+    const series: Array<[number, number]> = [[100, 1], [101, 1], [102, 1], [103, 0], [104, 0]];
+    const d = chartData([await snapAt(101, 0, []), await snapAt(104, 0, series)]);
+    expect(d[3]).toEqual([null, null, null]);
+    expect(hasQueue(d)).toBe(false);
+  });
+  test("a staircase snapshot carries the plan's offered/s; others carry none", async () => {
+    const steps = await fixture<{ staircase: NonNullable<Snapshot["staircase"]> }>("results-staircase.json");
+    const st = steps.staircase;
+    const t0 = Math.floor(st.start_ms / 1000);
+    const series: Array<[number, number]> = Array.from({ length: 40 }, (_, i) => [t0 + i, 100]);
+    const plain = await snapAt(t0 + 39, 1, series);
+    expect(chartData([plain])[4].every((v) => v === null)).toBe(true);
+    const [xs, , , , offered] = chartData([{ ...plain, staircase: st }]);
+    // warm-up 5 s at the first rate, then 20 s steps: 200, then 400
+    expect(offered[xs.indexOf(t0 + 1)]).toBe(200);
+    expect(offered[xs.indexOf(t0 + 26)]).toBe(400);
+  });
   test("no snapshots, or an empty series, is an empty chart", async () => {
-    expect(chartData([])).toEqual([[], [], []]);
+    expect(chartData([])).toEqual([[], [], [], [], []]);
     expect(chartData([await snapAt(100, 1, [])])[0]).toEqual([]);
   });
   test("only the last 300 s are kept", async () => {
@@ -375,24 +431,27 @@ describe("chartData", () => {
 });
 
 describe("RecentChart", () => {
-  test("it draws the last 300 s of complete-second published/s and queue depth", async () => {
+  test("it draws the last 300 s of complete-second decided/s, published/s and queue depth", async () => {
     const base = await baseSnapshot();
     const series: Array<[number, number]> = Array.from({ length: 300 }, (_, i) => [1000 + i, 10 + i]);
     const at = (t: number) => new Date(t * 1000).toISOString();
+    const tp = { ...base.throughput, decided_per_s: series, published_per_s: series };
     runStore.setState({ snapshots: [
-      { ...base, at: at(1100), throughput: { ...base.throughput, published_per_s: series }, queue: { depth: 7, parked: 0 } },
-      { ...base, at: at(1297), throughput: { ...base.throughput, published_per_s: series }, queue: { depth: 608, parked: 0 } },
+      { ...base, at: at(1100), throughput: tp, queue: { depth: 7, parked: 0 } },
+      { ...base, at: at(1297), throughput: tp, queue: { depth: 608, parked: 0 } },
     ] });
     const { getByLabelText } = render(<RecentChart />);
-    const [xs, pub, depth] = uplotCalls[0]!.data as number[][];
+    const [xs, dec, pub, depth] = uplotCalls[0]!.data as number[][];
     expect(xs!.length).toBe(298);
     expect(xs![0]).toBe(1000);
     expect(xs!.at(-1)).toBe(1297);
+    expect(dec!.at(-1)).toBe(307);
     expect(pub!.at(-1)).toBe(307);
     expect(depth![100]).toBe(7);
     expect(depth![297]).toBe(608);
     expect(depth![5]).toBeNull();
     expect(getByLabelText("Recent throughput").textContent).toContain("307");
+    expect(getByLabelText("Recent throughput").textContent).toContain("queue depth");
   });
   test("a new snapshot goes through setData, not a new chart", async () => {
     render(<RecentChart />);

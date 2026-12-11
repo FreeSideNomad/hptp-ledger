@@ -84,6 +84,11 @@ export type Series = Array<[number, number]>; // [unix second, value]
 /** The whole Unix second of a jiff RFC 3339 timestamp (`Snapshot.at`, `started_at`); NaN if unparsable. */
 export const epochSeconds = (ts: string): number => Math.floor(Date.parse(ts) / 1000);
 
+/** Decided answers a second: `decided_per_s`, or its old name `accepted_per_s` before sync-posting. */
+export const decidedSeries = (s: Snapshot): Series => s.throughput.decided_per_s ?? s.throughput.accepted_per_s;
+/** Answer latency: `answered`, or its old name `accept` before sync-posting. */
+export const answered = (s: Snapshot): Percentiles => s.latency_ms.answered ?? s.latency_ms.accept;
+
 export interface Snapshot {
   at: string; // RFC 3339 (jiff Timestamp)
   day: string | null; // null until the run reaches its first day

@@ -70,6 +70,11 @@ export const QUERIES: readonly Query[] = [
   q("recon", "checks", run("hptp_recon_checks_total")),
   // the (transit, day)s due without an object, for the object most behind: the backlog in days
   q("recon", "days_pending", "max(hptp_recon_days_pending)"),
+  // accounts held back from a day's checks, by cause (ledger_day_end, readstore_pending, gl_manifest)
+  q("recon", "held", "sum by (cause) (hptp_recon_held_accounts)"),
+  q("recon", "pass_p99", "histogram_quantile(0.99, sum by (le) (rate(hptp_recon_pass_seconds_bucket[5m])))"),
+  // created on the first discrepancy, so raw and not increase(): each run's stack is fresh
+  q("recon", "discrepancies", "sum(hptp_recon_discrepancies_total) or vector(0)"),
   ...stageQueries(),
   ...CONSUMERS.map((c) => q("consume", c, `sum(rate(hptp_${c}_events_total[10s]))`)),
 ];

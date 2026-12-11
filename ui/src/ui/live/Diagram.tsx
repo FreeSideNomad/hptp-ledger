@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useProm } from "../../store/prom";
 import { useRun } from "../../store/run";
-import type { Snapshot } from "../../api/types";
+import { answered, decidedSeries, type Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
 import { TILE_GRID, WorkerTiles, tilesHeight, workerCount, workerGroups } from "./WorkerTiles";
@@ -13,6 +13,10 @@ const W = 1240;
 const CONSUMER_X = [20, 270, 520, 770, 1020];
 /** A consumer node: title, sub, lag, consume rate and one more row. */
 const CONSUMER_H = 128;
+/** The recon causes a held account can have (crates/recon `Cause`, those it emits). */
+const HELD_CAUSES = 3;
+/** Reconciliation's rows: days pending, held (one per cause at most), pass p99, discrepancies, two output lags. */
+const RECON_H = 18 + 36 + (HELD_CAUSES + 5) * 18 + 20;
 
 /** Height of a store node from its row count: padding, title and sub line, rows, and the "metrics off" line. */
 const storeH = (rows: number) => 18 + 36 + rows * 18 + 20;
@@ -30,9 +34,10 @@ export function Diagram() {
   // workers are (instance, worker) pairs: each worker container labels its workers 1..W
   const groups = workerGroups(v);
   const dy = tilesHeight(groups) - TILE_GRID.regular.pitch; // the block's base height holds one regular row
-  const H = 668 + dy + storeH(4) + 20;
+  const consY = 500 + dy, storeY = consY + RECON_H + 40;
+  const H = storeY + storeH(4) + 20;
 
-  const acceptedRate = snap ? recentRate(snap.throughput.accepted_per_s) : null;
+  const decidedRate = snap ? recentRate(decidedSeries(snap)) : null;
   const publishedRate = snap ? recentRate(snap.throughput.published_per_s) : null;
   const status = v["intake.by_status"];
   // A decides each command in the request: its answers are 200 (accepted), 201 (opened), 422 (rejected)
@@ -47,10 +52,9 @@ export function Diagram() {
   const pgBox: Box = { x: 1010, y: 20, w: 210, h: 298 + dy };
   const debBox: Box = { x: 1010, y: 354 + dy, w: 210, h: 110 };
   const kafkaBox: Box = { x: 560, y: 354 + dy, w: 350, h: 110 };
-  const consY = 500 + dy, storeY = 668 + dy;
 
   const edges: Array<{ d: string; color: string; rate: number | null }> = [
-    { d: "M210 90 L250 90", color: C.cyan, rate: acceptedRate },
+    { d: "M210 90 L250 90", color: C.cyan, rate: decidedRate },
     { d: "M420 90 L460 90", color: C.cyan, rate: decided },
     { d: "M650 90 L690 90", color: C.cyan, rate: workerRate },
     { d: "M970 110 L1010 110", color: C.lime, rate: workerRate },
@@ -76,6 +80,8 @@ export function Diagram() {
   const val = (k: string, f: (n: number | null) => string) => f(sum(q(k)));
 
   const lag = snap?.lag, outLag = snap?.output_lag_s;
+  const held = (q("recon.held") ?? []).filter((x) => x.value > 0);
+  const discrepancies = sum(q("recon.discrepancies"));
   const byRoll = (by: string) => fmtRate(where(v["rolls.by"], "by", by));
   const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
   const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
@@ -91,13 +97,13 @@ export function Diagram() {
       </div>
       <div className="diagram" style={{ height: H }}>
         {edges.map((e, i) => <Edge key={i} d={e.d} color={e.color} rate={e.rate} width={W} height={H} />)}
-        {label(208, 100, fmtRate(acceptedRate), T.cyan)}
+        {label(208, 100, fmtRate(decidedRate), T.cyan)}
         {label(1122, 322 + dy, "WAL", T.magenta)}
         {label(920, 372 + dy, fmtRate(kafkaIn), T.magenta)}
 
         <Node name="hptp-load driver" title="hptp-load driver" sub="plan 10 drive" color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
-          <Row k="accepted/s" v={snap ? fmt(acceptedRate) : DASH} />
-          <Row k="p99 accept" v={fmtMs(snap?.latency_ms.accept.p99)} />
+          <Row k="decided/s" v={snap ? fmt(decidedRate) : DASH} />
+          <Row k="p99 answer" v={fmtMs(snap ? answered(snap).p99 : undefined)} />
         </Node>
 
         <Node name="intake API" title="intake API" sub="hptp-ledger :8080" color={T.cyan} box={{ x: 250, y: 20, w: 170, h: 140 }} off={off("intake.by_status")}>
@@ -149,8 +155,14 @@ export function Diagram() {
           <Row k="output lag" v={fmtSeconds(outLag?.gl)} />
         </Consumer>
         <Consumer x={CONSUMER_X[2]!} y={consY} name="read store" title="read store" sub="hptp-readstore · group readstore" lag={lag?.readstore} rate={rate("readstore")} />
-        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · by query" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: CONSUMER_H }} off={off("recon.days_pending")}>
+        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · by query" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: RECON_H }}
+          off={off("recon.days_pending", "recon.held", "recon.pass_p99", "recon.discrepancies")}>
           <Row k="days pending" v={val("recon.days_pending", fmt)} />
+          {!q("recon.held") ? <Row k="held" v={DASH} />
+            : held.length === 0 ? <Row k="held: none" v="" />
+            : held.map((x) => <Row key={x.labels.cause ?? ""} k={`held ${x.labels.cause ?? "?"}`} v={fmt(x.value)} color={T.amber} />)}
+          <Row k="pass p99" v={val("recon.pass_p99", fmtSeconds)} />
+          <Row k="discrepancies" v={fmt(discrepancies)} color={discrepancies !== null && discrepancies > 0 ? T.magenta : undefined} bold={discrepancies !== null && discrepancies > 0} />
           <Row k="output lag report" v={fmtSeconds(outLag?.recon_report)} />
           <Row k="output lag checks" v={fmtSeconds(outLag?.recon_checks)} />
         </Node>

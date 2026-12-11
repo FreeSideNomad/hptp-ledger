@@ -20,8 +20,17 @@ describe("queries", () => {
       "debezium_metrics_TotalNumberOfEventsSeen", "debezium_metrics_MilliSecondsBehindSource",
       "hptp_archiver_objects_total", "hptp_archiver_bytes_total", "hptp_gl_lines_total", "hptp_gl_manifests_total",
       "hptp_readstore_writes_total", "hptp_recon_reports_total", "hptp_recon_checks_total", "hptp_recon_days_pending",
+      "hptp_recon_held_accounts", "hptp_recon_pass_seconds_bucket", "hptp_recon_discrepancies_total",
     ]) expect(text).toContain(m);
     expect(new Set(QUERIES.map((q) => `${q.node}.${q.field}`)).size).toBe(QUERIES.length);
+  });
+  test("the recon queries: held by cause, pass p99, discrepancies raw (the counter is created lazily)", () => {
+    const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
+    const q = (k: string) => buildQuery(QUERIES.find((x) => `${x.node}.${x.field}` === k)!, ctx);
+    expect(q("recon.held")).toBe("sum by (cause) (hptp_recon_held_accounts)");
+    expect(q("recon.pass_p99")).toBe("histogram_quantile(0.99, sum by (le) (rate(hptp_recon_pass_seconds_bucket[5m])))");
+    expect(q("recon.discrepancies")).toBe("sum(hptp_recon_discrepancies_total) or vector(0)");
+    expect(q("recon.discrepancies")).not.toContain("increase");
   });
   test("the postgres and debezium queries are scoped and rated", () => {
     const ctx = { runStartedAtMs: 0, nowMs: 60_000 };
