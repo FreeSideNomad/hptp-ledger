@@ -19,7 +19,7 @@ describe("queries", () => {
       "pg_replication_slots_slot_current_wal_lsn", "pg_replication_slots_slot_confirmed_flush_lsn",
       "debezium_metrics_TotalNumberOfEventsSeen", "debezium_metrics_MilliSecondsBehindSource",
       "hptp_archiver_objects_total", "hptp_archiver_bytes_total", "hptp_gl_lines_total", "hptp_gl_manifests_total",
-      "hptp_readstore_writes_total", "hptp_recon_reports_total", "hptp_recon_checks_total",
+      "hptp_readstore_writes_total", "hptp_recon_reports_total", "hptp_recon_checks_total", "hptp_recon_days_pending",
     ]) expect(text).toContain(m);
     expect(new Set(QUERIES.map((q) => `${q.node}.${q.field}`)).size).toBe(QUERIES.length);
   });

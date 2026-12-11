@@ -10,7 +10,7 @@
 //! every command is decided in its answer. It runs on the sync-posting candidate branches; on
 //! the base, whose intake still answers a new command `202`, it is ignored.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,12 +206,11 @@ fn a_short_run_is_consistent_everywhere(profile: &Profile, outcome: &RunOutcome,
             );
             let r = out.recon.days.get(&(t, d)).expect("read");
             assert!(r.report.is_some(), "day-end.json of transit {t} on {d}");
-            for source in ["gl", "readstore"] {
-                assert!(
-                    matches!(r.checks.get(source), Some(Some(_))),
-                    "checks-{source}.json of transit {t} on {d}"
-                );
-            }
+            assert!(
+                r.readstore.is_some(),
+                "checks-readstore.json of transit {t} on {d}"
+            );
+            assert!(r.gl.is_some(), "checks-gl.json of transit {t} on {d}");
         }
     }
     // the ghost is held everywhere, and V6 to V9 compare it with the ledger's record
@@ -228,6 +227,7 @@ fn scope<'a>(profile: &Profile, outcome: &'a RunOutcome, model: &'a Model) -> Sc
         first: profile.first_day,
         last: profile.last_day,
         sample: harness::verify::Sample::of(profile),
+        touched: BTreeSet::new(),
     }
 }
 
@@ -324,7 +324,7 @@ fn each_check_finds_its_fault(
     out.gl.days.insert((t, d), None);
     one(Check::V7, verify::gl(&truth, &out.gl), ghost);
 
-    // V8: a day-end.json with a position break
+    // V8: a day-end.json total off by 0.01
     let mut out = read.clone();
     let report = out
         .recon
@@ -332,23 +332,54 @@ fn each_check_finds_its_fault(
         .get_mut(&(t, d))
         .and_then(|r| r.report.as_mut())
         .expect("the day's report");
-    report.position_breaks.push(recon::state::PositionBreak {
-        account_id: known,
-        day: d,
-        position: "balance".into(),
-        reported: Some(Decimal::ONE),
-        recomputed: Decimal::TWO,
-    });
+    report.totals[0].amount += Decimal::new(1, 2);
     one(Check::V8, verify::report(&truth, &out.recon), ghost);
 
-    // V9: an unexpected late/ file
+    // V9: a read-store position finding, naming its account
+    let mut out = read.clone();
+    let check = out
+        .recon
+        .days
+        .get_mut(&(t, d))
+        .and_then(|r| r.readstore.as_mut())
+        .expect("the day's read-store check");
+    check.positions.push(recon::objects::PositionFinding {
+        account_id: known,
+        as_of: d,
+        position: "balance".into(),
+        ledger: Some(Decimal::TWO),
+        store: Some(Decimal::ONE),
+    });
+    let found = verify::checks(&truth, &out.recon);
+    one(Check::V9, found.clone(), ghost);
+    assert_eq!(found[0].account, Some(known));
+
+    // V9: an account in not_comparable that no fault touched; none once it is touched
     let mut out = read.clone();
     out.recon
         .days
         .get_mut(&(t, d))
-        .expect("the day")
-        .late
-        .push(format!("reports/dt={d}/transit={t}/late/{known}.json"));
+        .and_then(|r| r.readstore.as_mut())
+        .expect("the day's read-store check")
+        .not_comparable
+        .push(known);
+    one(Check::V9, verify::checks(&truth, &out.recon), ghost);
+    let mut touched = truth.clone();
+    touched.touched.insert(known);
+    let found: Vec<Finding> = verify::checks(&touched, &out.recon)
+        .into_iter()
+        .filter(|f| !ghost.caused(f))
+        .collect();
+    assert!(found.is_empty(), "{found:#?}");
+
+    // V9: a GL check whose rules differ
+    let mut out = read.clone();
+    out.recon
+        .days
+        .get_mut(&(t, d))
+        .and_then(|r| r.gl.as_mut())
+        .expect("the day's GL check")
+        .rules_mismatch = true;
     one(Check::V9, verify::checks(&truth, &out.recon), ghost);
 }
 

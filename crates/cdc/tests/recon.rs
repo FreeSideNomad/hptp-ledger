@@ -1,134 +1,66 @@
-//! Reconciliation end to end (plan 9, Task 4): the ledger, Debezium, Kafka and MinIO in
-//! containers, and the runner reading `events`, reading the ledger and writing reports to S3.
-mod support;
-
+//! Recon by query end to end (plan 9b): the ledger in PostgreSQL, the read store in
+//! MongoDB and the GL with its own database, each consumer handed the ledger's events from
+//! `test.outbox` in order by its own handler (`readstore::handler::Handler`,
+//! `gl::state::State`), and recon's pass reading all three. Recon reads no Kafka, so Kafka and
+//! Debezium are not started: the tests decide which events each consumer has seen. The buckets
+//! are in memory.
 use futures::TryStreamExt;
-use futures::future::BoxFuture;
+use gl::held::Held as GlHeld;
+use gl::rules::Rules;
+use gl::state::{LedgerClient, State};
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
 use ledger::store::Stamps;
-use object_store::aws::AmazonS3Builder;
+use mongodb::bson::{Document, doc};
+use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use rdkafka::ClientConfig;
-use rdkafka::producer::{FutureProducer, FutureRecord};
-use recon::check::{Source, SourceDay};
+use readstore::handler::{Handler, Outcome};
+use readstore::store::ReadStore;
+use recon::config::RunConfig;
 use recon::error::ReconError;
-use recon::runner::{Config, Runner};
+use recon::ledger::Products;
+use recon::objects::Object;
+use recon::pass::{
+    Cause, Held, ManualClock, Pass, PassOutcome, ReadstoreStep, Settings, Sources, Step,
+};
 use recon::store::Store;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use support::{Cluster, TIME_ZONE, TRANSIT};
-use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers_modules::mongo::Mongo;
+use testcontainers_modules::postgres::Postgres;
+use tokio::sync::watch;
 use tokio_postgres::Client;
 use transaction_rules::{AccountType, AccountTypeRuntime};
 use uuid::Uuid;
 
-const D1: Date = date(2027, 1, 4);
-const D2: Date = date(2027, 1, 5);
-const D3: Date = date(2027, 1, 6);
+const T: i32 = 1;
+const TIME_ZONE: &str = "America/Toronto";
+const D: Date = date(2027, 1, 4);
+const D1: Date = date(2027, 1, 5);
 
-// ---- MinIO (the same image and setup as plan 6's archiver tests) ----
-
-const USER: &str = "recon";
-const PASSWORD: &str = "recon-secret";
-
-struct Minio {
-    endpoint: String,
-    _container: ContainerAsync<GenericImage>,
-}
-
-/// MinIO (`cgr.dev/chainguard/minio:latest`) with the buckets `buckets`.
-async fn minio(buckets: &[&str]) -> Minio {
-    let container = GenericImage::new("cgr.dev/chainguard/minio", "latest")
-        .with_exposed_port(9000.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("API:"))
-        .with_env_var("MINIO_ROOT_USER", USER)
-        .with_env_var("MINIO_ROOT_PASSWORD", PASSWORD)
-        .with_cmd(["server", "/tmp/data", "--address", ":9000"])
-        .start()
-        .await
-        .expect("MinIO starts");
-    let make: Vec<String> = buckets.iter().map(|b| format!("mc mb local/{b}")).collect();
-    let mut r = container
-        .exec(ExecCommand::new([
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "export HOME=/tmp; mc alias set local http://127.0.0.1:9000 {USER} {PASSWORD} && {}",
-                make.join(" && ")
-            ),
-        ]))
-        .await
-        .expect("mc runs");
-    let out = String::from_utf8_lossy(&r.stderr_to_vec().await.unwrap()).into_owned();
-    assert_eq!(r.exit_code().await.unwrap(), Some(0), "mc mb: {out}");
-    let port = container.get_host_port_ipv4(9000).await.unwrap();
-    Minio {
-        endpoint: format!("http://127.0.0.1:{port}"),
-        _container: container,
-    }
-}
-
-impl Minio {
-    fn store(&self, bucket: &str) -> Arc<dyn ObjectStore> {
-        Arc::new(
-            AmazonS3Builder::new()
-                .with_endpoint(&self.endpoint)
-                .with_bucket_name(bucket)
-                .with_access_key_id(USER)
-                .with_secret_access_key(PASSWORD)
-                .with_region("us-east-1")
-                .with_allow_http(true)
-                .build()
-                .unwrap(),
-        )
-    }
-}
-
-/// Every object under `reports/`, by path.
-async fn reports(os: &dyn ObjectStore) -> BTreeMap<String, Vec<u8>> {
-    let metas: Vec<_> = os
-        .list(Some(&Path::from("reports")))
-        .try_collect()
-        .await
-        .unwrap();
-    let mut out = BTreeMap::new();
-    for m in metas {
-        let b = os.get(&m.location).await.unwrap().bytes().await.unwrap();
-        out.insert(m.location.to_string(), b.to_vec());
-    }
-    out
-}
-
-fn day_end(all: &BTreeMap<String, Vec<u8>>, day: Date) -> Option<Value> {
-    all.get(&format!("reports/dt={day}/transit={TRANSIT}/day-end.json"))
-        .map(|b| serde_json::from_slice(b).unwrap())
-}
-
-// ---- the ledger ----
-
-fn product_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../products/everyday_savings.v2.json")
+fn root() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn v2() -> AccountTypeRuntime {
-    ledger::product::load(&product_path()).unwrap()
+    ledger::product::load(&root().join("products/everyday_savings.v2.json")).unwrap()
 }
 
 /// Version 2 whose accrual divides by zero while the balance is over 900,000.00: the day-end
 /// of such an account fails. Same version and shape, so `v2()` is the operator's fix.
 fn broken_v2() -> AccountTypeRuntime {
-    let json = std::fs::read_to_string(product_path()).unwrap();
+    let json = std::fs::read_to_string(root().join("products/everyday_savings.v2.json")).unwrap();
     let mut p: Value = serde_json::from_str(&json).unwrap();
     for s in p["scheduled_transactions"].as_array_mut().unwrap() {
         if s["transaction_type"] == "accrual" {
@@ -139,112 +71,367 @@ fn broken_v2() -> AccountTypeRuntime {
     AccountTypeRuntime::new(serde_json::from_value::<AccountType>(p).unwrap()).unwrap()
 }
 
-async fn at(c: &Client, local: &str) {
-    let instant = format!("{local}:00[{TIME_ZONE}]")
-        .parse::<jiff::ZonedDateTime>()
-        .unwrap()
-        .timestamp();
-    ledger::clock::set(c, instant).await.unwrap();
+fn rules_path() -> PathBuf {
+    root().join("products/gl-rules.json")
 }
 
-async fn open_account(c: &mut Client, rt: &AccountTypeRuntime) -> i64 {
-    let cmd = OpenAccount {
-        txn_id: Uuid::now_v7(),
-        transit_id: TRANSIT,
-    };
-    open::open_account(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
-        .await
-        .unwrap()
-        .account_id
+fn path(o: Object, day: Date) -> String {
+    o.path(T, day)
 }
 
-async fn deposit(c: &mut Client, rt: &AccountTypeRuntime, id: i64, amount: Decimal, value: Date) {
-    let cmd = Posting {
-        txn_id: Uuid::now_v7(),
-        account_id: id,
-        kind: Kind::Deposit,
-        amount,
-        value_date: value,
-        accepted_on: None,
-    };
-    commands::post(c, rt, Clock::Simulated, &cmd, Stamps::NONE)
+/// Poll `check` every 100 ms for up to 60 s.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..600 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("not within 60 s: {what}");
+}
+
+/// The ledger, the read store and the GL, each consumer fed by hand.
+struct Env {
+    /// The ledger, as its owner.
+    client: Client,
+    repair_url: String,
+    mongo_uri: String,
+    rt: AccountTypeRuntime,
+    store: ReadStore,
+    /// The read store's database, for raw commands.
+    db: mongodb::Database,
+    handler: Handler,
+    /// The last `test.outbox` id handed to the read store.
+    store_fed: i64,
+    gl_db: Client,
+    gl_ledger: LedgerClient,
+    gl: State,
+    /// The last `test.outbox` id handed to the GL.
+    gl_fed: i64,
+    gl_bucket: Arc<InMemory>,
+    recon_bucket: Arc<InMemory>,
+    clock: ManualClock,
+    _pg: ContainerAsync<Postgres>,
+    _mongo: ContainerAsync<Mongo>,
+}
+
+async fn start() -> Env {
+    let (pg, mongo) = tokio::join!(
+        Postgres::default()
+            .with_tag("17-alpine")
+            .with_cmd(["postgres", "-c", "fsync=off"])
+            .start(),
+        Mongo::default().with_tag("7.0").start()
+    );
+    let (pg, mongo) = (pg.unwrap(), mongo.unwrap());
+    let port = pg.get_host_port_ipv4(5432).await.unwrap();
+    let server = format!("postgres://postgres:postgres@127.0.0.1:{port}");
+    let mut client = ledger::db::connect(&format!("{server}/postgres"))
         .await
         .unwrap();
-}
-
-/// The midnight sweep: every account rolled to the clock's date.
-async fn sweep(c: &mut Client, rt: &AccountTypeRuntime, accounts: &[i64]) {
-    for id in accounts {
-        ledger::catch_up::catch_up(c, rt, Clock::Simulated, *id)
-            .await
-            .unwrap();
-    }
-}
-
-/// Day 1: three accounts, deposits; C holds 950,000.00. Midnight: A and B close day 1, C's
-/// day-end fails and is announced. Day 2: a deposit to A value-dated day 1. Midnight: A and B
-/// close day 2, C is announced again.
-async fn history_to_day_2(cl: &mut Cluster) -> Vec<i64> {
-    let (good, broken) = (v2(), broken_v2());
-    at(&cl.client, "2027-01-04T10:00").await;
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        ids.push(open_account(&mut cl.client, &good).await);
-    }
-    deposit(&mut cl.client, &good, ids[0], dec!(100), D1).await;
-    deposit(&mut cl.client, &good, ids[1], dec!(200), D1).await;
-    deposit(&mut cl.client, &good, ids[2], dec!(950000), D1).await;
-    at(&cl.client, "2027-01-05T00:10").await;
-    sweep(&mut cl.client, &broken, &ids).await;
-    at(&cl.client, "2027-01-05T10:00").await;
-    deposit(&mut cl.client, &good, ids[0], dec!(50), D1).await;
-    at(&cl.client, "2027-01-06T00:10").await;
-    sweep(&mut cl.client, &broken, &ids).await;
-    ids
-}
-
-/// Day 3: C is fixed and rolled, closing days 1 and 2 late, booked on day 3.
-async fn fix_c(cl: &mut Cluster, ids: &[i64]) {
-    at(&cl.client, "2027-01-06T10:00").await;
-    sweep(&mut cl.client, &v2(), &ids[2..]).await;
-}
-
-/// Midnight after day 3: every account closes it.
-async fn close_day_3(cl: &mut Cluster, ids: &[i64]) {
-    at(&cl.client, "2027-01-07T00:10").await;
-    sweep(&mut cl.client, &v2(), ids).await;
-}
-
-/// The ledger's postings of transit 1 booked on `day`: (posting_type, adjustment, value_date)
-/// → (count, sum).
-async fn ledger_lines(c: &Client, day: Date) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
-    let p = v2();
-    let rows = c
-        .query(
-            "SELECT e.txn_type, e.adjustment, e.value_date::text, count(*), sum(e.amount)
-             FROM ledger_entry e JOIN account a ON a.id = e.account_id
-             WHERE a.transit_id = $1 AND e.booking_date = $2::text::date
-             GROUP BY 1, 2, 3",
-            &[&TRANSIT, &day.to_string()],
+    ledger::db::migrate(&mut client).await.unwrap();
+    ledger::testing::capture_outbox(&client).await.unwrap();
+    client
+        .batch_execute(
+            "CREATE ROLE ledger_repair LOGIN PASSWORD 'repair';
+             GRANT SELECT ON account, ledger_entry TO ledger_repair;",
         )
         .await
         .unwrap();
-    rows.iter()
-        .map(|r| {
-            let t: i16 = r.get(0);
-            let name = p
-                .product()
-                .transaction_type_name(t as u16)
-                .unwrap()
-                .to_string();
-            let n: i64 = r.get(3);
-            let sum: Decimal = r.get(4);
-            ((name, r.get(1), r.get(2)), (n as u64, sum.normalize()))
-        })
-        .collect()
+    // on its own: not in a transaction block
+    client.batch_execute("CREATE DATABASE gl").await.unwrap();
+    open::create_transit(&client, T, TIME_ZONE).await.unwrap();
+    let repair_url = format!("postgres://ledger_repair:repair@127.0.0.1:{port}/postgres");
+
+    let mut gl_db = ledger::db::connect(&format!("{server}/gl")).await.unwrap();
+    gl::store::migrate(&mut gl_db).await.unwrap();
+    let mut gl = State::new(
+        GlHeld::new(gl::store::load(&gl_db).await.unwrap(), None),
+        Rules::load(&rules_path()).unwrap(),
+    );
+    gl.pass_barrier();
+    let rt = v2();
+    let gl_ledger = LedgerClient {
+        client: ledger::db::connect(&repair_url).await.unwrap(),
+        product: rt.product().clone(),
+    };
+
+    let mongo_uri = format!(
+        "mongodb://127.0.0.1:{}",
+        mongo.get_host_port_ipv4(27017).await.unwrap()
+    );
+    let m = mongodb::Client::with_uri_str(&mongo_uri).await.unwrap();
+    let db = m.database("readstore");
+    let store = ReadStore::new(m, "readstore").await.unwrap();
+    let handler = Handler::new(store.clone(), &repair_url, rt.product().clone())
+        .await
+        .unwrap();
+    Env {
+        client,
+        repair_url,
+        mongo_uri,
+        rt,
+        store,
+        db,
+        handler,
+        store_fed: 0,
+        gl_db,
+        gl_ledger,
+        gl,
+        gl_fed: 0,
+        gl_bucket: Arc::new(InMemory::new()),
+        recon_bucket: Arc::new(InMemory::new()),
+        clock: ManualClock::default(),
+        _pg: pg,
+        _mongo: mongo,
+    }
 }
 
-fn report_lines(v: &Value) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
+impl Env {
+    /// Set the ledger's simulated clock to `local` (`YYYY-MM-DDTHH:MM`) in Toronto.
+    async fn at(&self, local: &str) {
+        let instant = format!("{local}:00[{TIME_ZONE}]")
+            .parse::<jiff::ZonedDateTime>()
+            .unwrap()
+            .timestamp();
+        ledger::clock::set(&self.client, instant).await.unwrap();
+    }
+
+    async fn open(&mut self) -> i64 {
+        let cmd = OpenAccount {
+            txn_id: Uuid::now_v7(),
+            transit_id: T,
+        };
+        open::open_account(
+            &mut self.client,
+            &self.rt,
+            Clock::Simulated,
+            &cmd,
+            Stamps::NONE,
+        )
+        .await
+        .unwrap()
+        .account_id
+    }
+
+    async fn post(&mut self, id: i64, kind: Kind, amount: Decimal, value: Date) {
+        let cmd = Posting {
+            txn_id: Uuid::now_v7(),
+            account_id: id,
+            kind,
+            amount,
+            value_date: value,
+            accepted_on: None,
+        };
+        commands::post(
+            &mut self.client,
+            &self.rt,
+            Clock::Simulated,
+            &cmd,
+            Stamps::NONE,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Roll `ids` to the clock's date with `rt` (the sweep's work).
+    async fn sweep(&mut self, rt: &AccountTypeRuntime, ids: &[i64]) {
+        for id in ids {
+            ledger::catch_up::catch_up(&mut self.client, rt, Clock::Simulated, *id)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Day D in transit 1: A, B and C open, with deposits of `amounts` and a withdrawal from
+    /// A; at midnight every account is rolled with `rt`.
+    async fn day_d(&mut self, amounts: [Decimal; 3], rt: &AccountTypeRuntime) -> [i64; 3] {
+        self.at("2027-01-04T10:00").await;
+        let mut ids = [0; 3];
+        for (i, amount) in amounts.into_iter().enumerate() {
+            ids[i] = self.open().await;
+            self.post(ids[i], Kind::Deposit, amount, D).await;
+        }
+        self.post(ids[0], Kind::Withdrawal, dec!(30), D).await;
+        self.at("2027-01-05T00:10").await;
+        self.sweep(rt, &ids).await;
+        ids
+    }
+
+    /// The ledger's events after `after`: (outbox id, account, payload).
+    async fn outbox_after(&self, after: i64) -> Vec<(i64, i64, String)> {
+        self.client
+            .query(
+                "SELECT id, account_id, payload::text FROM test.outbox WHERE id > $1 ORDER BY id",
+                &[&after],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect()
+    }
+
+    /// Hand the read store every new event but those `hold` picks, which are returned.
+    async fn feed_store_but(&mut self, hold: impl Fn(i64, &str) -> bool) -> Vec<(i64, String)> {
+        let mut held = Vec::new();
+        for (id, account, payload) in self.outbox_after(self.store_fed).await {
+            self.store_fed = id;
+            if hold(account, &payload) {
+                held.push((account, payload));
+                continue;
+            }
+            self.deliver(&[(account, payload)]).await;
+        }
+        held
+    }
+
+    async fn feed_store(&mut self) {
+        assert!(self.feed_store_but(|_, _| false).await.is_empty());
+    }
+
+    async fn deliver(&mut self, events: &[(i64, String)]) {
+        let now = Timestamp::now();
+        for (account, payload) in events {
+            let o = self
+                .handler
+                .handle(&account.to_string(), payload.as_bytes(), now, now)
+                .await
+                .unwrap();
+            assert_eq!(o, Outcome::Applied, "account {account}: {payload}");
+        }
+    }
+
+    /// Hand the GL every new event, then let it write the days now complete.
+    async fn feed_gl(&mut self) -> Vec<(i32, Date)> {
+        let now = Timestamp::now();
+        for (id, account, payload) in self.outbox_after(self.gl_fed).await {
+            self.gl_fed = id;
+            self.gl
+                .handle(
+                    &mut self.gl_ledger,
+                    &account.to_string(),
+                    payload.as_bytes(),
+                    now,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        self.gl.commit(&mut self.gl_db).await.unwrap();
+        self.gl
+            .write_days(&mut self.gl_db, self.gl_bucket.as_ref())
+            .await
+            .unwrap()
+    }
+
+    fn products(&self) -> Products {
+        Products::new([self.rt.product().clone()])
+    }
+
+    /// A pass with no settle time, an overdue time of `overdue` on the env's clock, and chunks
+    /// of two accounts.
+    fn pass_with(&self, overdue: Duration) -> Pass {
+        Pass::new(
+            Sources {
+                ledger_url: self.repair_url.clone(),
+                products: self.products(),
+                mongodb_uri: self.mongo_uri.clone(),
+                mongodb_database: "readstore".into(),
+                gl: self.gl_bucket.clone(),
+                gl_rules: Rules::load(&rules_path()).unwrap(),
+            },
+            Settings {
+                first_day: D,
+                settle: Duration::ZERO,
+                overdue,
+                chunk: 2,
+            },
+            Store::new(self.recon_bucket.clone()),
+            Arc::new(self.clock.clone()),
+        )
+        .unwrap()
+    }
+
+    fn pass(&self) -> Pass {
+        self.pass_with(Duration::from_secs(3600))
+    }
+
+    fn run_config(&self) -> RunConfig {
+        RunConfig {
+            ledger_url: self.repair_url.clone(),
+            products: self.products(),
+            gl_rules: Rules::load(&rules_path()).unwrap(),
+            first_day: D,
+            recon: self.recon_bucket.clone(),
+            gl: self.gl_bucket.clone(),
+            mongodb_uri: self.mongo_uri.clone(),
+            mongodb_database: "readstore".into(),
+            every: Duration::from_secs(1),
+            settle: Duration::ZERO,
+            chunk: 2,
+            overdue: Duration::from_secs(3600),
+            archive: None,
+            audit_after: jiff::SignedDuration::from_hours(1),
+            metrics_addr: None,
+            clock: Arc::new(self.clock.clone()),
+        }
+    }
+
+    async fn object(&self, o: Object, day: Date) -> Option<Value> {
+        match self.recon_bucket.get(&Path::from(path(o, day))).await {
+            Ok(g) => Some(serde_json::from_slice(&g.bytes().await.unwrap()).unwrap()),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Every object in the recon bucket, by path.
+    async fn objects(&self) -> BTreeMap<String, Vec<u8>> {
+        let metas: Vec<_> = self.recon_bucket.list(None).try_collect().await.unwrap();
+        let mut out = BTreeMap::new();
+        for m in metas {
+            let b = self.recon_bucket.get(&m.location).await.unwrap();
+            out.insert(m.location.to_string(), b.bytes().await.unwrap().to_vec());
+        }
+        out
+    }
+
+    fn mongo(&self) -> mongodb::Database {
+        self.db.clone()
+    }
+
+    /// The ledger's postings of transit 1 booked on `day`: (posting_type, adjustment,
+    /// value_date) → (count, sum).
+    async fn ledger_lines(&self, day: Date) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
+        let p = self.rt.product();
+        self.client
+            .query(
+                "SELECT e.txn_type, e.adjustment, e.value_date::text, count(*), sum(e.amount)
+                 FROM ledger_entry e JOIN account a ON a.id = e.account_id
+                 WHERE a.transit_id = $1 AND e.booking_date = $2::text::date
+                 GROUP BY 1, 2, 3",
+                &[&T, &day.to_string()],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let t: i16 = r.get(0);
+                let name = p.transaction_type_name(t as u16).unwrap().to_string();
+                let n: i64 = r.get(3);
+                let sum: Decimal = r.get(4);
+                ((name, r.get(1), r.get(2)), (n as u64, sum.normalize()))
+            })
+            .collect()
+    }
+}
+
+fn lines_of(v: &Value) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
     v["lines"]
         .as_array()
         .unwrap()
@@ -258,316 +445,511 @@ fn report_lines(v: &Value) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
                 ),
                 (
                     l["count"].as_u64().unwrap(),
-                    l["amount"]
-                        .as_str()
-                        .unwrap()
-                        .parse::<Decimal>()
-                        .unwrap()
-                        .normalize(),
+                    l["amount"].as_str().unwrap().parse::<Decimal>().unwrap(),
                 ),
             )
         })
         .collect()
 }
 
-fn config(cl: &Cluster) -> Config {
-    Config {
-        brokers: cl.brokers.clone(),
-        topic: "events".into(),
-        repair_url: cl.repair_url.clone(),
-        products: vec![v2().product().clone()],
-        first_day: D1,
-        settle_every: Duration::from_secs(1),
+fn sorted(ids: &[i64]) -> Vec<i64> {
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    v
+}
+
+fn written(out: &PassOutcome) -> BTreeSet<String> {
+    out.written.iter().cloned().collect()
+}
+
+fn all_three(day: Date) -> BTreeSet<String> {
+    Object::ALL.into_iter().map(|o| path(o, day)).collect()
+}
+
+fn held_by(out: &PassOutcome, cause: Cause) -> Vec<&Held> {
+    out.held.iter().filter(|h| h.cause == cause).collect()
+}
+
+/// A readstore check with no finding.
+fn clean_readstore(v: &Value) {
+    assert_eq!(v["positions"], json!([]), "{v}");
+    assert_eq!(v["postings"], json!([]), "{v}");
+    assert_eq!(v["unknown_accounts"], json!([]), "{v}");
+}
+
+fn clean_gl(v: &Value) {
+    for k in [
+        "differences",
+        "missing_accounts",
+        "unknown_accounts",
+        "damaged",
+    ] {
+        assert_eq!(v[k], json!([]), "{k}: {v}");
+    }
+    assert_eq!(v["rules_mismatch"], false, "{v}");
+}
+
+const AMOUNTS: [Decimal; 3] = [dec!(100), dec!(200), dec!(300)];
+
+fn is_day_closed(account: i64) -> impl Fn(i64, &str) -> bool {
+    move |a, p| a == account && p.contains("\"day_closed\"")
+}
+
+// 1
+#[tokio::test]
+async fn a_clean_day_writes_all_three_objects_with_the_ledgers_totals() {
+    let mut env = start().await;
+    let [a, b, c] = env.day_d(AMOUNTS, &v2()).await;
+    // opened on D+1: it has a read-store document, and is not counted on D
+    env.at("2027-01-05T10:00").await;
+    let next_day = env.open().await;
+    // B's close of D held back from the read store: the first pass builds its cache and waits
+    let held = env.feed_store_but(is_day_closed(b)).await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(env.feed_gl().await, [(T, D)]);
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::DayEnd, D), path(Object::ChecksGl, D)])
+    );
+    let waiting = held_by(&out, Cause::ReadstorePending);
+    assert_eq!(waiting.len(), 1, "{out:?}");
+    assert_eq!((waiting[0].day, &waiting[0].accounts), (D, &vec![b]));
+
+    // an account opened after the cache was built, then B's close
+    let later = env.open().await;
+    env.feed_store().await;
+    env.deliver(&held).await;
+    let out = pass.pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::ChecksReadstore, D)])
+    );
+    assert!(out.held.is_empty(), "{out:?}");
+
+    let day_end = env.object(Object::DayEnd, D).await.unwrap();
+    assert_eq!(day_end["accounts"]["counted"], 3);
+    assert_eq!(lines_of(&day_end), env.ledger_lines(D).await);
+    let totals: Decimal = day_end["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["amount"].as_str().unwrap().parse::<Decimal>().unwrap())
+        .sum();
+    let ledger_total: Decimal = env.ledger_lines(D).await.values().map(|v| v.1).sum();
+    assert_eq!(totals, ledger_total);
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    clean_readstore(&rs);
+    assert_eq!(rs["compared"], 3, "{rs}");
+    assert_eq!(rs["not_comparable"], json!([]), "{rs}");
+    let gl = env.object(Object::ChecksGl, D).await.unwrap();
+    clean_gl(&gl);
+    // both later accounts have documents of transit 1, and neither is unknown nor counted
+    for id in [next_day, later] {
+        let doc = env.store.account(id).await.unwrap().expect("a document");
+        assert_eq!(doc.progress.opened_on, Some(D1));
+        assert!(![a, b, c].contains(&id));
+    }
+    // nothing more is due
+    assert_eq!(pass.pass().await.unwrap(), PassOutcome::default());
+}
+
+// 2
+#[tokio::test]
+async fn a_lost_posting_is_one_postings_finding_and_clean_after_the_repair() {
+    let mut env = start().await;
+    let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let deleted = env
+        .mongo()
+        .collection::<Document>("postings")
+        .delete_one(
+            doc! { "account_id": a, "booking_date": D.to_string(), "posting_type": "deposit" },
+        )
+        .await
+        .unwrap()
+        .deleted_count;
+    assert_eq!(deleted, 1);
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), all_three(D));
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    assert_eq!(
+        rs["postings"],
+        json!([{ "account_id": a, "posting_type": "deposit", "adjustment": false,
+                 "count": 1, "amount": "100", "store_count": 0, "store_amount": "0" }]),
+        "{rs}"
+    );
+    assert_eq!(rs["positions"], json!([]), "{rs}");
+
+    readstore::repair::mark(&env.store, a, D).await.unwrap();
+    let done = env.handler.retry_due(Timestamp::now()).await.unwrap();
+    assert!(
+        matches!(done[..], [(id, Outcome::Repaired { .. })] if id == a),
+        "{done:?}"
+    );
+    let c = recon::check(&env.run_config(), T, D, None).await.unwrap();
+    assert!(c.clean(), "{c:?}");
+    // A's positions now come from the repair's snapshot, which has no day: not compared
+    let rs_now = c.readstore.unwrap();
+    assert_eq!((rs_now.compared, rs_now.not_comparable), (2, vec![a]));
+    let one = recon::check(&env.run_config(), T, D, Some(a))
+        .await
+        .unwrap();
+    assert!(one.clean(), "{one:?}");
+    assert_eq!(one.day_end.accounts.counted, 1);
+    assert_eq!(one.readstore.unwrap().not_comparable, vec![a]);
+    // the written object does not change
+    assert_eq!(env.object(Object::ChecksReadstore, D).await.unwrap(), rs);
+}
+
+// 3
+#[tokio::test]
+async fn a_tampered_position_is_one_position_finding() {
+    let mut env = start().await;
+    let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let doc = env.store.account(a).await.unwrap().unwrap();
+    let as_of = doc.positions_as_of.unwrap();
+    assert_eq!(
+        (as_of.day.as_deref(), as_of.late),
+        (Some("2027-01-04"), Some(false))
+    );
+    let wrong = readstore::store::to_decimal128(dec!(999)).unwrap();
+    env.mongo()
+        .collection::<Document>("accounts")
+        .update_one(
+            doc! { "_id": a },
+            doc! { "$set": { "positions.balance": wrong } },
+        )
+        .await
+        .unwrap();
+    let out = env.pass().pass().await.unwrap();
+    assert_eq!(written(&out), all_three(D));
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    let positions = rs["positions"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "{rs}");
+    assert_eq!(positions[0]["account_id"], a);
+    assert_eq!(positions[0]["position"], "balance");
+    assert_eq!(positions[0]["as_of"], "2027-01-04");
+    assert_eq!(positions[0]["store"], "999");
+    assert_ne!(positions[0]["ledger"], "999");
+    assert_eq!(rs["postings"], json!([]), "{rs}");
+}
+
+// 4
+#[tokio::test]
+async fn a_document_that_moves_before_confirmation_makes_the_object_wait() {
+    let mut env = start().await;
+    let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let postings = env.mongo().collection::<Document>("postings");
+    let filter = doc! { "account_id": a, "booking_date": D.to_string(), "posting_type": "deposit" };
+    let lost = postings.find_one(filter.clone()).await.unwrap().unwrap();
+    postings.delete_one(filter).await.unwrap();
+
+    let mut pass = env.pass();
+    pass.list().await.unwrap();
+    let due = pass.due_days(T).await.unwrap();
+    assert_eq!(due.due, [D]);
+    assert!(matches!(
+        pass.day_end_step(T, D).await.unwrap(),
+        Step::Written(_)
+    ));
+    let ReadstoreStep::Compared(compared) = pass.readstore_step(T, D).await.unwrap() else {
+        panic!("compared")
+    };
+    assert_eq!(compared.flagged, BTreeSet::from([a]));
+    assert_eq!(compared.check.postings.len(), 1);
+
+    // between the bulk read and the confirmation, the store puts the posting back and the
+    // document moves on
+    postings.insert_one(lost).await.unwrap();
+    env.mongo()
+        .collection::<Document>("accounts")
+        .update_one(doc! { "_id": a }, doc! { "$inc": { "rev": 1 } })
+        .await
+        .unwrap();
+    match pass.confirm(&compared).await.unwrap() {
+        Step::Held(h) => {
+            assert_eq!(
+                (h.cause, h.day, h.accounts),
+                (Cause::ReadstorePending, D, vec![a])
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.object(Object::ChecksReadstore, D).await, None);
+
+    let out = pass.pass().await.unwrap();
+    assert!(
+        written(&out).contains(&path(Object::ChecksReadstore, D)),
+        "{out:?}"
+    );
+    clean_readstore(&env.object(Object::ChecksReadstore, D).await.unwrap());
+}
+
+// 5
+#[tokio::test]
+async fn a_pending_account_is_the_only_document_read_again() {
+    let mut env = start().await;
+    let [_, b, _] = env.day_d(AMOUNTS, &v2()).await;
+    let held = env.feed_store_but(is_day_closed(b)).await;
+    env.feed_gl().await;
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert!(!written(&out).contains(&path(Object::ChecksReadstore, D)));
+    assert_eq!(env.object(Object::ChecksReadstore, D).await, None);
+    let waiting = held_by(&out, Cause::ReadstorePending);
+    assert_eq!(waiting[0].accounts, vec![b], "{out:?}");
+
+    env.deliver(&held).await;
+    // MongoDB's profiler records every read of the second pass
+    let db = env.mongo();
+    db.run_command(doc! { "profile": 2 }).await.unwrap();
+    let out = pass.pass().await.unwrap();
+    db.run_command(doc! { "profile": 0 }).await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::ChecksReadstore, D)])
+    );
+    let reads: Vec<Document> = db
+        .collection::<Document>("system.profile")
+        .find(doc! { "ns": "readstore.accounts", "command.find": "accounts" })
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(!reads.is_empty());
+    for r in &reads {
+        let filter = r
+            .get_document("command")
+            .unwrap()
+            .get_document("filter")
+            .unwrap();
+        assert_eq!(
+            filter,
+            &doc! { "_id": { "$in": [b] } },
+            "only B is read again: {reads:?}"
+        );
+    }
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    clean_readstore(&rs);
+    assert_eq!(rs["compared"], 3, "{rs}");
+}
+
+// 6
+#[tokio::test]
+async fn a_gl_that_is_not_running_holds_only_its_check() {
+    let mut env = start().await;
+    let ids = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::DayEnd, D), path(Object::ChecksReadstore, D)])
+    );
+    let waiting = held_by(&out, Cause::GlManifest);
+    assert_eq!(waiting.len(), 1, "{out:?}");
+    assert_eq!(
+        (waiting[0].day, waiting[0].accounts.clone()),
+        (D, sorted(&ids))
+    );
+    assert_eq!(env.object(Object::ChecksGl, D).await, None);
+
+    // the GL runs
+    assert_eq!(env.feed_gl().await, [(T, D)]);
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), BTreeSet::from([path(Object::ChecksGl, D)]));
+    assert!(out.held.is_empty(), "{out:?}");
+    clean_gl(&env.object(Object::ChecksGl, D).await.unwrap());
+}
+
+// 7
+#[tokio::test]
+async fn a_failed_day_end_holds_the_transit_day_until_the_ledger_repair() {
+    let mut env = start().await;
+    let [_, _, c] = env
+        .day_d([dec!(100), dec!(200), dec!(950000)], &broken_v2())
+        .await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let mut pass = env.pass_with(Duration::from_secs(1));
+    let out = pass.pass().await.unwrap();
+    assert!(out.written.is_empty(), "{out:?}");
+    assert_eq!(
+        out.held,
+        vec![Held {
+            transit: T,
+            day: D,
+            cause: Cause::LedgerDayEnd,
+            accounts: vec![c],
+            detail: None,
+        }]
+    );
+    assert!(out.overdue.is_empty());
+    env.clock.advance(Duration::from_secs(1));
+    let out = pass.pass().await.unwrap();
+    assert_eq!(out.overdue, vec![(T, D, Cause::LedgerDayEnd)]);
+    assert!(env.objects().await.is_empty());
+
+    // the operator's fix: C rolls day D late
+    env.at("2027-01-05T10:00").await;
+    env.sweep(&v2(), &[c]).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), all_three(D));
+    assert!(out.held.is_empty(), "{out:?}");
+    assert!(out.overdue.is_empty(), "{out:?}");
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    clean_readstore(&rs);
+    // C's close of D was late: its positions are not compared
+    assert_eq!(rs["not_comparable"], json!([c]), "{rs}");
+    clean_gl(&env.object(Object::ChecksGl, D).await.unwrap());
+}
+
+/// The backends whose `application_name` is `name`.
+async fn backends(c: &Client, name: &str) -> Vec<i32> {
+    c.query(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+        &[&name],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
+}
+
+// 8
+#[tokio::test]
+async fn one_recon_holds_the_lock_and_stops_when_it_is_lost() {
+    let env = start().await;
+    let (stop, stopped) = watch::channel(false);
+    let first = tokio::spawn(recon::run(env.run_config(), stopped.clone()));
+    eventually("the lock's connection is named hptp-recon", || async {
+        !backends(&env.client, recon::lock::APPLICATION_NAME)
+            .await
+            .is_empty()
+    })
+    .await;
+    assert_eq!(
+        recon::run(env.run_config(), stopped.clone()).await,
+        Err(ReconError::Busy)
+    );
+    let pids = backends(&env.client, "hptp-recon").await;
+    assert_eq!(pids.len(), 1);
+    env.client
+        .execute("SELECT pg_terminate_backend($1)", &[&pids[0]])
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("run stops within 30 s")
+        .unwrap();
+    assert!(matches!(ended, Err(ReconError::LockLost(_))), "{ended:?}");
+    drop(stop);
+}
+
+/// `recon::run` until the day's three objects are written, then stopped.
+async fn run_until(config: RunConfig, bucket: Arc<InMemory>, day: Date) {
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(recon::run(config, stopped));
+    eventually("the day's three objects", || async {
+        let mut n = 0;
+        for o in Object::ALL {
+            if bucket.head(&Path::from(path(o, day))).await.is_ok() {
+                n += 1;
+            }
+        }
+        n == 3
+    })
+    .await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+// 9
+#[tokio::test]
+async fn a_restart_rewrites_nothing() {
+    let (recorder, metrics) = telemetry::recorder(&[]);
+    let _recording = ::metrics::set_default_local_recorder(&recorder);
+    let mut env = start().await;
+    let ids = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    run_until(env.run_config(), env.recon_bucket.clone(), D).await;
+    let first = env.objects().await;
+    assert_eq!(first.keys().cloned().collect::<BTreeSet<_>>(), all_three(D));
+
+    // the next day, after a restart: the ledger is read again, day D is not written again
+    env.at("2027-01-06T00:10").await;
+    env.sweep(&v2(), &ids).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    run_until(env.run_config(), env.recon_bucket.clone(), D1).await;
+    let second = env.objects().await;
+    assert_eq!(second.len(), 6);
+    for (k, v) in &first {
+        assert_eq!(&second[k], v, "{k}");
+    }
+    let text = metrics.render();
+    assert!(text.contains("hptp_recon_reports_total 2"), "{text}");
+    assert!(text.contains("hptp_recon_checks_total 4"), "{text}");
+    // a write of the same bytes is a replay
+    let store = Store::new(env.recon_bucket.clone());
+    let replay: Vec<(String, String)> = first
+        .iter()
+        .map(|(k, v)| (k.clone(), String::from_utf8(v.clone()).unwrap()))
+        .collect();
+    assert!(store.write_once(&replay).await.unwrap().is_empty());
+    assert_eq!(env.objects().await, second);
+    // and a fresh pass finds nothing to do
+    let out = env.pass().pass().await.unwrap();
+    assert!(out.written.is_empty(), "{out:?}");
+}
+
+// 10
+#[tokio::test]
+async fn a_rules_file_missing_a_kept_type_refuses_the_start() {
+    let rules = std::fs::read_to_string(rules_path()).unwrap();
+    let mut file: Value = serde_json::from_str(&rules).unwrap();
+    file["rules"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["posting_type"] != "fee");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rules.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    let config = RunConfig {
+        // never reached: the start checks come first
+        ledger_url: "postgres://nobody@127.0.0.1:1/none".into(),
+        products: Products::new([v2().product().clone()]),
+        gl_rules: Rules::load(&path).unwrap(),
+        first_day: D,
+        recon: Arc::new(InMemory::new()),
+        gl: Arc::new(InMemory::new()),
+        mongodb_uri: "mongodb://127.0.0.1:1".into(),
+        mongodb_database: "readstore".into(),
+        every: Duration::from_secs(1),
+        settle: Duration::ZERO,
+        chunk: 10,
+        overdue: Duration::from_secs(1),
         archive: None,
         audit_after: jiff::SignedDuration::from_hours(1),
-        sources: Vec::new(),
-    }
-}
-
-async fn start(cl: &Cluster, os: Arc<dyn ObjectStore>) -> Runner {
-    Runner::start(config(cl), Store::new(os), Timestamp::now)
-        .await
-        .unwrap()
-}
-
-/// Each partition's high watermark of `events`.
-fn watermarks(brokers: &str) -> BTreeMap<i32, i64> {
-    use rdkafka::consumer::{BaseConsumer, Consumer};
-    let c: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .create()
-        .unwrap();
-    (0..support::PARTITIONS)
-        .map(|p| {
-            (
-                p,
-                // 0 until Kafka Connect creates the topic with the first event
-                c.fetch_watermarks("events", p, Duration::from_secs(10))
-                    .map_or(0, |w| w.1),
-            )
-        })
-        .collect()
-}
-
-/// Wait until Kafka holds every event the ledger wrote.
-async fn published(cl: &Cluster) {
-    let n = support::written(&cl.client).await.len() as i64;
-    support::eventually("Kafka holds every event written", || async {
-        watermarks(&cl.brokers).values().sum::<i64>() >= n
-    })
-    .await;
-}
-
-/// Step the runner until `until`, within 120 s.
-async fn step(r: &mut Runner, until: impl Fn(&Runner) -> bool) {
-    tokio::time::timeout(Duration::from_secs(120), r.step(until))
-        .await
-        .expect("within 120 s")
-        .unwrap();
-}
-
-/// Every partition read up to `marks`.
-fn read_to(r: &Runner, marks: &BTreeMap<i32, i64>) -> bool {
-    marks
-        .iter()
-        .all(|(p, m)| *m == 0 || r.offsets().get(p).is_some_and(|o| o >= m))
-}
-
-fn reported(r: &Runner) -> Option<Date> {
-    r.recon.reported().get(&TRANSIT).copied()
-}
-
-/// A GL that has closed day 1 only, with nothing in it, and records the accounts it is asked
-/// with.
-#[derive(Default)]
-struct GlClosedDay1(std::sync::Mutex<Vec<(Date, Vec<i64>)>>);
-
-impl Source for GlClosedDay1 {
-    fn name(&self) -> &str {
-        "gl"
-    }
-    fn day<'a>(
-        &'a self,
-        _: i32,
-        day: Date,
-        counted: &'a [i64],
-    ) -> BoxFuture<'a, Result<Option<SourceDay>, ReconError>> {
-        self.0.lock().unwrap().push((day, counted.to_vec()));
-        let answer = (day == D1).then(|| SourceDay {
-            accounts: BTreeSet::new(),
-            failed: BTreeSet::new(),
-            totals: BTreeMap::new(),
-            posting_types: None,
-            damaged: Vec::new(),
-        });
-        Box::pin(async move { Ok(answer) })
-    }
-}
-
-#[tokio::test]
-async fn reconciliation_reports_each_day_and_finds_no_break() {
-    let (mut cl, s3) = tokio::join!(support::start(), minio(&["recon"]));
-    let ids = history_to_day_2(&mut cl).await;
-    published(&cl).await;
-    let os = s3.store("recon");
-    let gl = Arc::new(GlClosedDay1::default());
-    let mut cfg = config(&cl);
-    cfg.sources = vec![gl.clone()];
-    let mut r = Runner::start(cfg, Store::new(os.clone()), Timestamp::now)
-        .await
-        .unwrap();
-    let marks = watermarks(&cl.brokers);
-    step(&mut r, |r| reported(r) == Some(D2) && read_to(r, &marks)).await;
-    fix_c(&mut cl, &ids).await;
-    published(&cl).await;
-    let marks = watermarks(&cl.brokers);
-    step(&mut r, |r| read_to(r, &marks)).await;
-    assert_eq!(
-        reported(&r),
-        Some(D2),
-        "day 3 waits until its accounts close it"
-    );
-    close_day_3(&mut cl, &ids).await;
-    published(&cl).await;
-    step(&mut r, |r| reported(r) == Some(D3)).await;
-    r.settle().await.unwrap();
-    assert_eq!(r.repairs, 0);
-
-    let all = reports(os.as_ref()).await;
-    for day in [D1, D2, D3] {
-        let v = day_end(&all, day).unwrap_or_else(|| panic!("a report for {day}"));
-        assert_eq!(v["balanced"], true, "{day}: {v}");
-        assert_eq!(v["position_breaks"], serde_json::json!([]), "{day}");
-        assert_eq!(v["accounts"]["counted"], 3, "{day}");
-        assert_eq!(
-            report_lines(&v),
-            ledger_lines(&cl.client, day).await,
-            "{day}"
-        );
-    }
-    for day in [D1, D2] {
-        let v = day_end(&all, day).unwrap();
-        assert_eq!(
-            v["accounts"]["failed"],
-            serde_json::json!([ids[2]]),
-            "{day}"
-        );
-    }
-    assert_eq!(
-        day_end(&all, D3).unwrap()["accounts"]["failed"],
-        serde_json::json!([])
-    );
-    assert!(
-        all.keys().all(|k| !k.contains("/late/")),
-        "{:?}",
-        all.keys()
-    );
-
-    // the GL is asked with the accounts counted; its check is written for the day it closed
-    let mut sorted = ids.clone();
-    sorted.sort();
-    assert!(gl.0.lock().unwrap().iter().all(|(_, c)| *c == sorted));
-    let check = |day: Date| {
-        all.get(&format!(
-            "reports/dt={day}/transit={TRANSIT}/checks-gl.json"
-        ))
-        .map(|b| serde_json::from_slice::<Value>(b).unwrap())
+        metrics_addr: None,
+        clock: Arc::new(ManualClock::default()),
     };
-    let c = check(D1).expect("the GL's check of day 1");
-    assert_eq!(c["missing_accounts"], serde_json::json!(sorted));
-    assert_ne!(c["differences"], serde_json::json!([]));
-    assert_eq!(check(D2), None, "the GL has not closed day 2");
-    let waiting: Vec<Date> = r.checker.waiting().into_iter().map(|w| w.1).collect();
-    assert_eq!(waiting, vec![D2, D3]);
-}
-
-#[tokio::test]
-async fn a_restart_resumes_from_the_checkpoint_and_rewrites_nothing() {
-    let (mut cl, s3) = tokio::join!(support::start(), minio(&["restarted", "whole"]));
-    let ids = history_to_day_2(&mut cl).await;
-    published(&cl).await;
-    let marks = watermarks(&cl.brokers);
-    // the same history, read by a runner that is never stopped
-    let whole_os = s3.store("whole");
-    let mut whole = start(&cl, whole_os.clone()).await;
-    step(&mut whole, |r| {
-        reported(r) == Some(D2) && read_to(r, &marks)
-    })
-    .await;
-
-    let os = s3.store("restarted");
-    let mut first = start(&cl, os.clone()).await;
-    step(&mut first, |r| {
-        reported(r) == Some(D2) && read_to(r, &marks)
-    })
-    .await;
-    first.settle().await.unwrap();
-    drop(first);
-
-    fix_c(&mut cl, &ids).await;
-    close_day_3(&mut cl, &ids).await;
-    published(&cl).await;
-    let mut second = start(&cl, os.clone()).await;
-    step(&mut second, |r| reported(r) == Some(D3)).await;
-    second.settle().await.unwrap();
-    assert_eq!(second.repairs, 0);
-    step(&mut whole, |r| reported(r) == Some(D3)).await;
-    whole.settle().await.unwrap();
-
-    let restarted = reports(os.as_ref()).await;
-    assert_eq!(restarted, reports(whole_os.as_ref()).await);
-    assert_eq!(restarted.len(), 3, "{:?}", restarted.keys());
-
-    // with the checkpoint lost, no day is reported again and no report changes
-    os.delete(&Path::from(recon::store::CHECKPOINT))
-        .await
-        .unwrap();
-    let mut third = start(&cl, os.clone()).await;
-    let marks = watermarks(&cl.brokers);
-    step(&mut third, |r| read_to(r, &marks)).await;
-    third.settle().await.unwrap();
-    assert_eq!(reported(&third), Some(D3));
-    assert!(third.written.is_empty(), "{:?}", third.written);
-    assert_eq!(reports(os.as_ref()).await, restarted);
-
-    // S3 keeps a report written once: the same bytes are a replay, other bytes are refused
-    let path = format!("reports/dt={D1}/transit={TRANSIT}/day-end.json");
-    let same = String::from_utf8(restarted[&path].clone()).unwrap();
-    let store = Store::new(os.clone());
-    assert!(
-        store
-            .write_once(&[(path.clone(), same)])
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let other = vec![(path.clone(), "{}".to_string())];
-    assert_eq!(store.write_once(&other).await.unwrap(), vec![path]);
-    assert_eq!(reports(os.as_ref()).await, restarted);
-}
-
-/// Produce `value` to `events` keyed by `account`, as Debezium's Java producer partitions it.
-async fn produce(brokers: &str, account: i64, value: &str) {
-    let producer: FutureProducer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("partitioner", "murmur2_random")
-        .create()
-        .unwrap();
-    let key = account.to_string();
-    producer
-        .send(
-            FutureRecord::to("events").key(&key).payload(value),
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(|(e, _)| e)
-        .unwrap();
-}
-
-#[tokio::test]
-async fn a_rewritten_version_is_repaired_and_the_report_is_right() {
-    let (mut cl, s3) = tokio::join!(support::start(), minio(&["recon"]));
-    let good = v2();
-    at(&cl.client, "2027-01-04T10:00").await;
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        ids.push(open_account(&mut cl.client, &good).await);
+    let (_stop, stopped) = watch::channel(false);
+    match recon::run(config, stopped).await {
+        Err(ReconError::Config(m)) => assert!(m.contains("fee"), "{m}"),
+        other => panic!("{other:?}"),
     }
-    for (id, amount) in ids.iter().zip([dec!(100), dec!(200), dec!(300)]) {
-        deposit(&mut cl.client, &good, *id, amount, D1).await;
-    }
-    published(&cl).await;
-    let os = s3.store("recon");
-    let mut r = start(&cl, os.clone()).await;
-    let marks = watermarks(&cl.brokers);
-    step(&mut r, |r| read_to(r, &marks)).await;
-
-    // a copy of A's last event, a deposit, with another amount
-    let a = ids[0];
-    let last: String = cl
-        .client
-        .query_one(
-            "SELECT payload FROM test.outbox WHERE account_id = $1 ORDER BY id DESC LIMIT 1",
-            &[&a],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let mut copy: Value = serde_json::from_str(&last).unwrap();
-    assert_eq!(copy["event_type"], "deposited");
-    copy["amount"] = "999".into();
-    produce(&cl.brokers, a, &copy.to_string()).await;
-    step(&mut r, |r| r.repairs == 1).await;
-
-    at(&cl.client, "2027-01-05T00:10").await;
-    sweep(&mut cl.client, &good, &ids).await;
-    published(&cl).await;
-    step(&mut r, |r| reported(r) == Some(D1)).await;
-    r.settle().await.unwrap();
-    assert_eq!(r.repairs, 1);
-    let v = day_end(&reports(os.as_ref()).await, D1).unwrap();
-    assert_eq!(v["ledger_breaks"], serde_json::json!([]), "{v}");
-    assert_eq!(v["balanced"], true, "{v}");
-    assert_eq!(v["accounts"]["repaired"], serde_json::json!([a]));
-    assert_eq!(report_lines(&v), ledger_lines(&cl.client, D1).await);
 }

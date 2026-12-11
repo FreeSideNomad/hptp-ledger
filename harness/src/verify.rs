@@ -18,7 +18,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::observe::Seen;
-use crate::outputs::{GlRead, LedgerRead, Outputs, ReadStoreRead, ReconRead, SOURCES, Totals};
+use crate::outputs::{GlRead, LedgerRead, Outputs, ReadStoreRead, ReconRead, Totals};
 
 /// Which check found something (the control API's `Finding.check`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -788,6 +788,10 @@ pub struct Scope<'a> {
     pub last: Date,
     /// The accounts whose postings V4 and V6 compare one by one.
     pub sample: Sample,
+    /// The ledger's ids of the accounts a fault of the run touched
+    /// ([`crate::faults::touched_accounts`]): only these may be in a read-store check's
+    /// `not_comparable` (V9).
+    pub touched: BTreeSet<i64>,
 }
 
 /// A seeded sample of the accounts, by opening `txn_id` (spec, V4: "a seeded 1% sample in
@@ -876,6 +880,8 @@ pub struct TruthAccount {
 pub struct Truth {
     pub accounts: BTreeMap<i64, TruthAccount>,
     pub keys: Vec<(i32, Date)>,
+    /// The scope's [`Scope::touched`].
+    pub touched: BTreeSet<i64>,
 }
 
 /// An event's name and item for a posting (the index's "Events"), from the model's table.
@@ -964,6 +970,7 @@ impl Truth {
         Truth {
             accounts,
             keys: scope.keys(),
+            touched: scope.touched.clone(),
         }
     }
 
@@ -1455,10 +1462,8 @@ pub fn gl(truth: &Truth, gl: &GlRead) -> Vec<Finding> {
     findings
 }
 
-/// V8 (spec): every (transit, day) has `day-end.json`; its totals and lines equal the truth's;
-/// `accounts.counted` is the number counted; `accounts.failed`, `accounts.repaired`,
-/// `position_breaks` and `ledger_breaks` are empty (each entry a finding with its account, for
-/// [`Allowed`]); `balanced` is true.
+/// V8 (spec): every (transit, day) has `day-end.json`, of that transit and day;
+/// `accounts.counted` is the number counted; its totals and lines equal the truth's.
 pub fn report(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
     let mut findings: Vec<Finding> = recon
         .errors
@@ -1486,34 +1491,6 @@ pub fn report(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
                     r.accounts.counted
                 ),
             )));
-        }
-        for a in &r.accounts.failed {
-            findings.push(at(Finding::new(Check::V8, "in accounts.failed").account(*a)));
-        }
-        for a in &r.accounts.repaired {
-            findings.push(at(
-                Finding::new(Check::V8, "in accounts.repaired").account(*a)
-            ));
-        }
-        for b in &r.position_breaks {
-            findings.push(at(Finding::new(
-                Check::V8,
-                format!(
-                    "position break: {} on {} reported {:?}, recomputed {}",
-                    b.position, b.day, b.reported, b.recomputed
-                ),
-            )
-            .account(b.account_id)));
-        }
-        for b in &r.ledger_breaks {
-            findings.push(at(Finding::new(
-                Check::V8,
-                format!("ledger break ({:?}): {}", b.kind, b.detail),
-            )
-            .account(b.account_id)));
-        }
-        if !r.balanced {
-            findings.push(at(Finding::new(Check::V8, "not balanced")));
         }
         let mut got = BTreeMap::new();
         for x in &r.totals {
@@ -1560,74 +1537,125 @@ pub fn report(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
     findings
 }
 
-/// The account a `late/<account_id>.json` path names.
-fn late_account(path: &str) -> Option<i64> {
-    path.rsplit('/').next()?.strip_suffix(".json")?.parse().ok()
-}
-
-/// V9 (spec): every (transit, day) has `checks-gl.json` and `checks-readstore.json` with no
-/// `differences`, `missing_accounts`, `unknown_accounts` or `damaged`; `late_day_closed` and
-/// the `late/` files name no account (each a finding with its account, for [`Allowed`]).
+/// V9 (spec): every (transit, day) has `checks-readstore.json` and `checks-gl.json`, of that
+/// transit and day. These are empty: `positions`, `postings` and `unknown_accounts` of the read
+/// store's; `differences`, `missing_accounts`, `unknown_accounts` and `damaged` of the GL's; and
+/// `rules_mismatch` is false. A finding naming one account carries it. `not_comparable` is not a
+/// finding, but an account in it that no fault touched ([`Truth::touched`]) is one: an account
+/// no fault touched always closes on time and is never repaired.
 pub fn checks(truth: &Truth, recon: &ReconRead) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (t, d) in &truth.keys {
         let at = |f: Finding| f.transit(*t).day(*d);
         let day = recon.days.get(&(*t, *d));
-        for source in SOURCES {
-            let Some(c) = day
-                .and_then(|r| r.checks.get(source))
-                .and_then(Option::as_ref)
-            else {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!("no checks-{source}.json"),
-                )));
-                continue;
-            };
-            if !c.differences.is_empty() {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!("checks-{source}: differences {:?}", c.differences),
-                )));
-            }
-            if !c.missing_accounts.is_empty() {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!(
-                        "checks-{source}: missing_accounts {}",
-                        ids(c.missing_accounts.iter().copied())
-                    ),
-                )));
-            }
-            if !c.unknown_accounts.is_empty() {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!(
-                        "checks-{source}: unknown_accounts {}",
-                        ids(c.unknown_accounts.iter().copied())
-                    ),
-                )));
-            }
-            if !c.damaged.is_empty() {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!("checks-{source}: damaged {:?}", c.damaged),
-                )));
-            }
-            for a in &c.late_day_closed {
-                findings.push(at(Finding::new(
-                    Check::V9,
-                    format!("checks-{source}: in late_day_closed"),
-                )
-                .account(*a)));
+        match day.and_then(|r| r.readstore.as_ref()) {
+            None => findings.push(at(Finding::new(Check::V9, "no checks-readstore.json"))),
+            Some(c) => {
+                if (c.transit_id, c.day) != (*t, *d) {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!(
+                            "checks-readstore is of transit {} on {}",
+                            c.transit_id, c.day
+                        ),
+                    )));
+                }
+                for p in &c.positions {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!(
+                            "checks-readstore: position {} at {}: ledger {:?}, store {:?}",
+                            p.position, p.as_of, p.ledger, p.store
+                        ),
+                    )
+                    .account(p.account_id)));
+                }
+                for p in &c.postings {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!(
+                            "checks-readstore: postings {} (adjustment {}): ledger {} for {}, \
+                             store {} for {}",
+                            p.posting_type,
+                            p.adjustment,
+                            p.count,
+                            p.amount,
+                            p.store_count,
+                            p.store_amount
+                        ),
+                    )
+                    .account(p.account_id)));
+                }
+                for a in &c.unknown_accounts {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        "checks-readstore: in unknown_accounts",
+                    )
+                    .account(*a)));
+                }
+                for a in c
+                    .not_comparable
+                    .iter()
+                    .filter(|a| !truth.touched.contains(a))
+                {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        "checks-readstore: in not_comparable, and no fault touched it",
+                    )
+                    .account(*a)));
+                }
             }
         }
-        for path in day.map(|r| r.late.as_slice()).unwrap_or_default() {
-            let f = at(Finding::new(Check::V9, format!("a late arrival: {path}")));
-            findings.push(match late_account(path) {
-                Some(a) => f.account(a),
-                None => f,
-            });
+        match day.and_then(|r| r.gl.as_ref()) {
+            None => findings.push(at(Finding::new(Check::V9, "no checks-gl.json"))),
+            Some(c) => {
+                if (c.transit_id, c.day) != (*t, *d) {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!("checks-gl is of transit {} on {}", c.transit_id, c.day),
+                    )));
+                }
+                if c.rules_mismatch {
+                    findings.push(at(Finding::new(Check::V9, "checks-gl: rules_mismatch")));
+                }
+                for x in &c.differences {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!(
+                            "checks-gl: {} ledger debit {} credit {} legs {}, GL debit {} \
+                             credit {} legs {}",
+                            x.gl_account,
+                            x.debit,
+                            x.credit,
+                            x.legs,
+                            x.gl_debit,
+                            x.gl_credit,
+                            x.gl_legs
+                        ),
+                    )
+                    .account(x.account_id)));
+                }
+                for a in &c.missing_accounts {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        "checks-gl: in missing_accounts",
+                    )
+                    .account(*a)));
+                }
+                for a in &c.unknown_accounts {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        "checks-gl: in unknown_accounts",
+                    )
+                    .account(*a)));
+                }
+                if !c.damaged.is_empty() {
+                    findings.push(at(Finding::new(
+                        Check::V9,
+                        format!("checks-gl: damaged {:?}", c.damaged),
+                    )));
+                }
+            }
         }
     }
     findings

@@ -22,6 +22,7 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use recon::objects::Object;
 use serde::{Deserialize, Serialize};
 
 use crate::control::Phase;
@@ -457,21 +458,16 @@ impl Output {
         Output::ChecksReadstore,
     ];
 
-    /// Its bucket and object path (contract 5; plan 9's report paths).
+    /// Its bucket and object path (contract 5; `recon::objects`).
     pub fn object(self, transit: i32, day: Date) -> (&'static str, String) {
         match self {
             Output::Gl => (
                 GL_BUCKET,
                 format!("gl/dt={day}/transit={transit}/_manifest.json"),
             ),
-            Output::ReconReport => (
-                RECON_BUCKET,
-                format!("reports/dt={day}/transit={transit}/day-end.json"),
-            ),
-            Output::ChecksGl => (RECON_BUCKET, recon::check::path(transit, day, "gl")),
-            Output::ChecksReadstore => {
-                (RECON_BUCKET, recon::check::path(transit, day, "readstore"))
-            }
+            Output::ReconReport => (RECON_BUCKET, Object::DayEnd.path(transit, day)),
+            Output::ChecksGl => (RECON_BUCKET, Object::ChecksGl.path(transit, day)),
+            Output::ChecksReadstore => (RECON_BUCKET, Object::ChecksReadstore.path(transit, day)),
         }
     }
 }

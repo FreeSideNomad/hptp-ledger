@@ -11,23 +11,20 @@ name = "hptp-recon"
 path = "src/main.rs"
 
 [dependencies]
-completeness.workspace = true
 archiver.workspace = true
 ledger.workspace = true
-stages.workspace = true
 transaction-rules.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
-uuid.workspace = true
 tracing.workspace = true
 metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 telemetry.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
-rdkafka.workspace = true
 object_store.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -38,6 +35,8 @@ parquet.workspace = true
 arrow-array.workspace = true
 
 [dev-dependencies]
+completeness.workspace = true
+uuid.workspace = true
 rust_decimal_macros.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true

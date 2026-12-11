@@ -16,6 +16,7 @@ use jiff::civil::{Date, date};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use recon::objects::Object;
 
 const TRANSIT: i32 = 1;
 const DAY: Date = date(2027, 1, 15);
@@ -125,11 +126,8 @@ impl LagSource for Script {
                         &self.gl,
                         format!("gl/dt={DAY}/transit={TRANSIT}/_manifest.json"),
                     ),
-                    Put::DayEnd => (
-                        &self.recon,
-                        format!("reports/dt={DAY}/transit={TRANSIT}/day-end.json"),
-                    ),
-                    Put::Check(source) => (&self.recon, recon::check::path(TRANSIT, DAY, source)),
+                    Put::DayEnd => (&self.recon, Object::DayEnd.path(TRANSIT, DAY)),
+                    Put::Check(source) => (&self.recon, outputs::check_path(TRANSIT, DAY, source)),
                 };
                 store
                     .put(&ObjectPath::from(path), PutPayload::from_static(b"{}"))
@@ -207,11 +205,8 @@ fn after_start(d: &outputs::Drained, at: Option<i64>) -> Option<i64> {
 async fn the_timelines_events_come_in_order() {
     let mut d = drained(Duration::from_secs(60)).await;
     assert!(d.findings.is_empty(), "{:?}", d.findings);
-    // everything there at 8 s, the late/ files unchanged for LATE_QUIET (3 s) after
-    assert_eq!(
-        after_start(&d, d.report.timeline.drain_end_ms),
-        Some(11_000)
-    );
+    // everything there at 8 s: the drain ends at that poll
+    assert_eq!(after_start(&d, d.report.timeline.drain_end_ms), Some(8_000));
     // the driver's parts: the queue empty and the last day's closes before, the verify after
     let start = d.report.timeline.drain_start_ms.unwrap();
     let end = d.report.timeline.drain_end_ms.unwrap();
@@ -278,6 +273,16 @@ async fn a_drain_that_times_out_leaves_the_unfinished_consumers_open() {
     // the GL's day comes at 6 s; the drain gives up at 5 s, past its 4 s timeout
     let d = drained(Duration::from_secs(4)).await;
     assert_eq!(d.findings.len(), 1);
+    // a day recon holds never resolves on its own: the liveness finding names what is missing
+    let detail = &d.findings[0].detail;
+    assert!(
+        detail.contains(&Object::ChecksGl.path(TRANSIT, DAY)),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains(&Object::ChecksReadstore.path(TRANSIT, DAY)),
+        "{detail}"
+    );
     let c = &d.report.per_consumer;
     assert_eq!(c.gl, None);
     assert_eq!(after_start(&d, c.recon.completed_ms), Some(2_000));

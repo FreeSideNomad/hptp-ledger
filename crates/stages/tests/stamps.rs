@@ -59,10 +59,14 @@ fn stages_are_unique_and_buckets_sorted() {
         "request",
         "write_days",
         "store_offset",
-        "day",
+        "put",
         "accept_to_applied",
     ] {
         assert!(STAGES.contains(&s), "{s}");
+    }
+    // recon by query has no stages: it reads no stream
+    for s in ["ledger_read", "checkpoint", "settle"] {
+        assert!(!STAGES.contains(&s), "{s}");
     }
     assert!(STAGE_BUCKETS.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(*STAGE_BUCKETS.last().unwrap(), 3600.0);

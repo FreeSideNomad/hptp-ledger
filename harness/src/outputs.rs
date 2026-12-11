@@ -6,7 +6,8 @@
 //! and `archiver::audit::check`; the read store's `accounts` and `postings` with contract 5's
 //! fields, as its reader user; the GL's manifest and `details.parquet` with contract 5's fields
 //! and columns, every file's length and SHA-256 checked first; reconciliation's objects with
-//! plan 9's types. What is read is plain data, so a check can be given a corrupted copy.
+//! recon's own types (`recon::objects`). What is read is plain data, so a check can be given a
+//! corrupted copy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -105,13 +106,13 @@ pub struct GlRead {
     pub errors: Vec<String>,
 }
 
-/// Reconciliation's objects for one (transit, day): `day-end.json`, `checks-gl.json` and
-/// `checks-readstore.json` (`None` when absent), and the `late/` files' paths.
+/// Reconciliation's objects for one (transit, day): `day-end.json`, `checks-readstore.json`
+/// and `checks-gl.json` (`None` when absent).
 #[derive(Clone, Debug, Default)]
 pub struct ReconDay {
-    pub report: Option<recon::report::DayReport>,
-    pub checks: BTreeMap<String, Option<recon::check::Check>>,
-    pub late: Vec<String>,
+    pub report: Option<recon::objects::DayEnd>,
+    pub readstore: Option<recon::objects::ReadstoreCheck>,
+    pub gl: Option<recon::objects::GlCheck>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,6 +134,15 @@ pub struct Outputs {
 
 /// The sources reconciliation writes a check object for.
 pub const SOURCES: [&str; 2] = ["gl", "readstore"];
+
+/// The path of reconciliation's check object for `source` (one of [`SOURCES`]).
+pub fn check_path(transit: i32, day: Date, source: &str) -> String {
+    let object = match source {
+        "gl" => recon::objects::Object::ChecksGl,
+        _ => recon::objects::Object::ChecksReadstore,
+    };
+    object.path(transit, day)
+}
 
 fn run_days(first: Date, last: Date) -> Vec<Date> {
     first.series(1.day()).take_while(|d| *d <= last).collect()
@@ -532,29 +542,23 @@ async fn json<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Each (transit, day)'s `day-end.json`, check objects and `late/` files.
+/// Each (transit, day)'s three objects (`recon::objects`).
 pub async fn read_recon(store: &dyn ObjectStore, keys: &[(i32, Date)]) -> ReconRead {
+    use recon::objects::Object;
     let mut out = ReconRead::default();
     for (t, d) in keys {
         let mut day = ReconDay::default();
-        let prefix = format!("reports/dt={d}/transit={t}");
-        match json(store, &format!("{prefix}/day-end.json")).await {
+        match json(store, &Object::DayEnd.path(*t, *d)).await {
             Ok(r) => day.report = r,
             Err(e) => out.errors.push(e),
         }
-        for source in SOURCES {
-            match json(store, &recon::check::path(*t, *d, source)).await {
-                Ok(c) => {
-                    day.checks.insert(source.to_string(), c);
-                }
-                Err(e) => out.errors.push(e),
-            }
+        match json(store, &Object::ChecksReadstore.path(*t, *d)).await {
+            Ok(c) => day.readstore = c,
+            Err(e) => out.errors.push(e),
         }
-        let late = ObjectPath::from(format!("{prefix}/late"));
-        let listed: Result<Vec<_>, _> = store.list(Some(&late)).try_collect().await;
-        match listed {
-            Ok(l) => day.late = l.into_iter().map(|m| m.location.to_string()).collect(),
-            Err(e) => out.errors.push(format!("{late}: {e}")),
+        match json(store, &Object::ChecksGl.path(*t, *d)).await {
+            Ok(c) => day.gl = c,
+            Err(e) => out.errors.push(e),
         }
         out.days.insert((*t, *d), day);
     }
@@ -682,8 +686,8 @@ async fn missing(
         let wanted = [
             (gl.as_ref(), gl_manifest(*t, *d)),
             (recon.as_ref(), day_end(*t, *d)),
-            (recon.as_ref(), recon::check::path(*t, *d, "gl")),
-            (recon.as_ref(), recon::check::path(*t, *d, "readstore")),
+            (recon.as_ref(), check_path(*t, *d, "gl")),
+            (recon.as_ref(), check_path(*t, *d, "readstore")),
         ];
         for (store, path) in wanted {
             if present.contains_key(&path) {
@@ -705,7 +709,7 @@ fn gl_manifest(transit: i32, day: Date) -> String {
 }
 
 fn day_end(transit: i32, day: Date) -> String {
-    format!("reports/dt={day}/transit={transit}/day-end.json")
+    recon::objects::Object::DayEnd.path(transit, day)
 }
 
 fn short(items: &[String]) -> String {
@@ -714,25 +718,6 @@ fn short(items: &[String]) -> String {
     } else {
         items.join("; ")
     }
-}
-
-/// How long reconciliation's `late/` files must stay unchanged once everything else is there:
-/// three of its settles in `Local` (a late arrival is read from the ledger, then written at a
-/// settle).
-pub const LATE_QUIET: Duration = Duration::from_secs(3);
-
-/// Every `late/` file reconciliation has written, by path.
-async fn late_files(recon: &dyn ObjectStore) -> Result<BTreeSet<String>, String> {
-    let listed: Vec<_> = recon
-        .list(Some(&ObjectPath::from("reports")))
-        .try_collect()
-        .await
-        .map_err(|e| format!("listing reports/: {e}"))?;
-    Ok(listed
-        .into_iter()
-        .map(|m| m.location.to_string())
-        .filter(|p| p.contains("/late/"))
-        .collect())
 }
 
 /// The suffix of a timeline event for a consumer complete before the drain's first poll.
@@ -907,8 +892,7 @@ impl Tracked {
         let checks = SOURCES
             .iter()
             .map(|source| {
-                let completed =
-                    self.all(keys.iter().map(|(t, d)| recon::check::path(*t, *d, source)));
+                let completed = self.all(keys.iter().map(|(t, d)| check_path(*t, *d, source)));
                 let from = match *source {
                     "gl" => gl,
                     _ => readstore,
@@ -960,10 +944,10 @@ impl Tracked {
 
 /// The drain: polls, every second and for at most `timeout`, until the read store's, the GL's
 /// and the archiver's lag is 0, `observe` has read every message, every (transit, day) of
-/// `first..=last` has the GL's manifest, `day-end.json` and both check objects, and
-/// reconciliation's `late/` files (a fault's late arrivals) have not changed for
-/// [`LATE_QUIET`]. What is still missing then, or a consumer that stopped, is a liveness
-/// finding. The lags are Kafka's ([`KafkaLags`]), the observer's count its record's.
+/// `first..=last` has the GL's manifest, `day-end.json` and both check objects. What is still
+/// missing then, or a consumer that stopped, is a liveness finding: a day reconciliation holds
+/// (a ledger day-end not finished, a read-store account not ready, a GL manifest not written)
+/// never resolves on its own, so the timeout names its missing objects. The lags are Kafka's ([`KafkaLags`]), the observer's count its record's.
 pub async fn drain(
     stack: &dyn Stack,
     observer: &Observer,
@@ -1008,9 +992,6 @@ pub async fn drain_with(
         present: BTreeMap::new(),
         zero_since: BTreeMap::new(),
     };
-    let recon = stack.objects(RECON_BUCKET);
-    // the late files as last listed, and since when they are so
-    let mut late: Option<(BTreeSet<String>, Instant)> = None;
     let findings = loop {
         let stopped = stack.consumer_failures().await;
         if !stopped.is_empty() {
@@ -1021,30 +1002,13 @@ pub async fn drain_with(
         }
         let at = now();
         tracked.first_poll.get_or_insert(at);
-        let (mut left, lags) =
-            missing(stack, lag_source, seen, &keys, &mut tracked.present, at).await;
+        let (left, lags) = missing(stack, lag_source, seen, &keys, &mut tracked.present, at).await;
         if let Some(lags) = &lags {
             tracked.lags(lags, at);
         }
         if left.is_empty() {
-            match late_files(recon.as_ref()).await {
-                Ok(listed) => match &late {
-                    Some((then, since)) if *then == listed && since.elapsed() >= LATE_QUIET => {
-                        tracing::info!("drained in {:?}", start.elapsed());
-                        break vec![];
-                    }
-                    Some((then, _)) if *then == listed => {
-                        left.push("the late/ files settling".into())
-                    }
-                    _ => {
-                        late = Some((listed, Instant::now()));
-                        left.push("the late/ files settling".into());
-                    }
-                },
-                Err(e) => left.push(e),
-            }
-        } else {
-            late = None;
+            tracing::info!("drained in {:?}", start.elapsed());
+            break vec![];
         }
         if start.elapsed() > timeout {
             break vec![Finding::new(

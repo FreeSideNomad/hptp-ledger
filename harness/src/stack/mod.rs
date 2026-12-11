@@ -24,7 +24,7 @@ pub const READSTORE_DB: &str = "readstore";
 /// The consumers, by the names [`Faults::restart_consumer`] takes.
 pub const CONSUMERS: [&str; 4] = ["readstore", "gl", "archiver", "recon"];
 /// The consumer groups whose committed offsets give a consumer's lag (spec, "Consumer lag"),
-/// by consumer. Reconciliation keeps its offsets in its own checkpoint.
+/// by consumer. Reconciliation reads no stream: it queries the stores.
 pub const GROUPS: [(&str, &str); 3] = [
     ("readstore", "readstore"),
     ("gl", "gl"),

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use stages::{
     API_STAGE, ARCHIVER_STAGE, EVENT_STAGE, GL_STAGE, READSTORE_DOCUMENT_BYTES, READSTORE_STAGE,
-    RECON_STAGE, SWEEP_STAGE, WORKER_STAGE,
+    SWEEP_STAGE, WORKER_STAGE,
 };
 
 use super::super::prom::{self, Histogram, Histograms, Prom, Quantile};
@@ -47,12 +47,12 @@ pub const LEGS: [&str; 5] = [
     "accept_to_applied",
 ];
 
-/// The consumers and their stage families.
-pub const CONSUMERS: [(&str, &str); 4] = [
+/// The stream consumers and their stage families. Reconciliation reads no stream and has no
+/// stages: [`consumers`] reports its gauges ([`RECON_GAUGES`]) and its pass time.
+pub const CONSUMERS: [(&str, &str); 3] = [
     ("gl", GL_STAGE),
     ("readstore", READSTORE_STAGE),
     ("archiver", ARCHIVER_STAGE),
-    ("recon", RECON_STAGE),
 ];
 
 /// The step of the report's series over time, in seconds.
@@ -591,7 +591,8 @@ pub async fn split(
 pub struct ConsumerStages {
     pub consumer: String,
     pub stages: Vec<StageRow>,
-    /// Gauges at their most over the interval (recon's).
+    /// Recon's: each of [`RECON_GAUGES`] at its most over the interval (the most of its
+    /// series), and [`RECON_PASS_SECONDS`], the mean pass time over the interval.
     pub gauges: BTreeMap<String, f64>,
     /// The read store's MongoDB round trips per event handled
     /// (`hptp_readstore_mongo_calls_total` over `hptp_readstore_events_total`), and its mean
@@ -600,33 +601,57 @@ pub struct ConsumerStages {
     pub document_bytes_mean: Option<f64>,
 }
 
-/// Recon's gauges.
-pub const RECON_GAUGES: [&str; 3] = [
-    "hptp_recon_reader_queue",
-    "hptp_recon_days_waiting",
-    "hptp_recon_lag",
-];
+/// Recon's gauges: the (transit, day)s due without an object, per object, and the accounts
+/// holding a day, per cause.
+pub const RECON_GAUGES: [&str; 2] = ["hptp_recon_days_pending", "hptp_recon_held_accounts"];
+
+/// Recon's pass time, a histogram: its mean over the interval is reported with the gauges.
+pub const RECON_PASS_SECONDS: &str = "hptp_recon_pass_seconds";
 
 /// Each consumer's own stages over `span`; the sweep's too (as `sweep`).
 pub async fn consumers(prom: &dyn Prom, span: Span) -> Result<Vec<ConsumerStages>, String> {
     let mut out = vec![];
-    for (c, family) in CONSUMERS.iter().chain([("sweep", SWEEP_STAGE)].iter()) {
-        let stages = role(prom, family, span).await?;
+    let roles = CONSUMERS
+        .iter()
+        .map(|(c, family)| (*c, Some(*family)))
+        .chain([("recon", None), ("sweep", Some(SWEEP_STAGE))]);
+    for (c, family) in roles {
+        let stages = match family {
+            Some(family) => role(prom, family, span).await?,
+            None => vec![],
+        };
         let mut gauges = BTreeMap::new();
         let (mut calls, mut bytes) = (None, None);
-        if *c == "recon" {
+        if c == "recon" {
+            let one = |q: String| async move {
+                Ok::<_, String>(
+                    prom::values(prom, &q, &[], span.at_s)
+                        .await?
+                        .into_values()
+                        .next(),
+                )
+            };
             for g in RECON_GAUGES {
                 let q = format!("max(max_over_time({g}[{}s]))", span.secs);
-                if let Some(v) = prom::values(prom, &q, &[], span.at_s)
-                    .await?
-                    .into_values()
-                    .next()
-                {
+                if let Some(v) = one(q).await? {
                     gauges.insert(g.to_string(), v);
                 }
             }
+            let sum = one(format!(
+                "sum(increase({RECON_PASS_SECONDS}_sum[{}s]))",
+                span.secs
+            ))
+            .await?;
+            let count = one(format!(
+                "sum(increase({RECON_PASS_SECONDS}_count[{}s]))",
+                span.secs
+            ))
+            .await?;
+            if let (Some(sum), Some(count)) = (sum, count.filter(|n| *n > 0.0)) {
+                gauges.insert(RECON_PASS_SECONDS.to_string(), sum / count);
+            }
         }
-        if *c == "readstore" {
+        if c == "readstore" {
             let total = |name: &str| {
                 let q = format!("sum(increase({name}[{}s]))", span.secs);
                 async move {
@@ -738,10 +763,11 @@ pub struct ConsumeRate {
     pub per_s: f64,
 }
 
-/// Each consumer's events consumed over `span` (`hptp_<consumer>_events_total`, by job).
+/// Each stream consumer's events consumed over `span` (`hptp_<consumer>_events_total`, by job).
+/// Reconciliation consumes no stream.
 pub async fn consume_rates(prom: &dyn Prom, span: Span) -> Result<Vec<ConsumeRate>, String> {
     let q = format!(
-        "sum by (job) (increase({{__name__=~\"hptp_(gl|readstore|archiver|recon)_events_total\"}}[{}s]))",
+        "sum by (job) (increase({{__name__=~\"hptp_(gl|readstore|archiver)_events_total\"}}[{}s]))",
         span.secs
     );
     let secs = span.secs as f64;

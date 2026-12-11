@@ -24,8 +24,9 @@ const run = (metric: string) => (d: number) => `sum(increase(${metric}[${d}s]))`
 
 // The `worker` label repeats in every worker container (each labels its workers 1..W), so the
 // worker queries keep `instance`; `workers.busy` is unaggregated and carries it already.
-/** The consumers that export `hptp_<consumer>_events_total` and `hptp_<consumer>_stage_seconds`. */
-export const CONSUMERS = ["gl", "readstore", "archiver", "recon"] as const;
+/** The stream consumers, which export `hptp_<consumer>_events_total` and `hptp_<consumer>_stage_seconds`.
+ *  Reconciliation reads no stream: it queries the stores, and shows its days pending. */
+export const CONSUMERS = ["gl", "readstore", "archiver"] as const;
 
 /** Stage seconds per second over 30 s (a stage's share of time) and its p99, for each role (profiling spec, "The UI").
  *  The workers' outer stages carry a `worker` label; the inner ones (per container) do not. */
@@ -67,6 +68,8 @@ export const QUERIES: readonly Query[] = [
   q("readstore", "writes", (d) => `sum by (collection) (increase(hptp_readstore_writes_total[${d}s]))`),
   q("recon", "reports", run("hptp_recon_reports_total")),
   q("recon", "checks", run("hptp_recon_checks_total")),
+  // the (transit, day)s due without an object, for the object most behind: the backlog in days
+  q("recon", "days_pending", "max(hptp_recon_days_pending)"),
   ...stageQueries(),
   ...CONSUMERS.map((c) => q("consume", c, `sum(rate(hptp_${c}_events_total[10s]))`)),
 ];

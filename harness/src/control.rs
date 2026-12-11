@@ -337,7 +337,8 @@ pub const MAX_CONNECTIONS: u32 = 300;
 /// - sweep 1 (`service::sweep::run`);
 /// - GL 2 (`gl::consumer::Io::connect`: its own database and the ledger's repair role);
 /// - read store 1 (`readstore::handler`, the ledger's repair role);
-/// - recon 1 (`recon-reader`, `recon::reader`);
+/// - recon 2 (`recon::lock`'s single-writer lock and `recon::ledger`'s reads, both as the
+///   ledger's repair role);
 /// - Debezium 2 (its replication connection and its JDBC one);
 /// - postgres-exporter 1 (the `metrics` profile);
 /// - harness 4 at most at once (the driver's admin, the measure sampler's admin, the wait
@@ -345,9 +346,9 @@ pub const MAX_CONNECTIONS: u32 = 300;
 /// - PostgreSQL's `superuser_reserved_connections`, 3 by default (the repair and metrics roles
 ///   are not superusers, so they cannot use those slots).
 ///
-/// 12 connections + 3 reserved = 15. Each api's operator connection is the `+ 1` in
+/// 13 connections + 3 reserved = 16. Each api's operator connection is the `+ 1` in
 /// [`check_total`]'s api term, not counted here.
-pub const HEADROOM_CONNECTIONS: u32 = 15;
+pub const HEADROOM_CONNECTIONS: u32 = 16;
 
 /// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
 /// `workers × worker_containers + api_replicas × (api_db_connections + 1)` (each api's pool
@@ -2032,7 +2033,7 @@ mod tests {
             }
         );
         // the stack's defaults: 4 × 8 workers, one api with API_DB_CONNECTIONS 8:
-        // 32 + 1 × (8 + 1) + 15 = 56
+        // 32 + 1 × (8 + 1) + 16 = 57
         assert!(check_total(SHAPE, 1, 8).is_ok());
         let given: Overrides = serde_json::from_value(json!({ "worker_containers": 2 })).unwrap();
         assert_eq!(given.worker_shape(SHAPE).containers, 2);
@@ -2155,20 +2156,20 @@ mod tests {
             containers,
         };
         assert_eq!(MAX_CONNECTIONS, 300);
-        assert_eq!(HEADROOM_CONNECTIONS, 15);
+        assert_eq!(HEADROOM_CONNECTIONS, 16);
         // today's largest worker shape with one api and one connection fits
         assert!(check_total(shape(64, 2), 1, 1).is_ok());
-        // 25 + 4 × (64 + 1 operator) + 15 = 300 fits; one more worker does not
-        assert!(check_total(shape(25, 1), 4, 64).is_ok());
-        let e = check_total(shape(26, 1), 4, 64).unwrap_err();
+        // 24 + 4 × (64 + 1 operator) + 16 = 300 fits; one more worker does not
+        assert!(check_total(shape(24, 1), 4, 64).is_ok());
+        let e = check_total(shape(25, 1), 4, 64).unwrap_err();
         assert!(e.contains("301") && e.contains("300"), "{e}");
         assert!(!e.contains("listener"), "{e}");
         // the review's P3 case: 64 workers and 4 apis of 64 connections each
         assert!(check_total(shape(64, 1), 4, 64).is_err());
         // the workers' own limit still holds
         assert!(check_total(shape(64, 3), 1, 1).is_err());
-        // sync-posting's shapes (one api): 32 idle workers + 32 + 1 operator + 15, and the
-        // default 32 workers + 8 + 1 + 15
+        // sync-posting's shapes (one api): 32 idle workers + 32 + 1 operator + 16, and the
+        // default 32 workers + 8 + 1 + 16
         assert!(check_total(shape(8, 4), 1, 32).is_ok());
         assert!(check_total(shape(4, 8), 1, 8).is_ok());
         // the overrides alone refuse a combination that cannot fit even with one worker

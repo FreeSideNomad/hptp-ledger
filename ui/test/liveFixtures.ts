@@ -43,6 +43,7 @@ export const promOn = (): PollResult => ({
   "readstore.writes": [s(1000, { collection: "accounts" }), s(25000, { collection: "postings" }), s(30, { collection: "rejections" }), s(900, { collection: "position_history" })],
   "recon.reports": [s(4)],
   "recon.checks": [s(9)],
+  "recon.days_pending": [s(2)],
   // stage seconds per second over the last 30 s, and p99 in seconds
   "stages.api": [s(40, { stage: "request" }), s(8, { stage: "prepare" }), s(12, { stage: "execute" }), s(10, { stage: "send" })],
   "stages.api_p99": [s(0.5, { stage: "request" }), s(0.02, { stage: "prepare" }), s(0.03, { stage: "execute" }), s(0.04, { stage: "send" })],
@@ -63,9 +64,7 @@ export const promOn = (): PollResult => ({
   "stages.readstore_p99": [s(0.004, { stage: "write" })],
   "stages.archiver": [s(0.2, { stage: "batch_open" }), s(0.1, { stage: "put" }), s(0.01, { stage: "commit" })],
   "stages.archiver_p99": [s(0.3, { stage: "put" })],
-  "stages.recon": [s(0.1, { stage: "handle" }), s(0.3, { stage: "settle" }), s(0.1, { stage: "checkpoint" }), s(0.15, { stage: "write" }), s(0.2, { stage: "ledger_read" })],
-  "stages.recon_p99": [s(2, { stage: "settle" })],
-  "consume.archiver": [s(410)], "consume.gl": [s(820)], "consume.readstore": [s(1234)], "consume.recon": [s(95)],
+  "consume.archiver": [s(410)], "consume.gl": [s(820)], "consume.readstore": [s(1234)],
 });
 
 /** promOn with its worker queries as `perContainer` workers (labelled 1..n) in each of `instances`. */

@@ -7,12 +7,9 @@ pub enum ReconError {
     UnknownProduct(String),
     /// A posting type the account's product has no non-internal type for.
     UnknownPostingType(String),
-    /// An event's payload is missing a field reconciliation reads, or has one of the wrong type.
-    Malformed(String),
     Ledger(String),
     /// A read-store document or a GL file that recon cannot read as the stores write them.
     Data(String),
-    Kafka(String),
     Store(String),
     /// A setting missing or not readable.
     Config(String),
@@ -27,10 +24,8 @@ impl fmt::Display for ReconError {
         match self {
             ReconError::UnknownProduct(s) => write!(f, "unknown product {s}"),
             ReconError::UnknownPostingType(s) => write!(f, "unknown posting type {s}"),
-            ReconError::Malformed(s) => write!(f, "malformed event: {s}"),
             ReconError::Ledger(s) => write!(f, "ledger: {s}"),
             ReconError::Data(s) => write!(f, "data: {s}"),
-            ReconError::Kafka(s) => write!(f, "kafka: {s}"),
             ReconError::Store(s) => write!(f, "store: {s}"),
             ReconError::Config(s) => write!(f, "config: {s}"),
             ReconError::Busy => write!(f, "another recon holds the lock"),

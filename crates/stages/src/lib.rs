@@ -55,13 +55,6 @@ pub const STAGES: &[&str] = &[
     // archiver
     "batch_open",
     "put",
-    // recon (`handle`, `write` above)
-    "ledger_read",
-    "check",
-    "audit",
-    "checkpoint",
-    "settle",
-    "day",
 ];
 
 pub const API_STAGE: &str = "hptp_api_stage_seconds";
@@ -71,7 +64,6 @@ pub const EVENT_STAGE: &str = "hptp_event_stage_seconds";
 pub const GL_STAGE: &str = "hptp_gl_stage_seconds";
 pub const READSTORE_STAGE: &str = "hptp_readstore_stage_seconds";
 pub const ARCHIVER_STAGE: &str = "hptp_archiver_stage_seconds";
-pub const RECON_STAGE: &str = "hptp_recon_stage_seconds";
 pub const READSTORE_DOCUMENT_BYTES: &str = "hptp_readstore_document_bytes";
 
 /// Upper bounds, in seconds, of every `*_stage_seconds` histogram: 0.1 ms to 3,600 s.

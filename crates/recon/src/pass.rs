@@ -1092,20 +1092,6 @@ impl Pass {
         ];
         self.cache
             .retain(|(t, d), _| *t != transit || keep.contains(&Some(*d)));
-        for cause in [
-            Cause::LedgerDayEnd,
-            Cause::ReadstorePending,
-            Cause::GlManifest,
-        ] {
-            let n: usize = held
-                .iter()
-                .filter(|h| h.cause == cause)
-                .map(|h| h.accounts.len())
-                .sum();
-            metrics::gauge!("hptp_recon_held_accounts",
-                "transit" => transit.to_string(), "cause" => cause.label())
-            .set(n as f64);
-        }
         out.held.extend(held);
         Ok(())
     }
@@ -1162,9 +1148,7 @@ impl Pass {
                 }
             }
         }
-        for (o, n) in Object::ALL.into_iter().zip(pending) {
-            metrics::gauge!("hptp_recon_days_pending", "object" => object_label(o)).set(n as f64);
-        }
+        gauges(pending, &out.held);
         // the next listing starts at the oldest day with an object missing
         self.start_after = self.next.values().min().copied();
         if let Some(s) = self.start_after {
@@ -1275,6 +1259,27 @@ fn object_label(o: Object) -> &'static str {
     }
 }
 
+/// The pass's gauges: `hptp_recon_days_pending{object}` from `pending` (in [`Object::ALL`]'s
+/// order), and `hptp_recon_held_accounts{cause}` summed over the transits of `held`. No id is
+/// ever a label (`telemetry::LABELS`): the overdue log names the transit.
+fn gauges(pending: [usize; 3], held: &[Held]) {
+    for (o, n) in Object::ALL.into_iter().zip(pending) {
+        metrics::gauge!("hptp_recon_days_pending", "object" => object_label(o)).set(n as f64);
+    }
+    for cause in [
+        Cause::LedgerDayEnd,
+        Cause::ReadstorePending,
+        Cause::GlManifest,
+    ] {
+        let n: usize = held
+            .iter()
+            .filter(|h| h.cause == cause)
+            .map(|h| h.accounts.len())
+            .sum();
+        metrics::gauge!("hptp_recon_held_accounts", "cause" => cause.label()).set(n as f64);
+    }
+}
+
 fn discrepancy(source: &'static str, kind: &'static str) {
     metrics::counter!("hptp_recon_discrepancies_total", "source" => source, "kind" => kind)
         .increment(1);
@@ -1344,6 +1349,62 @@ mod tests {
     }
 
     const SETTLE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn recons_metrics_carry_only_bounded_labels() {
+        let (recorder, handle) = telemetry::recorder(&crate::buckets());
+        metrics::with_local_recorder(&recorder, || {
+            let held = [
+                Held::of(1, d("2027-01-04"), Cause::ReadstorePending, vec![7, 8]),
+                Held::of(2, d("2027-01-04"), Cause::ReadstorePending, vec![9]),
+                Held::of(2, d("2027-01-05"), Cause::LedgerDayEnd, vec![10]),
+            ];
+            gauges([1, 2, 3], &held);
+            for kind in [
+                "position",
+                "posting",
+                "gl",
+                "missing_account",
+                "unknown_account",
+                "damaged",
+                "rules",
+            ] {
+                discrepancy("readstore", kind);
+            }
+            for store in ["ledger", "readstore", "gl"] {
+                metrics::histogram!("hptp_recon_query_seconds", "store" => store).record(0.01);
+            }
+            metrics::histogram!("hptp_recon_pass_seconds").record(0.2);
+            crate::store::count_put("reports/dt=2027-01-04/transit=1/day-end.json");
+            crate::store::count_put("reports/dt=2027-01-04/transit=1/checks-gl.json");
+        });
+        let text = handle.render();
+        assert!(
+            telemetry::unexpected_label_names(&text).is_empty(),
+            "{:?}\n{text}",
+            telemetry::unexpected_label_names(&text)
+        );
+        assert!(
+            telemetry::unexpected_label_values(&text).is_empty(),
+            "{text}"
+        );
+        assert!(
+            text.contains("hptp_recon_held_accounts{cause=\"readstore_pending\"} 3"),
+            "summed over the transits: {text}"
+        );
+        assert!(
+            text.contains("hptp_recon_days_pending{object=\"checks-gl\"} 3"),
+            "{text}"
+        );
+        assert!(
+            text.contains("hptp_recon_pass_seconds_bucket"),
+            "a histogram: {text}"
+        );
+        assert!(
+            text.contains("hptp_recon_query_seconds_bucket"),
+            "a histogram: {text}"
+        );
+    }
 
     #[test]
     fn a_due_day_waits_for_the_settle_time_from_when_it_was_first_seen() {

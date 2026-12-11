@@ -15,13 +15,19 @@ use metrics_exporter_prometheus::{
 use std::net::SocketAddr;
 
 /// The only label names any metric may carry: no id (account, transit, transaction) is ever one.
-pub const LABELS: [&str; 7] = [
+/// Recon's are bounded enums too: `cause` (what holds a day), `object` (which of its objects),
+/// `store` (which store a query read), `source` and `kind` (a discrepancy's check and kind).
+pub const LABELS: [&str; 11] = [
     "worker",
     "status",
     "outcome",
     "collection",
     "by",
     "stage",
+    "cause",
+    "object",
+    "store",
+    "source",
     "kind",
 ];
 

@@ -3,7 +3,7 @@ import { useProm } from "../../store/prom";
 import { DASH, fmtMs } from "./format";
 
 // The Stages panel (profiling spec, "The UI"): for the api, each worker container and each
-// consumer, a stacked bar of the last 30 s by stage, and the p99 of each. A bar stacks only a
+// stream consumer, a stacked bar of the last 30 s by stage, and the p99 of each. A bar stacks only a
 // role's top-level stages, which do not contain one another; nested stages are listed beneath.
 
 export interface Seg { stage: string; share: number; p99: number | null }
@@ -15,7 +15,6 @@ const GL = ["wait", "gather", "apply", "store", "commit", "write_days"];
 const ARCHIVER = ["batch_open", "put", "commit"];
 /** The batched read store's loop (readstore spec): `write` sums its collections. */
 const READSTORE = ["wait", "gather", "load", "apply", "write", "repair", "store_offset"];
-const RECON_NESTED = ["check", "audit", "checkpoint", "write", "day"];
 const API_TOP = ["prepare", "execute", "send"];
 
 type Stage = Map<string, number>;
@@ -69,21 +68,7 @@ export function stageBars(v: PollResult): StageBar[] {
 
   const ar = one(v["stages.archiver"]);
   if (ar.size) bars.push({ id: "archiver", segments: pick(ar, one(v["stages.archiver_p99"]), ARCHIVER), nested: [] });
-
-  const rc = one(v["stages.recon"]), rcP = one(v["stages.recon_p99"]);
-  if (rc.size) {
-    const top = pick(rc, rcP, ["handle", "settle"]);
-    bars.push({
-      id: "recon",
-      segments: [...top, { stage: "between", share: Math.max(0, 1 - top.reduce((a, s) => a + s.share, 0)), p99: null }],
-      nested: pick(rc, rcP, RECON_NESTED),
-    });
-    // ledger_read runs on the reader task, concurrently: the reader's busy share, a bar of its own
-    if (rc.has("ledger_read")) {
-      const busy = Math.min(1, rc.get("ledger_read")!);
-      bars.push({ id: "recon reader", segments: [seg("ledger_read", busy, rcP), { stage: "idle", share: 1 - busy, p99: null }], nested: [] });
-    }
-  }
+  // reconciliation reads no stream and records no stages: the diagram shows its days pending
   return bars;
 }
 

@@ -1005,6 +1005,7 @@ impl Driver {
                     first,
                     last,
                     sample: verify::Sample::of(&self.profile),
+                    touched: crate::faults::touched_accounts(&self.schedule, &ids),
                 };
                 let new = verify::outputs(&scope, &read);
                 self.found(control, &mut findings, new);

@@ -1,13 +1,14 @@
 //! The walking skeleton end to end (plan 5s): the ledger, Debezium and Kafka in containers, the
 //! bare consumer checking the chain and repairing from the ledger, checked against the ledger
-//! with reconciliation's version-and-hash check (plan 9).
+//! with contract 3's version-and-hash check (plan 9's reconciliation rule).
 mod support;
 
-use completeness::Diverged;
+use completeness::{AccountProgress, Diverged};
 use jiff::{SignedDuration, Timestamp};
 use ledger::clock::Clock;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::repair::AccountSnapshot;
 use ledger::store::Stamps;
 use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -151,8 +152,25 @@ async fn produce(brokers: &str, account: i64, value: &str) {
         .unwrap();
 }
 
-/// The accounts among `accounts` where the consumer and the ledger disagree, by plan 9's
-/// version-and-hash check (`recon::report::compare_last`); an account one side lacks is one.
+/// Contract 3's version-and-hash rule for a read sent with the account's progress as it is now:
+/// the ledger is behind the version applied, or its hash of the version it is at differs from
+/// the one received for that version (a version whose hash was pruned is not hash-checked).
+fn differs(progress: &AccountProgress, s: &AccountSnapshot) -> bool {
+    if s.version < progress.last {
+        return true;
+    }
+    match progress
+        .hashes
+        .get(&s.version)
+        .and_then(|k| k.hash.as_ref())
+    {
+        Some(h) => s.last_hash.as_ref() != Some(h),
+        None => false,
+    }
+}
+
+/// The accounts among `accounts` where the consumer and the ledger disagree, by contract 3's
+/// version-and-hash rule ([`differs`]); an account one side lacks is one.
 async fn differences(
     cl: &Cluster,
     consumer: &Consumer,
@@ -167,7 +185,7 @@ async fn differences(
             .await
             .unwrap();
         let differs = match (consumer.tracker.get(id), s) {
-            (Some(p), Some(s)) => recon::report::compare_last(p, &s).is_some(),
+            (Some(p), Some(s)) => differs(p, &s),
             _ => true,
         };
         if differs {

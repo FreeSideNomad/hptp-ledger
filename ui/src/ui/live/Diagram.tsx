@@ -57,7 +57,8 @@ export function Diagram() {
     { d: `M970 ${278 + dy} L1010 ${278 + dy}`, color: C.lime, rate: rolls },
     { d: `M1115 ${318 + dy} L1115 ${354 + dy}`, color: C.magenta, rate: kafkaIn },
     { d: `M1010 ${409 + dy} L910 ${409 + dy}`, color: C.magenta, rate: kafkaIn },
-    ...CONSUMER_X.map((x) => ({ d: `M735 ${464 + dy} C735 ${494 + dy}, ${x + 100} ${484 + dy}, ${x + 100} ${consY}`, color: C.magenta, rate: kafkaIn })),
+    // Kafka to each node that reads it: not reconciliation (CONSUMER_X[3]), which queries the stores
+    ...CONSUMER_X.filter((_, i) => i !== 3).map((x) => ({ d: `M735 ${464 + dy} C735 ${494 + dy}, ${x + 100} ${484 + dy}, ${x + 100} ${consY}`, color: C.magenta, rate: kafkaIn })),
     ...CONSUMER_X.slice(0, 4).map((x) => ({ d: `M${x + 100} ${consY + CONSUMER_H} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
   ];
 
@@ -146,8 +147,8 @@ export function Diagram() {
           <Row k="output lag" v={fmtSeconds(outLag?.gl)} />
         </Consumer>
         <Consumer x={CONSUMER_X[2]!} y={consY} name="read store" title="read store" sub="hptp-readstore · group readstore" lag={lag?.readstore} rate={rate("readstore")} />
-        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · own checkpoint" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: CONSUMER_H }}>
-          <Row k="consume" v={rate("recon")} />
+        <Node name="reconciliation" title="reconciliation" sub="hptp-recon · by query" color={T.magenta} box={{ x: CONSUMER_X[3]!, y: consY, w: 200, h: CONSUMER_H }} off={off("recon.days_pending")}>
+          <Row k="days pending" v={val("recon.days_pending", fmt)} />
           <Row k="output lag report" v={fmtSeconds(outLag?.recon_report)} />
           <Row k="output lag checks" v={fmtSeconds(outLag?.recon_checks)} />
         </Node>

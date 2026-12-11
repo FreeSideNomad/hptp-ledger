@@ -468,37 +468,50 @@ impl Schedule {
     }
 
     /// The findings the schedule makes right, and requires nowhere (spec, "Expected findings"):
-    /// cohort A in the GL's `accounts_failed`, in reconciliation's `accounts.failed`, in a
-    /// check's `late_day_closed` and in a `late/` file, on F and F + 1; account X in a report's
-    /// `repaired`. The rewrite's one audit finding is added by the driver once it knows the
-    /// version it rewrote.
+    /// cohort A in the GL's `accounts_failed` on F and F + 1. Reconciliation's checks hold no
+    /// allowance: a lasting discrepancy is never allowed, and an account the schedule touched may
+    /// be in `not_comparable` ([`touched_accounts`]). The rewrite's one audit finding is added by
+    /// the driver once it knows the version it rewrote.
     pub fn allowed(&self) -> Allowed {
         let mut allowed = Allowed::none();
         if let Some(f) = &self.failure {
             let days = [f.day, f.second()];
             for m in &f.cohort_a {
-                for (check, text) in [
-                    (Check::V7, "in accounts_failed"),
-                    (Check::V8, "in accounts.failed"),
-                    (Check::V9, "in late_day_closed"),
-                    (Check::V9, "a late arrival"),
-                ] {
-                    allowed.add(
-                        Rule::new(check)
-                            .opened_by(m.opening_txn)
-                            .on(days)
-                            .detail(text),
-                    );
-                }
+                allowed.add(
+                    Rule::new(Check::V7)
+                        .opened_by(m.opening_txn)
+                        .on(days)
+                        .detail("in accounts_failed"),
+                );
             }
-        }
-        if let Some((_, x)) = self.rewrite {
-            allowed.add(
-                Rule::new(Check::V8)
-                    .opened_by(x.opening_txn)
-                    .detail("in accounts.repaired"),
-            );
         }
         allowed
     }
+
+    /// The opening `txn_id`s of the accounts a fault touches: the day-end failure's cohorts A
+    /// and B, the parked accounts and the rewritten account X, from the same fields as
+    /// [`Schedule::allowed`]. Kills touch no account: they cause only duplicates.
+    pub fn touched(&self) -> BTreeSet<Uuid> {
+        let mut out = BTreeSet::new();
+        if let Some(f) = &self.failure {
+            out.extend(f.cohort_a.iter().map(|m| m.opening_txn));
+            out.extend(f.cohort_b.iter().map(|m| m.opening_txn));
+            out.extend(f.parked().iter().map(|p| p.member.opening_txn));
+        }
+        if let Some((_, x)) = self.rewrite {
+            out.insert(x.opening_txn);
+        }
+        out
+    }
+}
+
+/// The ledger's ids of the accounts a fault of `schedule` touches ([`Schedule::touched`]), by
+/// `ids` (opening `txn_id` to the ledger's id); an account the ledger never opened is left out.
+/// Only these may be in a read-store check's `not_comparable` (V9).
+pub fn touched_accounts(schedule: &Schedule, ids: &BTreeMap<Uuid, i64>) -> BTreeSet<i64> {
+    schedule
+        .touched()
+        .iter()
+        .filter_map(|t| ids.get(t).copied())
+        .collect()
 }

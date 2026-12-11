@@ -1,11 +1,8 @@
-//! Reconciliation. Plan 9's stream consumer (`runner` and the modules it uses), which `main`
-//! still runs, and recon by query (plan 9b) beside it: a periodic job that compares each store
-//! with the ledger by query and writes `day-end.json`, `checks-readstore.json` and
-//! `checks-gl.json` once per transit day. Its entry points are [`run`] and [`check`]; `main`
-//! switches to them in Task 6, when the stream consumer goes.
-pub mod adapters;
+//! Reconciliation by query (plan 9b): a periodic job that compares each store with the ledger
+//! by query and writes `day-end.json`, `checks-readstore.json` and `checks-gl.json` once per
+//! transit day. It reads no Kafka and keeps no checkpoint. Its entry points are [`run`] and
+//! [`check`].
 pub mod audit;
-pub mod check;
 pub mod compare;
 pub mod config;
 pub mod error;
@@ -14,21 +11,15 @@ pub mod ledger;
 pub mod lock;
 pub mod objects;
 pub mod pass;
-pub mod posting;
-pub mod profile;
-pub mod reader;
 pub mod readstore;
-pub mod report;
 pub mod rules;
-pub mod runner;
 pub mod shapes;
-pub mod stamps;
-pub mod state;
 pub mod store;
 
 use config::RunConfig;
 use error::ReconError;
 use jiff::civil::Date;
+use metrics_exporter_prometheus::Matcher;
 use pass::{DayCheck, Pass, Settings, Sources};
 use store::Store;
 use tokio::sync::watch;
@@ -37,6 +28,15 @@ use tokio::sync::watch;
 pub const SECONDS_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
 ];
+
+/// Recon's histograms, `hptp_recon_pass_seconds` and `hptp_recon_query_seconds`, with
+/// [`SECONDS_BUCKETS`], for `telemetry::install`.
+pub fn buckets() -> Vec<telemetry::Buckets<'static>> {
+    ["hptp_recon_pass_seconds", "hptp_recon_query_seconds"]
+        .into_iter()
+        .map(|name| (Matcher::Full(name.into()), SECONDS_BUCKETS))
+        .collect()
+}
 
 fn pass_of(config: &RunConfig) -> Result<Pass, ReconError> {
     Pass::new(

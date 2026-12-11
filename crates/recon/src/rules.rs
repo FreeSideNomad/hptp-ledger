@@ -1,9 +1,8 @@
-//! Which positions reconciliation can recompute from posting events, and how a posting moves them.
+//! Which positions reconciliation compares, and how a posting type moves them.
 use crate::error::ReconError;
-use crate::posting::Posting;
 use ::readstore::body::REPORTABLE_POSITIONS;
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use transaction_rules::{AccountType, Op, Timing};
 
 /// The position rules of one product.
@@ -126,28 +125,6 @@ impl PositionRules {
             positions[*i] += sign * amount;
         }
         Ok(())
-    }
-
-    /// Move `positions` by `p`'s amount, signed by its type's rules.
-    pub fn move_by(&self, positions: &mut [Decimal], p: &Posting) -> Result<(), ReconError> {
-        self.move_by_type(positions, &p.posting_type, p.amount)
-    }
-
-    /// Each checked position whose reported value is not the recomputed one: (position,
-    /// reported, recomputed), in the product's order.
-    pub fn breaks(
-        &self,
-        recomputed: &[Decimal],
-        reported: &BTreeMap<String, Decimal>,
-    ) -> Vec<(String, Option<Decimal>, Decimal)> {
-        self.checked_at
-            .iter()
-            .filter_map(|i| {
-                let name = &self.positions[*i];
-                let r = reported.get(name).copied();
-                (r != Some(recomputed[*i])).then(|| (name.clone(), r, recomputed[*i]))
-            })
-            .collect()
     }
 }
 

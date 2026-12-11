@@ -412,9 +412,12 @@ services:
       minio: { condition: service_healthy }
       mongodb: { condition: service_healthy }
     environment:
-      KAFKA_BROKERS: *brokers
-      LEDGER_REPAIR_URL: *repair-url
+      # recon by query: reads the ledger as ledger_repair (its single-writer lock is taken
+      # there), no Kafka
+      LEDGER_READ_URL: *repair-url
       PRODUCT_PATHS: /app/products/everyday_savings.v2.json
+      # the GL's own rules file, as the gl service mounts it
+      GL_RULES_PATH: /app/products/gl-rules.json
       GL_FIRST_DAY: ${GL_FIRST_DAY}
       S3_ENDPOINT: http://minio:9000
       RECON_BUCKET: recon
@@ -422,7 +425,10 @@ services:
       # ARCHIVE_BUCKET unset: reconciliation's audit off (the harness audits the archive)
       MONGODB_URI: mongodb://recon:${RECON_MONGO_PASSWORD}@mongodb:27017/?authSource=readstore
       MONGODB_DATABASE: readstore
-      SETTLE_EVERY_SECS: "1"
+      # a due day settles 2 s, so the drain does not wait a minute; a day held a minute is
+      # logged as overdue
+      RECON_SETTLE_SECS: "2"
+      RECON_OVERDUE_SECS: "60"
       AWS_ACCESS_KEY_ID: ${MINIO_USER}
       AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD}
       AWS_REGION: us-east-1

@@ -58,10 +58,15 @@ pub const WORKERS: usize = 4;
 /// The archiver's longest open batch: the last batch is written within the drain (the default
 /// 300 s would race `ci`'s 5-minute drain).
 pub const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(2);
-/// How often reconciliation settles.
-const SETTLE_EVERY: Duration = Duration::from_secs(1);
-/// A GL started again after an abort retries its start while the aborted connection's backend
-/// still holds the session's advisory lock (`GlError::Busy`).
+/// Reconciliation's settings in the local stack (`RECON_EVERY_SECS`, `RECON_SETTLE_SECS`,
+/// `RECON_OVERDUE_SECS`): a pass every second, a due day settled for 2 s so the drain does not
+/// wait a minute, and a held day logged as overdue after a minute.
+const RECON_EVERY: Duration = Duration::from_secs(1);
+const RECON_SETTLE: Duration = Duration::from_secs(2);
+const RECON_OVERDUE: Duration = Duration::from_secs(60);
+/// A GL or reconciliation started again after an abort retries its start while the aborted
+/// connection's backend still holds the session's advisory lock (`GlError::Busy`,
+/// `ReconError::Busy`).
 pub const GL_BUSY_RETRY: Duration = Duration::from_millis(200);
 pub const GL_BUSY_LIMIT: Duration = Duration::from_secs(30);
 
@@ -290,37 +295,42 @@ async fn run_archiver(s: Settings, stop: oneshot::Receiver<()>) -> Result<(), St
     .map_err(|e| e.to_string())
 }
 
-/// `recon::runner::Runner::run`, as `hptp-recon` runs it with its audit off (`archive: None`)
-/// and both sources: the GL, and the read store read as contract 5's reader.
+/// `recon::run`, as `hptp-recon` runs it with its audit off (`archive: None`): the ledger read
+/// as `ledger_repair`, the GL's own rules, and the read store read as contract 5's reader. A
+/// start refused with `ReconError::Busy` is retried, as [`run_gl`] does: an aborted recon's lock
+/// is released only when its connection's backend exits.
 async fn run_recon(s: Settings, stop: watch::Receiver<bool>) -> Result<(), String> {
-    topic(&s.brokers).await?;
-    let readstore = recon::adapters::readstore::ReadStoreSource::connect(
-        &s.mongo.reader_uri,
-        &s.mongo.database,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let config = recon::runner::Config {
-        brokers: s.brokers,
-        topic: TOPIC.into(),
-        repair_url: s.repair_db_url,
-        products: vec![product()?],
-        first_day: s.first_day,
-        settle_every: SETTLE_EVERY,
-        archive: None,
-        audit_after: jiff::SignedDuration::from_mins(60),
-        sources: vec![
-            Arc::new(recon::adapters::gl::GlSource::new(objects(
-                &s.minio_endpoint,
-                GL_BUCKET,
-            ))),
-            Arc::new(readstore),
-        ],
+    let config = || -> Result<recon::config::RunConfig, String> {
+        let rules_path = gl_rules_path();
+        Ok(recon::config::RunConfig {
+            ledger_url: s.repair_db_url.clone(),
+            products: recon::ledger::Products::new([product()?]),
+            gl_rules: gl::rules::Rules::load(&rules_path)
+                .map_err(|e| format!("{}: {e}", rules_path.display()))?,
+            first_day: s.first_day,
+            recon: objects(&s.minio_endpoint, RECON_BUCKET),
+            gl: objects(&s.minio_endpoint, GL_BUCKET),
+            mongodb_uri: s.mongo.reader_uri.clone(),
+            mongodb_database: s.mongo.database.clone(),
+            every: RECON_EVERY,
+            settle: RECON_SETTLE,
+            chunk: 10_000,
+            overdue: RECON_OVERDUE,
+            archive: None,
+            audit_after: jiff::SignedDuration::from_mins(60),
+            metrics_addr: None,
+            clock: Arc::new(recon::pass::Monotonic::new()),
+        })
     };
-    let store = recon::store::Store::new(objects(&s.minio_endpoint, RECON_BUCKET));
-    recon::runner::Runner::run(config, store, stop)
-        .await
-        .map_err(|e| e.to_string())
+    let started = Instant::now();
+    loop {
+        match recon::run(config()?, stop.clone()).await {
+            Err(recon::error::ReconError::Busy) if started.elapsed() < GL_BUSY_LIMIT => {
+                tokio::time::sleep(GL_BUSY_RETRY).await;
+            }
+            r => return r.map_err(|e| e.to_string()),
+        }
+    }
 }
 
 /// Starts consumer `name` as a task.

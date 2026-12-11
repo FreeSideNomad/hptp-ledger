@@ -1,5 +1,6 @@
 //! The fault schedule (plan 10, Task 7): unit tests, no stack.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use harness::faults::{
@@ -241,6 +242,64 @@ fn the_schedule_allows_cohort_a_on_f_and_f_plus_1_only() {
     assert!(!allowed.allows(&failed(f.day).account(43), &ids));
     let other = Finding::new(Check::V7, "totals: …").account(42).day(f.day);
     assert!(!allowed.allows(&other, &ids));
+}
+
+#[test]
+fn a_lasting_recon_finding_is_never_allowed() {
+    let s = schedule(&ci());
+    let f = s.failure().unwrap();
+    let (_, x) = s.rewrite().unwrap();
+    let ids = [(f.cohort_a[0].opening_txn, 42), (x.opening_txn, 43)]
+        .into_iter()
+        .collect();
+    let allowed = s.allowed();
+    for (account, day) in [(42, f.day), (42, f.second()), (43, f.repair())] {
+        for f in [
+            Finding::new(Check::V8, "totals: …"),
+            Finding::new(Check::V9, "checks-readstore: position balance at …"),
+            Finding::new(
+                Check::V9,
+                "checks-readstore: in not_comparable, and no fault …",
+            ),
+            Finding::new(Check::V9, "checks-gl: in missing_accounts"),
+        ] {
+            let f = f.account(account).day(day);
+            assert!(!allowed.allows(&f, &ids), "{f}");
+        }
+    }
+}
+
+#[test]
+fn the_touched_accounts_are_both_cohorts_the_parked_and_x() {
+    let s = schedule(&ci());
+    let f = s.failure().unwrap();
+    let (_, x) = s.rewrite().unwrap();
+    let mut want: BTreeSet<Uuid> = f
+        .cohort_a
+        .iter()
+        .chain(&f.cohort_b)
+        .map(|m| m.opening_txn)
+        .collect();
+    want.insert(f.retried.member.opening_txn);
+    want.insert(f.cancelled.member.opening_txn);
+    want.insert(x.opening_txn);
+    assert_eq!(s.touched(), want);
+    assert!(!f.cohort_b.is_empty());
+    // by the ledger's ids; an account the ledger never opened is left out
+    let ids: BTreeMap<Uuid, i64> = want
+        .iter()
+        .skip(1)
+        .zip(100..)
+        .map(|(t, i)| (*t, i))
+        .chain([(Uuid::from_u128(1), 7)])
+        .collect();
+    let touched = harness::faults::touched_accounts(&s, &ids);
+    assert_eq!(touched.len(), want.len() - 1);
+    assert!(!touched.contains(&7));
+    // no faults, nothing touched
+    let mut profile = ci();
+    profile.faults = FaultSet::none();
+    assert!(schedule(&profile).touched().is_empty());
 }
 
 #[test]

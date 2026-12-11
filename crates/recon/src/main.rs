@@ -1,12 +1,11 @@
-//! `hptp-recon`: reconciliation as a process. Settings from the environment
-//! (`recon::config`); SIGTERM or Ctrl-C settles once more and stops with exit 0, an error
-//! exits 1.
+//! `hptp-recon`: reconciliation by query as a process (`recon::run`). Settings from the
+//! environment (`recon::config::RunConfig`); SIGTERM or Ctrl-C stops it with exit 0 at the end
+//! of the current pass, an error (another recon holding the lock, a lost lock) exits 1.
 //!
-//! `hptp-recon check --transit T --day D [--account N]` is recon by query's one-day check
-//! (plan 9b): read-only, its result as JSON on stdout. Exit 0 when clean, 3 with a finding or
+//! `hptp-recon check --transit T --day D [--account N]` is the one-day check: read-only, its
+//! result as JSON on stdout. Exit 0 when clean, 3 with a finding or
 //! a pending account, 2 for bad arguments, 1 for an error.
-use recon::config::{Config, RunConfig};
-use recon::runner::Runner;
+use recon::config::RunConfig;
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -41,22 +40,9 @@ async fn serve() -> Result<(), String> {
         tracing::info!("stopping");
         let _ = stop.send(true);
     });
-    let config = Config::from_env(|k| std::env::var(k).ok())
-        .await
-        .map_err(|e| e.to_string())?;
-    telemetry::install(config.metrics_addr, &[]).await?;
-    tracing::info!(
-        brokers = %config.runner.brokers,
-        topic = %config.runner.topic,
-        products = config.runner.products.len(),
-        first_day = %config.runner.first_day,
-        audit = config.runner.archive.is_some(),
-        sources = config.runner.sources.len(),
-        "starting"
-    );
-    Runner::run(config.runner, config.store, stopped)
-        .await
-        .map_err(|e| e.to_string())
+    let config = RunConfig::from_env(|k| std::env::var(k).ok()).map_err(|e| e.to_string())?;
+    telemetry::install(config.metrics_addr, &recon::buckets()).await?;
+    recon::run(config, stopped).await.map_err(|e| e.to_string())
 }
 
 async fn check(args: &[String]) -> ExitCode {

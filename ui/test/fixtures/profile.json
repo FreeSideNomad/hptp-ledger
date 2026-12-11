@@ -97,13 +97,7 @@
     "repair",
     "store_offset",
     "batch_open",
-    "put",
-    "ledger_read",
-    "check",
-    "audit",
-    "checkpoint",
-    "settle",
-    "day"
+    "put"
   ],
   "summary": [
     "gl: accept → applied 230.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
@@ -966,7 +960,9 @@
           "consumer": "recon",
           "stages": [],
           "gauges": {
-            "hptp_recon_reader_queue": 12.0
+            "hptp_recon_days_pending": 12.0,
+            "hptp_recon_held_accounts": 3.0,
+            "hptp_recon_pass_seconds": 0.5
           },
           "mongo_calls_per_event": null,
           "document_bytes_mean": null
@@ -1068,7 +1064,9 @@
         "consumer": "recon",
         "stages": [],
         "gauges": {
-          "hptp_recon_reader_queue": 12.0
+          "hptp_recon_days_pending": 12.0,
+          "hptp_recon_held_accounts": 3.0,
+          "hptp_recon_pass_seconds": 0.5
         },
         "mongo_calls_per_event": null,
         "document_bytes_mean": null

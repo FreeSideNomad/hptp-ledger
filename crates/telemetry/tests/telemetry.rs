@@ -28,6 +28,22 @@ fn the_collection_label_takes_four_values() {
     );
 }
 
+#[test]
+fn recons_bounded_labels_are_allowed_and_a_transit_is_not() {
+    let ok = concat!(
+        "hptp_recon_days_pending{object=\"checks-gl\"} 1\n",
+        "hptp_recon_held_accounts{cause=\"readstore_pending\"} 2\n",
+        "hptp_recon_query_seconds_bucket{store=\"ledger\",le=\"0.1\"} 3\n",
+        "hptp_recon_discrepancies_total{source=\"readstore\",kind=\"posting\"} 1\n",
+    );
+    assert!(unexpected_label_names(ok).is_empty());
+    assert!(unexpected_label_values(ok).is_empty());
+    assert_eq!(
+        unexpected_label_names("hptp_recon_held_accounts{transit=\"1\",cause=\"x\"} 1\n"),
+        ["transit"]
+    );
+}
+
 /// The only test here that installs the global recorder.
 #[tokio::test]
 async fn install_serves_the_counters_on_its_own_listener() {

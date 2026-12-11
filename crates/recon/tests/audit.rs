@@ -151,10 +151,3 @@ fn days_are_audited_once_their_arrival_day_has_ended_and_the_grace_passed() {
         vec![D2]
     );
 }
-
-#[test]
-fn a_checkpoint_saved_before_the_audit_existed_still_loads() {
-    let old = r#"{"offsets":{},"state":{"progress":[],"accounts":{},"reported":{},"late":[]},"outbox":[]}"#;
-    let cp: recon::store::Checkpoint = serde_json::from_str(old).unwrap();
-    assert_eq!(cp.audited, None);
-}

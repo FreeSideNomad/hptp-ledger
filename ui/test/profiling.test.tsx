@@ -30,13 +30,17 @@ describe("the stage and consume queries", () => {
     expect(q("stages.api_p99")).toBe("histogram_quantile(0.99, sum by (stage, le) (rate(hptp_api_stage_seconds_bucket[30s])))");
     expect(q("stages.worker")).toBe('sum by (instance, stage) (rate(hptp_worker_stage_seconds_sum{worker!=""}[30s]))');
     expect(q("stages.worker_inner")).toBe('sum by (instance, stage) (rate(hptp_worker_stage_seconds_sum{worker=""}[30s]))');
-    for (const c of ["gl", "readstore", "archiver", "recon"]) {
+    for (const c of ["gl", "readstore", "archiver"]) {
       expect(q(`stages.${c}`)).toBe(`sum by (stage) (rate(hptp_${c}_stage_seconds_sum[30s]))`);
       expect(q(`stages.${c}_p99`)).toContain(`hptp_${c}_stage_seconds_bucket`);
     }
   });
-  test("the consume rate of each consumer is its events_total rate", () => {
-    for (const c of ["gl", "readstore", "archiver", "recon"]) expect(q(`consume.${c}`)).toBe(`sum(rate(hptp_${c}_events_total[10s]))`);
+  test("the consume rate of each stream consumer is its events_total rate; recon consumes no stream", () => {
+    for (const c of ["gl", "readstore", "archiver"]) expect(q(`consume.${c}`)).toBe(`sum(rate(hptp_${c}_events_total[10s]))`);
+    const keys = QUERIES.map((x) => `${x.node}.${x.field}`);
+    expect(keys).not.toContain("consume.recon");
+    expect(keys).not.toContain("stages.recon");
+    expect(q("recon.days_pending")).toBe("max(hptp_recon_days_pending)");
   });
 });
 
@@ -63,12 +67,10 @@ describe("Stages", () => {
     expect(bar("read store").segments.find((s) => s.stage === "write")!.p99).toBe(0.004);
     expect(bar("archiver").segments.map((s) => s.stage)).toEqual(["batch_open", "put", "commit"]);
   });
-  test("recon stacks handle, settle and the time between; settle's parts are nested; the reader has a bar of its own", () => {
-    const b = bar("recon");
-    expect(b.segments.map((s) => s.stage)).toEqual(["handle", "settle", "between"]);
-    expect(b.segments[2]!.share).toBeCloseTo(0.6, 5);
-    expect(b.nested.map((s) => s.stage)).toEqual(["checkpoint", "write"]);
-    expect(bar("recon reader").segments.map((s) => s.stage)).toEqual(["ledger_read", "idle"]);
+  test("recon reads no stream: no recon bar and no recon reader bar", () => {
+    const ids = stageBars(promOn()).map((b) => b.id);
+    expect(ids).not.toContain("recon");
+    expect(ids).not.toContain("recon reader");
   });
   test("it renders a bar and a nested list per role, and says metrics off when nothing answers", () => {
     const { getByRole, queryByRole, rerender } = render(<Stages />);
@@ -130,7 +132,11 @@ describe("consumer rates on the diagram", () => {
     expect(within(getByRole("region", { name: "archiver" })).getByText("410/s")).toBeTruthy();
     expect(within(getByRole("region", { name: "GL" })).getByText("820/s")).toBeTruthy();
     expect(within(getByRole("region", { name: "read store" })).getByText("1,234/s")).toBeTruthy();
-    expect(within(getByRole("region", { name: "reconciliation" })).getByText("95/s")).toBeTruthy();
+    // reconciliation queries the stores: its days pending, not a consume rate
+    const recon = within(getByRole("region", { name: "reconciliation" }));
+    expect(recon.getByText("days pending")).toBeTruthy();
+    expect(recon.getByText("2")).toBeTruthy();
+    expect(recon.queryByText("consume")).toBeNull();
     cleanup();
     promStore.getState().set(promOff());
     const off = render(<Diagram />);

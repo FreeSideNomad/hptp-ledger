@@ -57,9 +57,15 @@ fn canned() -> Canned {
             "document_bytes_sum.json",
         ),
         (
-            "max_over_time(hptp_recon_reader_queue",
-            "recon_reader_queue.json",
+            "max_over_time(hptp_recon_days_pending",
+            "recon_days_pending.json",
         ),
+        (
+            "max_over_time(hptp_recon_held_accounts",
+            "recon_held_accounts.json",
+        ),
+        ("hptp_recon_pass_seconds_sum[", "recon_pass_sum.json"),
+        ("hptp_recon_pass_seconds_count[", "recon_pass_count.json"),
         ("count({__name__=~\"hptp_.+\"})", "series_hptp.json"),
         ("count({__name__=~\".+\"})", "series_all.json"),
         ("_events_total\"}[", "events_total.json"),
@@ -549,7 +555,12 @@ async fn the_read_store_over_the_run_and_the_consumers() {
     assert!(close(stage(&rs.stages, "write").share.unwrap(), 0.06));
     assert!(close(rs.document_bytes_mean.unwrap(), 8_000.0));
     let recon = cs.iter().find(|c| c.consumer == "recon").unwrap();
-    assert_eq!(recon.gauges["hptp_recon_reader_queue"], 12.0);
+    assert!(recon.stages.is_empty(), "recon reads no stream: no stages");
+    assert_eq!(recon.gauges["hptp_recon_days_pending"], 12.0);
+    assert_eq!(recon.gauges["hptp_recon_held_accounts"], 3.0);
+    // the mean pass: 50 s over 100 passes
+    assert!(close(recon.gauges["hptp_recon_pass_seconds"], 0.5));
+    assert_eq!(recon.gauges.len(), 3);
     let gl = cs.iter().find(|c| c.consumer == "gl").unwrap();
     assert!(close(stage(&gl.stages, "store").share.unwrap(), 0.2));
     // the drain: rates over its 60 s
