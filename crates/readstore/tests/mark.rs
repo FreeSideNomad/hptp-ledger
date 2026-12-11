@@ -193,6 +193,45 @@ async fn put(
 }
 
 #[tokio::test]
+async fn a_document_without_late_or_with_late_null_reads_late_as_none() {
+    let (_mongo, uri) = mongo().await;
+    let s = support::store(&uri).await;
+    let raw = db(&uri, "readstore")
+        .await
+        .collection::<Document>("accounts");
+    for (id, late) in [(1, None), (2, Some(Bson::Null))] {
+        let mut d = AccountDoc::new(id);
+        d.progress.transit_id = Some(TRANSIT);
+        d.rev = 1;
+        let mut as_of = doc! { "version": 4_i64, "day": "2027-01-04" };
+        if let Some(l) = late {
+            as_of.insert("late", l);
+        }
+        let mut written = mongodb::bson::to_document(&d).unwrap();
+        written.insert("positions_as_of", as_of);
+        raw.insert_one(written).await.unwrap();
+        let as_of = doc_of(&s, id).await.positions_as_of.unwrap();
+        assert_eq!(
+            (as_of.version, as_of.day.as_deref(), as_of.late),
+            (4, Some("2027-01-04"), None),
+            "account {id}"
+        );
+    }
+    // the raw documents are as written: one has no `late`, the other `late: null`
+    let one = raw.find_one(doc! { "_id": 1_i64 }).await.unwrap().unwrap();
+    assert!(
+        !one.get_document("positions_as_of")
+            .unwrap()
+            .contains_key("late")
+    );
+    let two = raw.find_one(doc! { "_id": 2_i64 }).await.unwrap().unwrap();
+    assert_eq!(
+        two.get_document("positions_as_of").unwrap().get("late"),
+        Some(&Bson::Null)
+    );
+}
+
+#[tokio::test]
 async fn the_mark_sets_diverged_lowers_closed_through_and_moves_rev() {
     let (_mongo, uri) = mongo().await;
     let s = support::store(&uri).await;
@@ -269,12 +308,13 @@ async fn the_mark_of_a_missing_account_is_an_error() {
 #[tokio::test]
 async fn the_repair_command_reads_only_the_mongodb_settings() {
     let (_mongo, uri) = mongo().await;
-    let s = support::store(&uri).await;
+    // not the default database, so the command fails if it ignores MONGODB_DATABASE
+    let s = support::store_named(&uri, "other").await;
     put(&s, 7, "2027-01-01", Some("2027-01-20"), None).await;
     let out = Command::new(env!("CARGO_BIN_EXE_hptp-readstore"))
         .env_clear()
         .env("MONGODB_URI", &uri)
-        .env("MONGODB_DATABASE", "readstore")
+        .env("MONGODB_DATABASE", "other")
         .args(["repair", "--account", "7", "--from", "2027-01-10"])
         .output()
         .unwrap();
@@ -292,6 +332,7 @@ async fn the_repair_command_reads_only_the_mongodb_settings() {
     let out = Command::new(env!("CARGO_BIN_EXE_hptp-readstore"))
         .env_clear()
         .env("MONGODB_URI", &uri)
+        .env("MONGODB_DATABASE", "other")
         .args(["repair", "--account", "8", "--from", "2027-01-10"])
         .output()
         .unwrap();
