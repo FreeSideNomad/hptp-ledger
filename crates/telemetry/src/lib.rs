@@ -52,6 +52,34 @@ pub const ANSWER_STATUSES: [&str; 9] = [
 /// The values `collection` may take.
 pub const COLLECTIONS: [&str; 4] = ["accounts", "postings", "rejections", "position_history"];
 
+/// The values recon's `cause` may take: what holds a day.
+pub const CAUSES: [&str; 4] = [
+    "ledger_day_end",
+    "readstore_pending",
+    "gl_manifest",
+    "error",
+];
+
+/// The values recon's `object` may take: which of a day's objects.
+pub const OBJECTS: [&str; 3] = ["day-end", "checks-readstore", "checks-gl"];
+
+/// The values recon's `store` may take: which store a query read.
+pub const STORES: [&str; 3] = ["ledger", "readstore", "gl"];
+
+/// The values recon's `source` may take: which check found a discrepancy.
+pub const SOURCES: [&str; 2] = ["readstore", "gl"];
+
+/// The values recon's `kind` may take: what the discrepancy is.
+pub const RECON_KINDS: [&str; 7] = [
+    "position",
+    "posting",
+    "unknown_account",
+    "gl",
+    "missing_account",
+    "damaged",
+    "rules",
+];
+
 /// How often the recorder's upkeep runs.
 pub const UPKEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -160,8 +188,10 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 /// The label values in rendered Prometheus text that are outside their lists: `outcome` one of
 /// ok, rejected, transient, permanent; `by` command or catch_up; `stage` one of
 /// [`stages::STAGES`]; `status` a three-digit code or one of [`ANSWER_STATUSES`]; `kind` one of
-/// [`KINDS`];
-/// `worker` a positive integer; `collection` one of [`COLLECTIONS`]. Each is `name=value`.
+/// [`KINDS`] (the api's commands) or [`RECON_KINDS`] (recon's discrepancies);
+/// `worker` a positive integer; `collection` one of [`COLLECTIONS`]; recon's `cause`, `object`,
+/// `store` and `source` one of [`CAUSES`], [`OBJECTS`], [`STORES`] and [`SOURCES`]. Each is
+/// `name=value`.
 pub fn unexpected_label_values(text: &str) -> Vec<String> {
     let mut bad = Vec::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
@@ -182,8 +212,12 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
                     (value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()))
                         || ANSWER_STATUSES.contains(&value)
                 }
-                "kind" => KINDS.contains(&value),
+                "kind" => KINDS.contains(&value) || RECON_KINDS.contains(&value),
                 "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),
+                "cause" => CAUSES.contains(&value),
+                "object" => OBJECTS.contains(&value),
+                "store" => STORES.contains(&value),
+                "source" => SOURCES.contains(&value),
                 _ => true,
             };
             if !fine {

@@ -115,6 +115,14 @@ describe("Diagram", () => {
     expect(container.querySelectorAll("path.flow.paused").length).toBeGreaterThan(0);
     expect(container.querySelectorAll("path.flow:not(.paused)").length).toBeGreaterThan(0);
   });
+  test("no edge carries Kafka's rate from reconciliation to the reports bucket; the other consumers keep theirs", () => {
+    promStore.getState().set(promOn());
+    const { container } = render(<Diagram />);
+    const down = (x: number) => container.querySelectorAll(`path.flow[d^="M${x + 100} "]`);
+    // CONSUMER_X = [20, 270, 520, 770, 1020]: archiver, GL, read store above their stores
+    for (const x of [20, 270, 520]) expect(down(x).length).toBe(1);
+    expect(down(770).length).toBe(0);
+  });
   test("with every Prometheus value null the Prometheus-fed counters show a dash and 'metrics off'; the harness's own stay", () => {
     promStore.getState().set(promOff());
     const { getByRole, getAllByText } = render(<Diagram />);

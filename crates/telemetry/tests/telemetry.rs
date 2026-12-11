@@ -44,6 +44,57 @@ fn recons_bounded_labels_are_allowed_and_a_transit_is_not() {
     );
 }
 
+#[test]
+fn recons_label_values_are_closed_lists() {
+    let mut ok = String::new();
+    for cause in [
+        "ledger_day_end",
+        "readstore_pending",
+        "gl_manifest",
+        "error",
+    ] {
+        ok += &format!("hptp_recon_held_accounts{{cause=\"{cause}\"}} 1\n");
+    }
+    for object in ["day-end", "checks-readstore", "checks-gl"] {
+        ok += &format!("hptp_recon_days_pending{{object=\"{object}\"}} 1\n");
+    }
+    for store in ["ledger", "readstore", "gl"] {
+        ok += &format!("hptp_recon_query_seconds_bucket{{store=\"{store}\",le=\"0.1\"}} 1\n");
+    }
+    for source in ["readstore", "gl"] {
+        for kind in [
+            "position",
+            "posting",
+            "unknown_account",
+            "gl",
+            "missing_account",
+            "damaged",
+            "rules",
+        ] {
+            ok += &format!(
+                "hptp_recon_discrepancies_total{{source=\"{source}\",kind=\"{kind}\"}} 1\n"
+            );
+        }
+    }
+    assert!(unexpected_label_values(&ok).is_empty(), "{ok}");
+    let bad = concat!(
+        "hptp_recon_held_accounts{cause=\"1042\"} 1\n",
+        "hptp_recon_days_pending{object=\"7f3a9c\"} 1\n",
+        "hptp_recon_query_seconds_bucket{store=\"42\",le=\"0.1\"} 1\n",
+        "hptp_recon_discrepancies_total{source=\"9001\",kind=\"123456\"} 1\n",
+    );
+    assert_eq!(
+        unexpected_label_values(bad),
+        [
+            "cause=1042",
+            "object=7f3a9c",
+            "store=42",
+            "source=9001",
+            "kind=123456"
+        ]
+    );
+}
+
 /// The only test here that installs the global recorder.
 #[tokio::test]
 async fn install_serves_the_counters_on_its_own_listener() {

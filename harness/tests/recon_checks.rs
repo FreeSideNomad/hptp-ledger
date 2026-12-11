@@ -290,3 +290,29 @@ fn v9_finds_each_gl_finding() {
         one(verify::checks(&truth, &r), Check::V9, account);
     }
 }
+
+#[test]
+fn v9_finds_a_check_object_of_another_transit_or_day() {
+    let truth = truth();
+    let mut r = clean(&truth);
+    the_day(&mut r).readstore.as_mut().unwrap().day = d("2027-02-03");
+    let found = verify::checks(&truth, &r);
+    one(found.clone(), Check::V9, None);
+    assert!(
+        found[0]
+            .detail
+            .starts_with("checks-readstore is of transit"),
+        "{}",
+        found[0]
+    );
+
+    let mut r = clean(&truth);
+    the_day(&mut r).gl.as_mut().unwrap().transit_id = T + 1;
+    let found = verify::checks(&truth, &r);
+    one(found.clone(), Check::V9, None);
+    assert!(
+        found[0].detail.starts_with("checks-gl is of transit"),
+        "{}",
+        found[0]
+    );
+}

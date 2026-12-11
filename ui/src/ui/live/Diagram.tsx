@@ -59,7 +59,9 @@ export function Diagram() {
     { d: `M1010 ${409 + dy} L910 ${409 + dy}`, color: C.magenta, rate: kafkaIn },
     // Kafka to each node that reads it: not reconciliation (CONSUMER_X[3]), which queries the stores
     ...CONSUMER_X.filter((_, i) => i !== 3).map((x) => ({ d: `M735 ${464 + dy} C735 ${494 + dy}, ${x + 100} ${484 + dy}, ${x + 100} ${consY}`, color: C.magenta, rate: kafkaIn })),
-    ...CONSUMER_X.slice(0, 4).map((x) => ({ d: `M${x + 100} ${consY + CONSUMER_H} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
+    // each stream consumer to its store, at Kafka's rate: not reconciliation, which writes a few
+    // objects a day (its reports bucket node shows the counts) and has no rate to animate by
+    ...CONSUMER_X.slice(0, 3).map((x) => ({ d: `M${x + 100} ${consY + CONSUMER_H} L${x + 100} ${storeY}`, color: C.amber, rate: kafkaIn })),
   ];
 
   const label = (x: number, y: number, text: string, color: string): ReactNode => (

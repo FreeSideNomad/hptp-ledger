@@ -425,8 +425,9 @@ services:
       # ARCHIVE_BUCKET unset: reconciliation's audit off (the harness audits the archive)
       MONGODB_URI: mongodb://recon:${RECON_MONGO_PASSWORD}@mongodb:27017/?authSource=readstore
       MONGODB_DATABASE: readstore
-      # a due day settles 2 s, so the drain does not wait a minute; a day held a minute is
-      # logged as overdue
+      # a pass every second (as the local stack), a due day settles 2 s, so the drain does not
+      # wait a minute; a day held a minute is logged as overdue
+      RECON_EVERY_SECS: "1"
       RECON_SETTLE_SECS: "2"
       RECON_OVERDUE_SECS: "60"
       AWS_ACCESS_KEY_ID: ${MINIO_USER}
