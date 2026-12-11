@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { LedgerError, type AccountDetail as Detail, type Decided, type Forecast, type Ledger, type PostBody, type PostingsPage, type Preview, type ProductAnswer } from "../src/api/ledger";
+import { useAccounts } from "../src/store/accounts";
 import { fixture } from "./fixtures";
 
 const uplotCalls: Array<{ data: any[][] }> = [];
@@ -23,6 +24,8 @@ beforeEach(async () => {
     fixture<Preview>("ledger-preview-rolls.json"), fixture<Forecast>("ledger-forecast.json"), fixture<ProductAnswer>("ledger-product.json"),
   ]);
   uplotCalls.length = 0;
+  sessionStorage.clear();
+  useAccounts.setState({ unknown: {} });
 });
 afterEach(cleanup);
 
@@ -92,9 +95,8 @@ describe("the account detail", () => {
     expect(screen.getByText(/Preview: rejected: insufficient_funds/)).toBeTruthy();
   });
 
-  test("txn_id: preview and commit send the same; an edit or a decided commit makes a new one; an unknown outcome keeps it", async () => {
-    const unknown = new LedgerError("the deadline passed", 503, ["the deadline passed"], "unknown", true);
-    const f = fake({}, [accepted, unknown, accepted]);
+  test("txn_id: preview and commit send the same; an edit or a decided commit makes a new one", async () => {
+    const f = fake({}, [accepted, accepted]);
     await show(f.ledger);
     fill("25.00");
     await act(async () => { fireEvent.click(screen.getByText("Preview")); });
@@ -102,20 +104,58 @@ describe("the account detail", () => {
     expect(f.posts[0]!.txn_id).toBe(f.previews[0]!.txn_id);
     expect(screen.getByText(/Committed: accepted/)).toBeTruthy();
     expect(f.reads()).toBeGreaterThan(1); // the detail was read again
-
     // a decided commit renews it
     await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
     expect(f.posts[1]!.txn_id).not.toBe(f.posts[0]!.txn_id);
-    expect(screen.getByRole("alert").textContent).toContain("Commit again sends the same command");
-    // an unknown outcome keeps it: the retry is the same command
-    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
-    expect(f.posts[2]!.txn_id).toBe(f.posts[1]!.txn_id);
-
     // an edit renews it
     fill("26.00");
     await act(async () => { fireEvent.click(screen.getByText("Preview")); });
-    expect(f.previews[1]!.txn_id).not.toBe(f.posts[2]!.txn_id);
+    expect(f.previews[1]!.txn_id).not.toBe(f.posts[1]!.txn_id);
     expect(f.previews[1]!.amount).toBe("26.00");
+  });
+
+  test("an unknown outcome keeps its txn_id: across a retry, an edit and back, leaving the account, and a reload", async () => {
+    const unknown = () => new LedgerError("the deadline passed", 503, ["the deadline passed"], "unknown", true);
+    const f = fake({}, [unknown(), unknown(), unknown(), accepted, accepted]);
+    await show(f.ledger);
+    fill("100.00");
+    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
+    const t1 = f.posts[0]!.txn_id;
+    expect(screen.getByText(/unknown outcome: Commit sends the same command again/)).toBeTruthy();
+    // a retry
+    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
+    expect(f.posts[1]!.txn_id).toBe(t1);
+    // an edit away and back to the same values
+    fill("1000.00");
+    expect(screen.queryByText(/unknown outcome/)).toBeNull();
+    fill("100.00");
+    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
+    expect(f.posts[2]!.txn_id).toBe(t1);
+    // leaving the account and coming back (the panel remounts): the form is restored
+    cleanup();
+    await show(f.ledger);
+    expect((screen.getByLabelText("Amount") as HTMLInputElement).value).toBe("100.00");
+    // a reload: the store reads sessionStorage again
+    cleanup();
+    useAccounts.setState({ unknown: JSON.parse(sessionStorage.getItem("hptp-unknown-commits")!) });
+    await show(f.ledger);
+    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
+    expect(f.posts[3]!.txn_id).toBe(t1);
+    // decided: forgotten, and the next command is new
+    expect(useAccounts.getState().unknown[account.id]).toBeUndefined();
+    await act(async () => { fireEvent.click(screen.getByText("Commit without preview")); });
+    expect(f.posts[4]!.txn_id).not.toBe(t1);
+  });
+
+  test("the form is locked while a request is out, so an answer always matches the form", async () => {
+    let answer!: (p: Preview) => void;
+    const f = fake({ preview: () => new Promise<Preview>((r) => { answer = r; }) });
+    await show(f.ledger);
+    fill("100.00");
+    await act(async () => { fireEvent.click(screen.getByText("Preview")); });
+    for (const l of ["Kind", "Amount", "Value date"]) expect((screen.getByLabelText(l) as HTMLInputElement).disabled).toBe(true);
+    await act(async () => { answer(preview); });
+    expect((screen.getByLabelText("Amount") as HTMLInputElement).disabled).toBe(false);
   });
 
   test("the value date defaults to the business date and is bounded by the earliest value date", async () => {

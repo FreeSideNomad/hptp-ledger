@@ -116,7 +116,9 @@ pub fn app(control: RunControl, access: Access, ui: Option<Ui>) -> Router {
         )
         .merge(
             Router::new()
-                .route("/ledger-commands/{*path}", post(proxy))
+                // a deposit or a withdrawal only: the UI opens no account
+                .route("/ledger-commands/accounts/{id}/deposits", post(proxy))
+                .route("/ledger-commands/accounts/{id}/withdrawals", post(proxy))
                 .with_state(commands),
         )
         .fallback({

@@ -47,6 +47,8 @@ pub struct QueryApi {
     /// The query connection, opened on first use and again after it is lost.
     conn: Arc<Mutex<Option<Client>>>,
     dry_runs: Arc<Semaphore>,
+    /// The permits `dry_runs` started with, for the busy answer.
+    dry_runs_total: usize,
     scan: i64,
 }
 
@@ -67,6 +69,7 @@ impl QueryApi {
             connect,
             conn: Arc::new(Mutex::new(None)),
             dry_runs: Arc::new(Semaphore::new(dry_runs)),
+            dry_runs_total: dry_runs,
             scan,
         }
     }
@@ -83,7 +86,7 @@ impl QueryApi {
             *guard = None;
             let c = (self.connect)()
                 .await
-                .map_err(|e| ViewError::Ledger(LedgerError::Engine(format!("database: {e}"))))?;
+                .map_err(|e| ViewError::Unavailable(format!("database: {e}")))?;
             *guard = Some(c);
         }
         let c = guard.as_mut().expect("opened above");
@@ -122,12 +125,13 @@ impl QueryApi {
     }
 
     async fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+        let n = self.dry_runs_total;
         match tokio::time::timeout(DRY_RUN_WAIT, self.dry_runs.clone().acquire_owned()).await {
             Ok(Ok(p)) => Ok(p),
             _ => Err(problems(
                 StatusCode::SERVICE_UNAVAILABLE,
                 vec![format!(
-                    "{DRY_RUNS} previews or forecasts are running; try again shortly"
+                    "{n} previews or forecasts are running; try again shortly"
                 )],
             )),
         }
@@ -177,8 +181,9 @@ fn error(e: ViewError) -> Response {
         ViewError::NotFound(_) => StatusCode::NOT_FOUND,
         ViewError::Conflict(_) => StatusCode::CONFLICT,
         ViewError::Invalid(_) => StatusCode::BAD_REQUEST,
-        ViewError::Ledger(LedgerError::Clock(_)) => StatusCode::SERVICE_UNAVAILABLE,
-        ViewError::Ledger(LedgerError::Engine(_)) => StatusCode::CONFLICT,
+        ViewError::Unavailable(_) | ViewError::Ledger(LedgerError::Clock(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         ViewError::Ledger(_) => {
             tracing::error!("query: {e}");
             StatusCode::INTERNAL_SERVER_ERROR

@@ -68,8 +68,10 @@ describe("UI server proxy", () => {
     expect(r.status).toBe(422);
     expect(await r.json()).toEqual(
       { name: "commands", method: "POST", path: "/accounts/3/withdrawals", body: '{"amount":"1.00"}', ct: "application/json" });
-    // the command API takes only posts from the UI
-    expect((await fetch(`${base}/ledger-commands/accounts/3`)).status).toBe(405);
+    // the command API takes only a deposit's or a withdrawal's post from the UI
+    expect((await fetch(`${base}/ledger-commands/accounts/3/deposits`)).status).toBe(405);
+    expect((await post("/ledger-commands/accounts")).status).toBe(404);
+    expect((await post("/ledger-commands/accounts/3/other")).status).toBe(404);
     // another origin's post is refused before it is forwarded
     const foreign = await fetch(`${base}/ledger-commands/accounts/3/deposits`, {
       method: "POST", headers: { "content-type": "application/json", origin: "http://evil.example" }, body: "{}" });

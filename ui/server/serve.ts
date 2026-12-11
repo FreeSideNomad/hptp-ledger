@@ -142,6 +142,7 @@ export function startServer(opts: ServeOptions = {}) {
       // only the command API's posts: the account pages read through the query API
       if (lc !== null) {
         if (req.method !== "POST") return refuse(405, "method_not_allowed", "only posts go to the command API");
+        if (!/^\/accounts\/\d+\/(deposits|withdrawals)$/.test(lc)) return refuse(404, "no_route", "only deposits and withdrawals go to the command API");
         return proxy(req, ledgerCommandsUrl, lc, "ledger");
       }
     }

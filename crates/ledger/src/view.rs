@@ -20,15 +20,18 @@ pub enum ViewError {
     Conflict(String),
     /// The request asks for something out of range.
     Invalid(String),
+    /// The database cannot be reached now; a retry may succeed.
+    Unavailable(String),
     Ledger(LedgerError),
 }
 
 impl fmt::Display for ViewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ViewError::NotFound(m) | ViewError::Conflict(m) | ViewError::Invalid(m) => {
-                f.write_str(m)
-            }
+            ViewError::NotFound(m)
+            | ViewError::Conflict(m)
+            | ViewError::Invalid(m)
+            | ViewError::Unavailable(m) => f.write_str(m),
             ViewError::Ledger(e) => write!(f, "{e}"),
         }
     }

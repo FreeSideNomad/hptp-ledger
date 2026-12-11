@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AccountDetail as Detail, Ledger, PostingsPage } from "../../api/ledger";
 import { amountOf, names } from "./format";
 import { ForecastPanel } from "./ForecastPanel";
@@ -17,9 +17,13 @@ export function AccountDetail({ ledger, id, back }: { ledger: Ledger; id: number
   const [maxDays, setMaxDays] = useState(366);
   const before = befores.at(-1);
 
+  // each load's answers are shown only while it is the latest (a quick Older, Older)
+  const latest = useRef(0);
   const load = useCallback(() => {
-    ledger.account(id).then((d) => { setA(d); setErr(null); }, (e: Error) => setErr(e.message));
-    ledger.postings(id, before, POSTINGS_PAGE).then(setPage, (e: Error) => setErr(e.message));
+    const n = ++latest.current;
+    const live = () => n === latest.current;
+    ledger.account(id).then((d) => { if (live()) { setA(d); setErr(null); } }, (e: Error) => { if (live()) setErr(e.message); });
+    ledger.postings(id, before, POSTINGS_PAGE).then((p) => { if (live()) setPage(p); }, (e: Error) => { if (live()) setErr(e.message); });
   }, [ledger, id, before]);
   useEffect(load, [load]);
   useEffect(() => { ledger.product().then((p) => setMaxDays(p.forecast_max_days), () => {}); }, [ledger]);

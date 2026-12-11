@@ -1099,9 +1099,20 @@ async fn the_ledger_is_proxied_with_its_prefix_stripped_and_the_body_forwarded()
         .body(Body::from("amount=10"))
         .unwrap();
     assert_eq!(send(&app, r).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    // the command API's reads are not the UI's: only its posts are proxied
-    let (s, _, _) = send(&app, get_own("/ledger-commands/accounts/3")).await;
+    // only a deposit's or a withdrawal's post is proxied: no read, no opening
+    let (s, _, _) = send(&app, get_own("/ledger-commands/accounts/3/deposits")).await;
     assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    for path in [
+        "/ledger-commands/accounts",
+        "/ledger-commands/accounts/3/other",
+    ] {
+        let (s, _, body) = send(&app, post(path)).await;
+        assert_ne!(s, StatusCode::OK, "{path}: {body}");
+        assert!(
+            !body.contains("\"method\""),
+            "{path} reached the ledger: {body}"
+        );
+    }
 
     // the ledger off: 502
     let off = ui_app(&a, Some(&dir), "http://127.0.0.1:9");

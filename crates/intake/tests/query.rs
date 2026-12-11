@@ -295,6 +295,10 @@ async fn a_dry_run_waits_for_a_permit_then_is_refused() {
     let (s, v) = get(&r, &format!("/accounts/{id}/forecast?to=2027-01-10")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert!(has_problems(&v));
+    assert!(
+        v["problems"][0].as_str().unwrap().starts_with("0 previews"),
+        "{v}"
+    );
     // the views need no permit
     assert_eq!(get(&r, "/accounts").await.0, StatusCode::OK);
 }
@@ -317,4 +321,13 @@ async fn a_lost_query_connection_is_replaced() {
         answers.push(get(&r, &format!("/accounts/{id}")).await.0);
     }
     assert_eq!(answers.last(), Some(&StatusCode::OK), "{answers:?}");
+}
+
+/// A database that cannot be reached is a 503 with problems, not a conflict: a retry may work.
+#[tokio::test]
+async fn an_unreachable_database_answers_503() {
+    let r = router("postgres://postgres:postgres@127.0.0.1:9/postgres", 2);
+    let (s, v) = get(&r, "/accounts").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(has_problems(&v), "{v}");
 }
