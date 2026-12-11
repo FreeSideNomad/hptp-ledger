@@ -541,6 +541,8 @@ pub struct Run {
     /// are written ([`Run::end`]), so an ended run always has them.
     managed: bool,
     stop: AtomicBool,
+    /// The stop's moment (wall-clock ms), and a signal for waits that give way to it.
+    stopped_at: tokio::sync::watch::Sender<Option<i64>>,
     measure: Arc<Measure>,
     snapshot: Mutex<Option<Snapshot>>,
     findings: Mutex<Vec<Finding>>,
@@ -628,6 +630,7 @@ impl Run {
             }),
             managed,
             stop: AtomicBool::new(false),
+            stopped_at: tokio::sync::watch::Sender::new(None),
             measure,
             snapshot: Mutex::new(None),
             findings: Mutex::new(Vec::new()),
@@ -664,6 +667,20 @@ impl Run {
     /// Ends the run after its current step, as `stopped`.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        let at = jiff::Timestamp::now().as_millisecond();
+        self.stopped_at
+            .send_if_modified(|s| s.is_none() && s.replace(at).is_none());
+    }
+
+    /// When the run was stopped (wall-clock ms), if it was.
+    pub fn stopped_at_ms(&self) -> Option<i64> {
+        *self.stopped_at.borrow()
+    }
+
+    /// Resolves once the run is stopped (at once if it already is).
+    pub async fn until_stopped(&self) {
+        let mut rx = self.stopped_at.subscribe();
+        let _ = rx.wait_for(Option::is_some).await;
     }
 
     pub fn stopped(&self) -> bool {
@@ -2157,6 +2174,24 @@ pub async fn drive_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_keeps_its_first_moment_and_wakes_its_waiters() {
+        let run = Run::new();
+        assert_eq!(run.stopped_at_ms(), None);
+        let before = jiff::Timestamp::now().as_millisecond();
+        let ((), ()) = tokio::join!(run.until_stopped(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            run.stop();
+        });
+        let at = run.stopped_at_ms().expect("stopped");
+        assert!(at >= before);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        run.stop();
+        assert_eq!(run.stopped_at_ms(), Some(at));
+        // already stopped: resolves at once
+        run.until_stopped().await;
+    }
 
     /// The deployed stack's default shape: 4 workers × [`RUN_WORKER_CONTAINERS`].
     const SHAPE: WorkerShape = WorkerShape {

@@ -23,7 +23,7 @@ function App() {
   return (
     <div className="app">
       <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "Compare")}{nav("profile", "Profile")}</nav>
-      {screen === "live" ? <LiveRun panel={<RunPicker />} /> : screen === "history" ? <Compare /> : <ProfileScreen />}
+      {screen === "live" ? <LiveRun panel={<RunPicker pinned={followed} />} /> : screen === "history" ? <Compare /> : <ProfileScreen />}
     </div>
   );
 }

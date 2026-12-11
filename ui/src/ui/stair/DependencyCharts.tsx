@@ -6,13 +6,15 @@ export interface StairRun { id: string; label: string; color: string; stair: Sta
 
 const KNEE: Record<KneeReason, string> = { throughput: "throughput", latency: "latency", order: "order" };
 
-/** One step as a point at its offered rate; null `y` is no point. Order-bound steps are hollow, the step under way faded. */
+/** One step as a point at its offered rate; null `y` is no point. Order-bound steps are hollow, the step under way faded,
+ * and a step the harness does not assess (driver lag, or ended incomplete) a grey cross (spec 3.4). */
 function pts(r: StairRun, y: (s: StairStep) => number | null, label: string): XYPoint[] {
   return r.stair.steps.flatMap((s) => {
     const v = y(s);
     if (v === null || !Number.isFinite(v)) return [];
     const flags = [s.order_bound ? "order-bound" : "", s.driver_lag ? "driver lag" : "", !s.complete ? "incomplete" : ""].filter(Boolean).join(", ");
-    return [{ x: s.offered_per_s, y: v, hollow: s.order_bound, faded: !!r.live && r.stair.current_step === s.index,
+    const underWay = !!r.live && r.stair.current_step === s.index;
+    return [{ x: s.offered_per_s, y: v, hollow: s.order_bound, faded: underWay, cross: s.driver_lag || (!s.complete && !underWay),
       title: `${r.label} step ${s.index + 1}: ${label} ${fmt(v)} at ${fmt(s.offered_per_s)}/s offered${flags ? ` (${flags})` : ""}` }];
   });
 }

@@ -112,6 +112,15 @@ describe("RunPicker", () => {
     await new Promise((res) => setTimeout(res, 30));
     expect(runStore.getState().runId).toBe("old-1");
   });
+  test("a run the page was opened on (?run=) is kept, though a run started after it ended", async () => {
+    const ended = { ...status, run_id: "old-1", state: "passed" as const, ended_at: "2026-12-11T08:00:00Z" };
+    runStore.getState().follow("old-1");
+    runStore.getState().ended(ended);
+    render(<RunPicker runs={mkRuns()} run={runStore} history={historyStore} pollMs={60_000} form={<div />} pinned="old-1" />);
+    await new Promise((res) => setTimeout(res, 50));
+    expect(runStore.getState().runId).toBe("old-1");
+    expect(location.search).toBe("?run=old-1");
+  });
   test("+ New run toggles the start form", async () => {
     const r = await mount();
     expect(r.queryByLabelText("the form")).toBeNull();

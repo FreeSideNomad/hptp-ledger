@@ -1,6 +1,7 @@
 import { frac, scaleOf, type ScaleKind } from "./axes";
 
-export interface XYPoint { x: number; y: number; hollow?: boolean; faded?: boolean; title?: string; onClick?: () => void }
+/** `cross`: a point not measured as such (a grey cross, off the series line). */
+export interface XYPoint { x: number; y: number; hollow?: boolean; faded?: boolean; cross?: boolean; title?: string; onClick?: () => void }
 export interface XYSeries { id: string; label: string; color: string; dashed?: boolean; points: XYPoint[] }
 export interface XYChartProps {
   title: string; xLabel: string; yLabel: string; xScale: ScaleKind; yScale: ScaleKind;
@@ -68,8 +69,13 @@ export function XYChart(p: XYChartProps) {
           const ok = s.points.filter(shown).sort((a, b) => a.x - b.x);
           return (
             <g key={s.id} className="series" data-series={s.id}>
-              <polyline fill="none" stroke={s.color} strokeWidth={1.5} strokeDasharray={s.dashed ? "4 3" : undefined} points={ok.map((q) => `${px(q.x)},${py(q.y)}`).join(" ")} />
-              {ok.map((q, i) => (
+              <polyline fill="none" stroke={s.color} strokeWidth={1.5} strokeDasharray={s.dashed ? "4 3" : undefined} points={ok.filter((q) => !q.cross).map((q) => `${px(q.x)},${py(q.y)}`).join(" ")} />
+              {ok.map((q, i) => q.cross ? (
+                <path key={i} className="pt cross" data-x={q.x} data-y={q.y} stroke="#6a6f9c" strokeWidth={2}
+                  d={`M${px(q.x) - 4},${py(q.y) - 4}L${px(q.x) + 4},${py(q.y) + 4}M${px(q.x) - 4},${py(q.y) + 4}L${px(q.x) + 4},${py(q.y) - 4}`}>
+                  <title>{q.title ?? `${s.label}: ${p.formatY(q.y)} at ${p.formatX(q.x)} (not measured)`}</title>
+                </path>
+              ) : (
                 <circle key={i} className={`pt${q.hollow ? " hollow" : ""}${q.faded ? " faded" : ""}`} data-x={q.x} data-y={q.y}
                   cx={px(q.x)} cy={py(q.y)} r={4} fill={q.hollow ? "none" : s.color} stroke={s.color} strokeWidth={1.5}
                   opacity={q.faded ? 0.4 : 1} onClick={q.onClick} style={q.onClick ? { cursor: "pointer" } : undefined}>

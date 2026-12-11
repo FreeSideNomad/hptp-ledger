@@ -23,8 +23,9 @@ const when = (iso: string) => iso.slice(0, 16).replace("T", " ");
  * The runs (plan 13): the running ones to attach to, the 10 newest ended ones to open, and
  * "+ New run", which shows the start form. While no run is followed, the newest running run is.
  */
-export function RunPicker({ runs = runsStore, run = runStore, history = historyStore, pollMs = 2000, form }: {
-  runs?: StoreApi<RunsState>; run?: StoreApi<RunState>; history?: StoreApi<HistoryState>; pollMs?: number; form?: ReactNode;
+/** `pinned`: the run the page was opened on (`?run=`, a reload or a shared link), kept like one picked here (spec 3.2). */
+export function RunPicker({ runs = runsStore, run = runStore, history = historyStore, pollMs = 2000, form, pinned = null }: {
+  runs?: StoreApi<RunsState>; run?: StoreApi<RunState>; history?: StoreApi<HistoryState>; pollMs?: number; form?: ReactNode; pinned?: string | null;
 }) {
   const list = useStore(runs, (s) => s.runs);
   const statuses = useStore(runs, (s) => s.statuses);
@@ -33,7 +34,7 @@ export function RunPicker({ runs = runsStore, run = runStore, history = historyS
   const runId = useStore(run, (s) => s.runId);
   const endedAt = useStore(run, (s) => s.status?.ended_at ?? null);
   // the run picked here (Attach or Open): never replaced automatically
-  const picked = useRef<string | null>(null);
+  const picked = useRef<string | null>(pinned);
   const pick = (id: string) => { picked.current = id; run.getState().follow(id); };
   const [showForm, setShowForm] = useState(false);
 

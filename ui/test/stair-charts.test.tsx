@@ -32,6 +32,19 @@ describe("DependencyCharts", () => {
     const dec = [...chart(container, "Throughput vs offered load").querySelectorAll('[data-series="decided"] circle')];
     expect(dec.map((c) => c.classList.contains("hollow"))).toEqual([false, false, false, true]);
   });
+  test("a step not assessed (driver lag, or ended incomplete) is a grey cross off the line; the step under way is faded", () => {
+    const steps = st.steps.map((s, i) => ({ ...s, driver_lag: i === 1, complete: i !== 3 }));
+    const { container } = render(<DependencyCharts runs={[{ id: "r", label: "r", color: "#0ff", stair: { ...st, steps } }]} />);
+    const dec = chart(container, "Throughput vs offered load").querySelector('[data-series="decided"]')!;
+    expect([...dec.querySelectorAll(".cross")].map((c) => Number(c.getAttribute("data-x")))).toEqual([400, 800]);
+    expect([...dec.querySelectorAll("circle")].map((c) => Number(c.getAttribute("data-x")))).toEqual([200, 600]);
+    expect(dec.querySelector("polyline")!.getAttribute("points")!.split(" ").length).toBe(2);
+    cleanup();
+    const live = render(<DependencyCharts runs={[{ id: "r", label: "r", color: "#0ff", live: true, stair: { ...st, steps, current_step: 3 } }]} />);
+    const d2 = chart(live.container, "Throughput vs offered load").querySelector('[data-series="decided"]')!;
+    expect([...d2.querySelectorAll(".cross")].map((c) => Number(c.getAttribute("data-x")))).toEqual([400]);
+    expect(d2.querySelector("circle.faded")!.getAttribute("data-x")).toBe("800");
+  });
   test("the throughput chart has the y = x line; latency does not", () => {
     const { container } = render(<DependencyCharts runs={[{ id: "r", label: "r", color: "#0ff", stair: st }]} />);
     expect(chart(container, "Throughput vs offered load").querySelector(".ideal")).toBeTruthy();

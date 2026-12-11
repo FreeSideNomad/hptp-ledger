@@ -482,24 +482,16 @@ impl StairSlots<'_> {
         }
     }
 
-    /// Waits for `due`: true then, false as soon as the run is stopped. A stop gives way only
-    /// here, before a send, so no answer is ever abandoned.
+    /// Waits for `due`: true then, false as soon as the run is stopped (one timer per command,
+    /// no polling). A stop gives way only here, before a send, so no answer is ever abandoned.
     async fn reach(&self, due: Instant) -> bool {
-        loop {
-            if self.control.stopped() {
-                return false;
-            }
-            let now = Instant::now();
-            if now >= due {
-                return true;
-            }
-            tokio::time::sleep_until((now + STOP_POLL).min(due).into()).await;
+        tokio::select! {
+            biased;
+            () = self.control.until_stopped() => false,
+            () = tokio::time::sleep_until(due.into()) => !self.control.stopped(),
         }
     }
 }
-
-/// How often a wait for a stair slot looks for a stop.
-const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// Whether a stair send that returned with `last` (the last attempt's status), `final_` or not,
 /// is an error: no final answer (the resend limit, after no answer, a `5xx` or a `429`). A final
@@ -1825,7 +1817,9 @@ impl Driver {
         let ((), killed) = tokio::join!(send, kill);
         if let (Some(_), Some(m)) = (stair, &measure) {
             let end_ms = now_ms();
-            m.stair_end(end_ms);
+            // a stopped stair ends at the stop: the steps after it were never offered, however
+            // long the commands in flight then took to drain
+            m.stair_end(control.stopped_at_ms().map_or(end_ms, |s| s.min(end_ms)));
             m.intake(day, start_ms, end_ms);
             if let (Some(a), Some(b)) = (wal_from, self.wal_mark(admin).await) {
                 m.wal_window(start_ms, end_ms, a, b);
