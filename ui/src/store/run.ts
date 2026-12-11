@@ -12,7 +12,7 @@ export interface RunState {
   streaming: boolean;
   /** The last stream failure (stream_closed, bad_event, a network error), or null. */
   error: unknown;
-  /** Follow a run: clears the old one, opens its stream. */
+  /** Follow a run: clears the old one, opens its stream, and puts `?run=<id>` in the URL. */
   follow(id: string): void;
   push(s: Snapshot): void;
   ended(final: Status): void;
@@ -30,6 +30,8 @@ export function createRunStore(deps: RunDeps) {
     follow(id) {
       closeStream();
       set({ runId: id, status: null, snapshots: [], findings: [], streaming: true, error: null });
+      // the followed run is in the URL, so a reload (or a shared link) shows it again
+      if (typeof history !== "undefined" && typeof location !== "undefined") history.replaceState(null, "", `${location.pathname}?run=${encodeURIComponent(id)}`);
       handle = deps.stream(id, (s) => get().push(s), (f) => get().ended(f), (e) => { closeStream(); set({ streaming: false, error: e }); });
     },
     push(s) {

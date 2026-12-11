@@ -26,7 +26,7 @@ const { Diagram } = await import("../src/ui/live/Diagram");
 const { Kpis } = await import("../src/ui/live/Kpis");
 const { Findings } = await import("../src/ui/live/Findings");
 const { History } = await import("../src/ui/history/History");
-const { ControlPanel } = await import("../src/ui/control/ControlPanel");
+const { StartForm } = await import("../src/ui/control/ControlPanel");
 
 /** The profiling queries (stages, consume) postdate the recording: the UI sends them, the recording lacks them. */
 const PROFILING_NODES = ["stages", "consume"];
@@ -251,9 +251,9 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     expect(d.getAllByRole("button", { name: new RegExp(`^${ended("passed").run_id}`) }).length).toBeGreaterThan(0);
   });
 
-  test("the control panel offers the recorded profiles and shows the stack state", async () => {
+  test("the start form offers the recorded profiles and shows the stack state", async () => {
     const store = createRunStore({ stream: () => ({ close() {}, closed: false, done: Promise.resolve() }) });
-    const d = render(<ControlPanel api={harness} store={store} pollMs={50} />);
+    const d = render(<StartForm api={harness} store={store} pollMs={50} />);
     for (const p of (await harness.profiles()).filter((p) => p.stack === "deployed")) await d.findByRole("button", { name: p.name });
   });
 });

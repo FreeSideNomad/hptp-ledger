@@ -1,6 +1,8 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useRun } from "../../store/run";
-import { isEnded, type RunState } from "../../api/types";
+import { harness, type Harness } from "../../api/harness";
+import { isEnded, type Criterion, type RunState } from "../../api/types";
+import { RunReport } from "../picker/RunReport";
 import { Diagram } from "./Diagram";
 import { Findings } from "./Findings";
 import { Kpis } from "./Kpis";
@@ -8,7 +10,7 @@ import { RecentChart } from "./RecentChart";
 import { Stages } from "./Stages";
 import { DbWaits } from "./DbWaits";
 
-const STATE_MARK: Record<RunState, { mark: string; color: string }> = {
+export const STATE_MARK: Record<RunState, { mark: string; color: string }> = {
   preparing: { mark: "◌", color: "var(--text-amber)" },
   running: { mark: "●", color: "var(--text-lime)" },
   draining: { mark: "◐", color: "var(--text-amber)" },
@@ -18,7 +20,16 @@ const STATE_MARK: Record<RunState, { mark: string; color: string }> = {
   stopped: { mark: "■", color: "var(--text-muted)" },
 };
 
-export function Header() {
+export const CRIT_MARK: Record<Criterion, { mark: string; color: string; text: string }> = {
+  pending: { mark: "…", color: "var(--text-amber)", text: "pending" },
+  passed: { mark: "✓", color: "var(--text-lime)", text: "passed" },
+  failed: { mark: "✗", color: "var(--text-magenta)", text: "failed" },
+  not_set: { mark: "·", color: "var(--text-muted)", text: "not set" },
+};
+
+/** The followed run's header: state, id, sim day, the three criteria live, and Stop while it is not ended. */
+export function Header({ api = harness }: { api?: Pick<Harness, "stop"> }) {
+  const [stopError, setStopError] = useState<string | null>(null);
   const status = useRun((s) => s.status);
   const runId = useRun((s) => s.runId);
   const day = useRun((s) => s.snapshots.at(-1)?.day);
@@ -31,6 +42,16 @@ export function Header() {
       <span className="badge" style={{ color: m.color }}>{m.mark} {status ? status.state : "no run"}{status?.phase && !isEnded(status.state) ? ` · ${status.phase}` : ""}</span>
       <span className="mono-muted">{status?.run_id ?? runId ?? "no run"}</span>
       <span className="mono-muted">sim day {day ?? status?.day ?? "—"}</span>
+      <span role="group" aria-label="criteria" className="criteria-inline">
+        {(["correctness", "liveness", "performance"] as const).map((k) => {
+          const c = status ? CRIT_MARK[status.criteria[k]] : null;
+          return <span key={k} className="crit" style={{ color: c?.color ?? "var(--text-muted)" }}>{k} {c ? `${c.mark} ${c.text}` : "—"}</span>;
+        })}
+      </span>
+      {runId !== null && status && !isEnded(status.state) && (
+        <button type="button" className="stop-btn" onClick={() => { setStopError(null); api.stop(runId).catch((e) => setStopError(e instanceof Error ? e.message : String(e))); }}>■ STOP</button>
+      )}
+      {stopError && <span role="alert" style={{ color: "var(--text-magenta)" }}>stop: {stopError}</span>}
       {error !== null && runId !== null && (
         <span role="alert" style={{ color: "var(--text-magenta)" }}>
           stream lost: {error instanceof Error ? error.message : String(error)}{" "}
@@ -41,11 +62,25 @@ export function Header() {
   );
 }
 
-/** The live screen: header, KPI strip, the panel slot (run control, Task 6), diagram, chart, findings. */
-export function LiveRun({ panel }: { panel?: ReactNode }) {
+/** The run screen: header, the panel slot (the run picker), and the followed run: live (KPIs,
+ *  diagram, chart, findings) while it is going, its report once it has ended. */
+export function LiveRun({ panel, api }: { panel?: ReactNode; api?: Pick<Harness, "stop"> }) {
+  const runId = useRun((s) => s.runId);
+  const ended = useRun((s) => s.status !== null && isEnded(s.status.state));
+  if (runId !== null && ended) {
+    return (
+      <>
+        <Header api={api} />
+        <div className="live-body">
+          <div className="panel-slot" data-slot="control-panel">{panel}</div>
+          <main className="live-main"><RunReport id={runId} /></main>
+        </div>
+      </>
+    );
+  }
   return (
     <>
-      <Header />
+      <Header api={api} />
       <Kpis />
       <div className="live-body">
         <div className="panel-slot" data-slot="control-panel">{panel}</div>

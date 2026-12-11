@@ -160,3 +160,17 @@ a { color: var(--cyan); }
 .ptable { border-collapse: collapse; margin: 4px 0 8px; }
 .ptable th, .ptable td { text-align: left; padding: 2px 10px 2px 0; }
 .ptable th { color: var(--text-muted); font-weight: 600; }
+
+/* plan 13: run picker, start form inside it, run header, report */
+.header .stop-btn { flex: 0 0 auto; min-height: 36px; padding: 0 16px; }
+.criteria-inline { display: flex; gap: 8px; font-family: var(--font-mono); font-size: 12px; }
+.criteria-inline .crit { border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.run-picker .run-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.run-picker .run-row .pill { margin-left: auto; min-height: 28px; padding: 4px 10px; }
+.run-picker .start-form { margin-top: 12px; padding: 12px; background: var(--panel-deep); }
+.control .stair-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); gap: 8px; }
+.control .stair-field { display: grid; gap: 2px; }
+.control .stair-field .seed { width: 100%; }
+.report .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; font-family: var(--font-mono); font-size: 12px; margin: 12px 0; }
+.report .facts dt { color: var(--text-muted); }
+.report .facts dd { margin: 0; }

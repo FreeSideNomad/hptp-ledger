@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import { createStore } from "zustand";
 import { HarnessError } from "../src/api/harness";
 import type { Profile, StackState, Status } from "../src/api/types";
-import { ControlPanel, workersTotalError, type ControlApi } from "../src/ui/control/ControlPanel";
+import { StartForm, workersTotalError, type ControlApi } from "../src/ui/control/ControlPanel";
+import { DEFAULT_PLAN } from "../src/stair/plan";
 import { createRunStore } from "../src/store/run";
 import { fixture } from "./fixtures";
 
@@ -22,7 +23,6 @@ beforeEach(async () => {
     stack: mock(async () => stackAns),
     resetStack: mock(async () => { stackAns = { ...stackAns, fresh: false, reset: { state: "running", step: "down -v" }, current_run: null }; }),
     start: mock(async () => "run-new"),
-    stop: mock(async () => ({ ...status, state: "draining" } as Status)),
   };
   store = createRunStore({ stream: () => ({ close() {}, closed: false, done: Promise.resolve() }) });
   const follow = store.getState().follow;
@@ -30,16 +30,15 @@ beforeEach(async () => {
 });
 afterEach(cleanup);
 
-// idle polling (a run started elsewhere) is off unless a test asks for it, so call counts stay the reset poll's
-const mount = async (idlePollMs = 60_000) => {
-  const r = render(<ControlPanel api={api as unknown as ControlApi} store={store} pollMs={20} idlePollMs={idlePollMs} />);
+const mount = async (first = "smoke") => {
+  const r = render(<StartForm api={api as unknown as ControlApi} store={store} pollMs={20} />);
   await waitFor(() => expect(api.profiles).toHaveBeenCalled());
-  await r.findByRole("button", { name: "smoke" });
+  await r.findByRole("button", { name: first });
   return r;
 };
 const runningNow = () => store.setState({ runId: "r1", status: { ...status, state: "running" } });
 
-describe("ControlPanel start", () => {
+describe("StartForm start", () => {
   test("Start sends the chosen profile and the overrides that were set, and follows the run", async () => {
     const r = await mount();
     fireEvent.click(r.getByRole("button", { name: "throughput" }));
@@ -86,7 +85,7 @@ describe("ControlPanel start", () => {
   });
 });
 
-describe("ControlPanel worker containers (plan 11)", () => {
+describe("StartForm worker containers (plan 11)", () => {
   const pick = (r: Awaited<ReturnType<typeof mount>>, group: string, name: string) =>
     fireEvent.click(within(r.getByRole("group", { name: group })).getByRole("button", { name }));
   test("the deployed stack offers 1, 2, 4 and 8 worker containers, and Start sends the one picked", async () => {
@@ -126,7 +125,7 @@ describe("ControlPanel worker containers (plan 11)", () => {
   });
 });
 
-describe("ControlPanel errors", () => {
+describe("StartForm errors", () => {
   test("409 run_active says a run is going and links to the run_id it names", async () => {
     api.start = mock(async () => { throw new HarnessError("run_active", "run live-1 is not ended", 409, "live-1"); });
     const r = await mount();
@@ -175,7 +174,7 @@ describe("ControlPanel errors", () => {
   });
 });
 
-describe("ControlPanel errors of plan 10 (373237f)", () => {
+describe("StartForm errors of plan 10 (373237f)", () => {
   test("400 bad_request shows the harness's message", async () => {
     api.start = mock(async () => { throw new HarnessError("bad_request", "profile: a profile's name is required", 400); });
     const r = await mount();
@@ -199,31 +198,6 @@ describe("ControlPanel errors of plan 10 (373237f)", () => {
     fireEvent.click(r.getByRole("button", { name: /start run/i }));
     expect(await r.findByText(/profile ci is for the local stack; this server runs the deployed stack/)).toBeTruthy();
   });
-  test("GET /stack's current_run is followed on its own when no run is followed (a run started elsewhere, e.g. the CLI)", async () => {
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "live-3" };
-    await mount();
-    await waitFor(() => expect(followed).toEqual(["live-3"]));
-  });
-  test("a run started elsewhere after the page opened is picked up by polling GET /stack", async () => {
-    await mount(20);
-    await waitFor(() => expect(api.stack).toHaveBeenCalled());
-    expect(followed).toEqual([]);
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "cli-7" };
-    await waitFor(() => expect(followed).toEqual(["cli-7"]));
-  });
-  test("a new current_run replaces a followed run that has ended", async () => {
-    act(() => store.setState({ runId: "old-1", status: { ...status, state: "passed" } }));
-    stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: "new-2" };
-    await mount();
-    await waitFor(() => expect(followed).toEqual(["new-2"]));
-  });
-  test("no offer when current_run is null or already followed", async () => {
-    stackAns = { stack: "deployed", fresh: true, reasons: [], reset: null, current_run: "r1" };
-    act(() => runningNow());
-    const r = await mount();
-    await waitFor(() => expect(api.stack).toHaveBeenCalled());
-    expect(r.queryByRole("link", { name: /follow/ })).toBeNull();
-  });
   test("Start is disabled while GET /stack shows a reset running, enabled once it is done", async () => {
     stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: { state: "running", step: "up -d" }, current_run: null };
     const r = await mount();
@@ -234,30 +208,29 @@ describe("ControlPanel errors of plan 10 (373237f)", () => {
   });
 });
 
-describe("ControlPanel during a run", () => {
-  test("pills and seed are disabled, Stop shows instead of Start, and Stop posts the run id", async () => {
+describe("StartForm during a run", () => {
+  test("pills, seed and Start are disabled (Stop is in the run's header)", async () => {
     const r = await mount();
     act(() => runningNow());
-    expect(r.queryByRole("button", { name: /start run/i })).toBeNull();
+    expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(r.queryByRole("button", { name: /stop/i })).toBeNull();
     for (const b of within(r.getByRole("group", { name: "workers" })).getAllByRole("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
     expect((r.getByRole("button", { name: "smoke" }) as HTMLButtonElement).disabled).toBe(true);
     expect((r.getByLabelText("seed") as HTMLInputElement).disabled).toBe(true);
-    fireEvent.click(r.getByRole("button", { name: /stop/i }));
-    await waitFor(() => expect(api.stop).toHaveBeenCalledWith("r1"));
   });
   test("a followed run whose status never arrives locks the panel only while the stream has no error", async () => {
     const r = await mount();
+    const btn = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
     act(() => { store.setState({ runId: "bad", status: null, error: null }); });
-    expect(r.queryByRole("button", { name: /start run/i })).toBeNull();
+    expect(btn().disabled).toBe(true);
     act(() => { store.setState({ error: new Error("stream_closed") }); });
-    expect(r.getByRole("button", { name: /start run/i })).toBeTruthy();
+    expect(btn().disabled).toBe(false);
   });
   test("after ended Start comes back and the pills unlock", async () => {
     const r = await mount();
     act(() => runningNow());
     act(() => store.setState({ status: { ...status, state: "passed", ended_at: "2026-01-01T00:05:00Z" } }));
-    expect(r.getByRole("button", { name: /start run/i })).toBeTruthy();
-    expect(r.queryByRole("button", { name: /stop/i })).toBeNull();
+    expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(false);
     expect((within(r.getByRole("group", { name: "workers" })).getByRole("button", { name: "4" }) as HTMLButtonElement).disabled).toBe(false);
   });
   test("Reset is disabled while a run is not ended, enabled after", async () => {
@@ -281,7 +254,7 @@ describe("ControlPanel during a run", () => {
   });
 });
 
-describe("ControlPanel reset polling and seed", () => {
+describe("StartForm reset polling and seed", () => {
   test("a reset that GET /stack does not show yet is looked at once more after 1 s", async () => {
     stackAns = { stack: "deployed", fresh: false, reasons: ["x"], reset: null, current_run: null };
     api.resetStack = mock(async () => {});
@@ -339,22 +312,7 @@ describe("ControlPanel reset polling and seed", () => {
   });
 });
 
-describe("ControlPanel criteria", () => {
-  test("the three criteria of the status", async () => {
-    const r = await mount();
-    act(() => store.setState({ runId: "r1", status: { ...status, state: "verifying", criteria: { correctness: "passed", liveness: "pending", performance: "not_set" } } }));
-    const c = within(r.getByRole("group", { name: "criteria" }));
-    expect(c.getByText("correctness").parentElement!.textContent).toMatch(/passed/);
-    expect(c.getByText("liveness").parentElement!.textContent).toMatch(/pending/);
-    expect(c.getByText("performance").parentElement!.textContent).toMatch(/not set/);
-  });
-  test("no run shows them pending", async () => {
-    const r = await mount();
-    expect(within(r.getByRole("group", { name: "criteria" })).getAllByText("—").length).toBe(3);
-  });
-});
-
-describe("ControlPanel fallback (GET /stack answers 404)", () => {
+describe("StartForm fallback (GET /stack answers 404)", () => {
   beforeEach(() => { api.stack = mock(async () => { throw new HarnessError("http_404", "HTTP 404", 404); }); });
   test("the pills are read-only values with the ask-1 note, and the compose command shows", async () => {
     const r = await mount();
@@ -377,5 +335,63 @@ describe("ControlPanel fallback (GET /stack answers 404)", () => {
     await waitFor(() => expect(api.stack).toHaveBeenCalled());
     expect(r.queryByText(/overrides need plan 10 ask 1/)).toBeNull();
     expect(r.getByRole("group", { name: "workers" })).toBeTruthy();
+  });
+});
+
+describe("StartForm staircase (plan 13)", () => {
+  const stairProfile = (o: Partial<Profile> = {}): Profile => ({
+    ...profiles[0]!, name: "staircase", accounts: 10_000, load: { staircase: DEFAULT_PLAN }, commands_per_day: 0, faults: "none", history_days: 1, ...o,
+  });
+  test("a staircase profile comes first and is the default; Start posts its plan", async () => {
+    profiles = [...profiles, stairProfile()];
+    const r = await mount("staircase");
+    expect(within(r.getByRole("group", { name: "profile" })).getAllByRole("button")[0]!.textContent).toBe("staircase");
+    expect(r.getByLabelText("staircase summary").textContent).toBe("8 steps, 500 → 4,000 TPS, 4 min 10 s, 545,000 commands");
+    expect(r.queryByRole("group", { name: "commands per account per day" })).toBeNull();
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["staircase", undefined, { shape: { staircase: DEFAULT_PLAN } }]);
+  });
+  test("a history pill posts history_per_account and shows the planned history", async () => {
+    profiles = [...profiles, stairProfile({ history_days: 2 })];
+    const r = await mount("staircase");
+    fireEvent.click(within(r.getByRole("group", { name: "history commands per account" })).getByRole("button", { name: "50" }));
+    expect(r.getByLabelText("planned history").textContent).toBe("500.0k history commands over 2 days");
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]![2]).toEqual({ shape: { staircase: DEFAULT_PLAN }, history_per_account: 50 });
+  });
+  test("no history day: the history pills are disabled and say so", async () => {
+    profiles = [...profiles, stairProfile({ history_days: 0 })];
+    const r = await mount("staircase");
+    const g = within(r.getByRole("group", { name: "history commands per account" }));
+    expect(g.getByText("no history day")).toBeTruthy();
+    for (const b of g.getAllByRole("button")) expect((b as HTMLButtonElement).disabled).toBe(true);
+  });
+  test("an invalid step secs shows why and disables Start; the plan's edits are posted", async () => {
+    profiles = [...profiles, stairProfile()];
+    const r = await mount("staircase");
+    const btn = () => r.getByRole("button", { name: /start run/i }) as HTMLButtonElement;
+    fireEvent.change(r.getByLabelText("step secs"), { target: { value: "5" } });
+    expect(r.getByText("step secs must be 20 to 600")).toBeTruthy();
+    expect(btn().disabled).toBe(true);
+    fireEvent.change(r.getByLabelText("step secs"), { target: { value: "20" } });
+    fireEvent.change(r.getByLabelText("steps"), { target: { value: "4" } });
+    expect(btn().disabled).toBe(false);
+    fireEvent.click(btn());
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]![2]).toEqual({ shape: { staircase: { ...DEFAULT_PLAN, step_secs: 20, steps: 4 } } });
+  });
+  test("a profile with faults cannot take a staircase; the others offer it from the default plan", async () => {
+    profiles = profiles.map((p) => (p.name === "smoke" ? { ...p, faults: "some" } : { ...p, faults: "none" }));
+    const r = await mount();
+    const stair = () => r.getByRole("button", { name: "staircase load" }) as HTMLButtonElement;
+    expect(stair().disabled).toBe(true);
+    expect(r.getByText(/the profile injects faults/)).toBeTruthy();
+    fireEvent.click(r.getByRole("button", { name: "throughput" }));
+    expect(stair().disabled).toBe(false);
+    fireEvent.click(stair());
+    expect(r.getByLabelText("staircase summary")).toBeTruthy();
+    expect(r.getByRole("group", { name: "history commands per account" })).toBeTruthy();
   });
 });
