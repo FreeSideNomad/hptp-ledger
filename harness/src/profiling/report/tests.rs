@@ -463,8 +463,11 @@ async fn the_api_residual_accept_and_spread() {
     // client 60 ms a statement, server 0.5 ms
     let res = &r.api.residual;
     assert!(close(res.client_ms_per_statement.unwrap(), 60.0));
-    assert!(close(res.server_ms_per_statement.unwrap(), 0.5));
-    assert!(close(res.residual_ms.unwrap(), 59.5));
+    // the intake has no statements of its own any more (`API_STATEMENTS` is empty): no server
+    // time, so no residual, and it says why
+    assert_eq!(res.server_ms_per_statement, None);
+    assert_eq!(res.residual_ms, None);
+    assert!(res.why_not.as_ref().unwrap().contains("top 20"), "{res:?}");
     for part in [
         "wait behind other submissions on the connection",
         "the server's parse and analysis",
@@ -473,7 +476,7 @@ async fn the_api_residual_accept_and_spread() {
     ] {
         assert!(res.label.contains(part), "{part}");
     }
-    assert_eq!(r.api.statements.taken().unwrap().len(), 3);
+    assert!(r.api.statements.taken().is_none());
     // the harness's 320 ms within the window less the api's 300 ms request; over the whole
     // run (a 20 ms accept before the window) the mean would be 170 ms
     let a = &r.api.accept;
@@ -707,47 +710,6 @@ async fn the_files_are_written_with_the_flames_and_plans() {
         b"<svg/>"
     );
     let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Final review B, I1: the intake's statements are matched on their full text, so the
-/// workers' `lock_account` (`... FROM account a JOIN transit t ... FOR UPDATE OF a`, with its
-/// row-lock waits, above the api's lookup in total time) and `open_account`'s
-/// `SELECT time_zone FROM transit WHERE id = $1` are never taken for the api's.
-#[test]
-fn the_api_statements_are_the_intakes_not_the_workers() {
-    let top = top20();
-    // the fixture holds both worker statements, ahead of the api's in total-time order
-    assert!(top.iter().any(|s| s.query.contains("FOR UPDATE OF a")));
-    assert!(
-        top.iter()
-            .any(|s| s.query == "SELECT time_zone FROM transit WHERE id = $1")
-    );
-    let s = api_statements(&top);
-    let by = |n: &str| {
-        s.iter()
-            .find(|a| a.name == n)
-            .unwrap_or_else(|| panic!("no {n} in {s:?}"))
-    };
-    assert_eq!(
-        by("transit lookup").query,
-        "SELECT 1 FROM transit WHERE id = $1"
-    );
-    assert_eq!(by("transit lookup").calls, 200);
-    assert!(
-        by("account lookup")
-            .query
-            .starts_with("SELECT t.time_zone FROM account a")
-    );
-    assert_eq!(by("account lookup").calls, 1000);
-    assert_eq!(
-        by("outcome lookup").query,
-        "SELECT outcome, command FROM command_outcome WHERE txn_id = $1"
-    );
-    assert_eq!(s.len(), 3);
-    for a in &s {
-        assert!(!a.query.contains("FOR UPDATE"), "{a:?}");
-        assert!(!a.query.starts_with("SELECT time_zone"), "{a:?}");
-    }
 }
 
 #[tokio::test]

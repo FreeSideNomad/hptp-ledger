@@ -387,12 +387,14 @@ impl Latencies {
     }
 }
 
-/// The command queue: its messages ready or in flight (`depth`), and those parked behind an
-/// open TSQ entry (`parked`), which stay in the queue table; null until sampled.
+/// The batch queue: its messages (`depth`), and the batch partitions still open
+/// (`partitions_open`); null until sampled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queue {
     pub depth: Option<i64>,
-    pub parked: Option<i64>,
+    /// `parked` in an older `results.json`.
+    #[serde(alias = "parked")]
+    pub partitions_open: Option<i64>,
 }
 
 /// Each consumer group's lag in messages; null until sampled.
@@ -802,7 +804,7 @@ impl Measure {
         slot.get_or_insert(s);
     }
 
-    /// When the command queue emptied (the drain timeline's start), in milliseconds on the
+    /// When the batch queue emptied (the drain timeline's start), in milliseconds on the
     /// second: its first sample of depth 0 after its last non-zero one. `None` while it is not
     /// empty, or was never sampled above 0.
     pub fn queue_emptied_ms(&self) -> Option<i64> {
@@ -1255,26 +1257,19 @@ pub struct Figures {
     pub notes: Vec<String>,
 }
 
-/// The queue's depth and parked messages: `pgmq.metrics`' length, and the messages of a FIFO
-/// group with an open TSQ entry (they stay in the queue table), counted apart.
+/// The batch queue's depth (`pgmq.metrics`' length) and the batch partitions still open.
 pub async fn sample_queue(admin: &tokio_postgres::Client) -> Result<Queue, String> {
-    let q = intake::db::QUEUE;
-    let sql = format!(
-        "SELECT (SELECT queue_length FROM pgmq.metrics($1)),
-                (SELECT count(*) FROM pgmq.q_{q} m
-                  WHERE m.headers->>'x-pgmq-group' IN
-                        (SELECT fifo_group FROM reliable.tsq
-                          WHERE queue = $1 AND resolution IS NULL))"
-    );
     let r = admin
-        .query_one(&sql, &[&q])
+        .query_one(
+            "SELECT (SELECT queue_length FROM pgmq.metrics($1)),
+                    (SELECT count(*) FROM batch_partition WHERE state = 'open')",
+            &[&intake::db::BATCH_QUEUE],
+        )
         .await
         .map_err(|e| format!("the queue: {e}"))?;
-    let length: i64 = r.get(0);
-    let parked: i64 = r.get(1);
     Ok(Queue {
-        depth: Some(length - parked),
-        parked: Some(parked),
+        depth: Some(r.get(0)),
+        partitions_open: Some(r.get(1)),
     })
 }
 
@@ -1328,7 +1323,7 @@ mod tests {
         assert_eq!(m.queue_emptied_ms(), None);
         let q = |d| Queue {
             depth: Some(d),
-            parked: Some(0),
+            partitions_open: Some(0),
         };
         m.queue(10_000, q(0));
         // never above 0: never emptied

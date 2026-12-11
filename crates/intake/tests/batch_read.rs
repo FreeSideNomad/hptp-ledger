@@ -375,10 +375,7 @@ async fn a_resume_during_a_park_waits_for_the_lease_and_leaves_nothing_hidden() 
         "resume did not wait"
     );
     assert!(!resume.is_finished());
-    reliable_command::tsq::put(&mut w, &q, &msg, "test park")
-        .await
-        .unwrap()
-        .unwrap();
+    support::batch::put_in_tsq(&mut w, &msg, "test park").await;
     w.batch_execute("SELECT pg_advisory_unlock_all()")
         .await
         .unwrap();

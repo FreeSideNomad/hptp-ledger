@@ -397,8 +397,9 @@ pub const HEADROOM_CONNECTIONS: u32 = 16;
 pub const API_FIXED_CONNECTIONS: u32 = 6;
 
 /// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
-/// `workers × worker_containers + api_replicas × (api_db_connections +`
-/// [`API_FIXED_CONNECTIONS`]`) +` [`HEADROOM_CONNECTIONS`]. Or why not.
+/// `workers × worker_containers` (one connection per batch worker; no per-command worker is
+/// left) `+ api_replicas × (api_db_connections +` [`API_FIXED_CONNECTIONS`]`) +`
+/// [`HEADROOM_CONNECTIONS`]. Or why not.
 pub fn check_total(
     shape: WorkerShape,
     api_replicas: u32,
@@ -418,7 +419,7 @@ pub fn check_total(
     let connections = total + r * (c + API_FIXED_CONNECTIONS) + HEADROOM_CONNECTIONS;
     if connections > MAX_CONNECTIONS {
         return Err(format!(
-            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator + 1 query \
+            "batch workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator + 1 query \
              + 2 batch upload + 2 batch read) + \
              {HEADROOM_CONNECTIONS} for the rest of the stack = {connections} database \
              connections, above PostgreSQL's max_connections {MAX_CONNECTIONS}"

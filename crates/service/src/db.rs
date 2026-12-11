@@ -20,10 +20,10 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// first probe check after this). Elsewhere keepalive alone closes it, after its system
 /// default count of probes. Unless `DATABASE_URL` sets `tcp_user_timeout`.
 pub const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
-/// The operator connection's `statement_timeout`: a cancel or roll waiting on an account a
-/// worker holds gives up after this, so it never stalls the other operator endpoints for long.
+/// The operator connection's `statement_timeout`: a roll waiting on an account another
+/// transaction holds gives up after this, so it never stalls the other operator endpoints for long.
 pub const OPERATOR_STATEMENT_TIMEOUT: &str = "10s";
-/// The worker, sweep and operator connections' `idle_in_transaction_session_timeout`: the
+/// The api, sweep and operator connections' `idle_in_transaction_session_timeout`: the
 /// server ends a session that holds a transaction open and sends nothing for this long, so a
 /// host that vanishes mid-transaction releases its row locks.
 pub const IDLE_IN_TRANSACTION_TIMEOUT: &str = "20s";
@@ -87,11 +87,6 @@ pub fn host() -> String {
         }
     }
     "unknown".into()
-}
-
-/// The `application_name` of worker `n` (1 for the first) on this host: `worker-<host>-<n>`.
-pub fn worker_name(n: usize) -> String {
-    format!("worker-{}-{n}", host())
 }
 
 /// The `application_name` of the api's connection `i` (1 for the first): `api-<host>-<i>`.
@@ -160,17 +155,6 @@ pub async fn sweep(url: &str) -> Result<Client, Error> {
     c.batch_execute(&format!(
         "SET lock_timeout = '{SWEEP_LOCK_TIMEOUT}'; SET statement_timeout = '{SWEEP_STATEMENT_TIMEOUT}'; \
          SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
-    ))
-    .await?;
-    Ok(c)
-}
-
-/// Intake worker `n`'s connection (named [`worker_name`]); the worker's loop
-/// (`workers::run`) sets its `statement_timeout`. It sets the idle-in-transaction timeout here.
-pub async fn worker(url: &str, n: usize) -> Result<Client, Error> {
-    let c = connect_as(url, &worker_name(n)).await?;
-    c.batch_execute(&format!(
-        "SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
     ))
     .await?;
     Ok(c)

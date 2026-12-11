@@ -2,11 +2,10 @@
 //! process cannot renew in place is lost. The parts are shared with the roles (`crate::roles`),
 //! each of which runs some of them.
 //!
-//! On this branch (mechanism A) the api decides each command in its request
-//! (`intake::direct`): no command is queued, and no intake worker runs, whatever `WORKERS` says.
+//! The api decides each command in its request (`intake::direct`); uploaded batches are decided
+//! in the background by the batch workers (`crate::batch`).
 use crate::config::Config;
 use crate::config::{Lease, UploadConfig};
-use crate::workers::RESTART_AFTER;
 use crate::{batch, db, health, operator, shutdown, sweep};
 use axum::Router;
 use intake::batch::http::BatchApi;
@@ -24,6 +23,9 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+/// How long to wait before reopening a connection that closed.
+pub const RESTART_AFTER: Duration = Duration::from_secs(1);
 
 /// How often the API's connections are checked.
 pub const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -232,7 +234,7 @@ pub(crate) fn api_listeners(
 
 /// Serve `listeners` and run `tasks` (spawned with `stop`'s receivers) until `shutdown`
 /// completes, `api`'s connections are lost, or a task ends. Then stop: the listeners stop
-/// accepting and finish the requests in flight, each worker finishes its command, the sweep
+/// accepting and finish the requests in flight, the batch workers stop, the sweep
 /// stops before its next account, and every task is awaited. `Ok` after a requested shutdown,
 /// `Err` naming what ended it otherwise.
 pub(crate) async fn run_until(
@@ -280,11 +282,10 @@ pub(crate) async fn run_until(
     failure.map_or(Ok(()), Err)
 }
 
-/// Migrate the schema (the ledger's, reliable-command's, the command queue), load the product,
+/// Migrate the schema (the ledger's, reliable-command's, the batch queue), load the product,
 /// then serve the command API (with the batch routes) on `command` and the operator API on
 /// `operator`, with the sweep (and batch retention), the batch workers (`config.batch`) and the
-/// batch monitor. No per-command intake worker runs (`config.workers` is ignored). This is the
-/// `all` role.
+/// batch monitor. This is the `all` role.
 ///
 /// Returns `Ok` once `shutdown` completes, even during setup. Returns `Err` when setup fails,
 /// when the pool has had no connection for [`POOL_LOST_AFTER`] or the operator connection is
@@ -333,12 +334,6 @@ pub async fn serve_with(
     };
     let handler = api.handler.clone();
     let (stop, stopped) = watch::channel(false);
-    if config.workers > 0 {
-        tracing::info!(
-            workers = config.workers,
-            "the api decides each command in its request: no intake worker starts"
-        );
-    }
     let mut tasks = JoinSet::new();
     batch::spawn(
         &mut tasks,

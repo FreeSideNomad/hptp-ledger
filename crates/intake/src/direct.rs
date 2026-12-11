@@ -14,7 +14,6 @@
 use crate::answer::{Answer, answer};
 use crate::command::Command;
 use crate::handler::LedgerHandler;
-use crate::http::CommandPath;
 use jiff::Timestamp;
 use ledger::prepared::Prepared;
 use ledger::store::Stamps;
@@ -464,11 +463,11 @@ impl Drop for PoolWait {
     }
 }
 
-impl CommandPath for DirectPath {
-    /// A posting takes its account's admission, then a lease; an opening only a lease. The wait
+impl DirectPath {
+    /// Run a command to its answer. A posting takes its account's admission, then a lease; an opening only a lease. The wait
     /// for the lease is recorded as api stage `pool_wait`. The events are stamped with the
     /// request's start (`accepted_at`) and the transaction's (`handled_at`).
-    async fn run(&self, cmd: Command) -> Answer {
+    pub async fn run(&self, cmd: Command) -> Answer {
         let accepted_at = Timestamp::now();
         let admission = match &cmd {
             Command::Post(p) => Some(self.admissions.enter(p.account_id).await),

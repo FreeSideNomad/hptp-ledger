@@ -618,7 +618,7 @@ async fn a_partition_with_5_failed_passes_is_parked_whole_and_resume_sends_it_ba
 
 #[tokio::test]
 async fn a_partition_marked_parked_whose_message_is_still_visible_is_parked_again() {
-    // a park that set the state, then lost its connection before `tsq::put`: the next reader
+    // a park that set the state, then lost its connection before its TSQ put: the next reader
     // parks it again, so `parked` always ends with the message in the TSQ
     let mut db = support::start().await;
     at(&db.client, "2027-01-01T09:00").await;

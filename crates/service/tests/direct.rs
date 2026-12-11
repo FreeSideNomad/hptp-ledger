@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use service::sweep::{self, PAGE};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use support::concurrency::{backend_pid, outcomes, within};
 use support::{Db, SIM, at, broken_v2, d, events, running, v2};
+use support::{backend_pid, outcomes, within};
 use tokio_postgres::Client;
 use tower::ServiceExt;
 use transaction_rules::AccountTypeRuntime;
@@ -597,7 +597,6 @@ async fn a_killed_connection_is_replaced() {
         command_addr: command.local_addr().unwrap(),
         operator_addr: operator.local_addr().unwrap(),
         operator_token: support::process::OPERATOR_TOKEN.into(),
-        workers: 4,
         clock: SIM,
         sweep_interval: Duration::from_secs(60),
         lease: service::config::Lease::default(),

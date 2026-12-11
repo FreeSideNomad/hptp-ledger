@@ -167,3 +167,17 @@ async fn install_serves_the_counters_on_its_own_listener() {
     assert!(text.contains("hptp_test_total 3"), "{text}");
     assert!(telemetry::install(None, &[]).await.is_ok());
 }
+
+#[test]
+fn queued_is_no_longer_an_answer_status_and_worker_no_longer_a_label() {
+    assert!(!telemetry::ANSWER_STATUSES.contains(&"queued"));
+    assert!(!telemetry::LABELS.contains(&"worker"));
+    assert_eq!(
+        telemetry::unexpected_label_values("x{status=\"queued\"} 1\n"),
+        vec!["status=queued"]
+    );
+    assert_eq!(
+        telemetry::unexpected_label_names("x{worker=\"1\"} 1\n"),
+        vec!["worker"]
+    );
+}

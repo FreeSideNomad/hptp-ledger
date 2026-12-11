@@ -115,7 +115,7 @@ fn line(state: RunState, s: &Snapshot) -> String {
     let opt = |v: Option<i64>| v.map_or("-".to_string(), |n| n.to_string());
     format!(
         "{} {:?} {} | decided/s {} published/s {} | answered p99 {:.1} ms publish p99 {:.1} ms | \
-         queue {} parked {} | lag rs {} gl {} ar {} | findings {} ({} expected, {} unexpected)",
+         queue {} partitions open {} | lag rs {} gl {} ar {} | findings {} ({} expected, {} unexpected)",
         s.day.map_or("-".to_string(), |d| d.to_string()),
         state,
         s.phase
@@ -125,7 +125,7 @@ fn line(state: RunState, s: &Snapshot) -> String {
         s.latency_ms.answered.p99,
         s.latency_ms.publish.p99,
         opt(s.queue.depth),
-        opt(s.queue.parked),
+        opt(s.queue.partitions_open),
         opt(s.lag.readstore),
         opt(s.lag.gl),
         opt(s.lag.archiver),

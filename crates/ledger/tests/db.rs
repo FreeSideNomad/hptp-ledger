@@ -178,3 +178,28 @@ async fn migrations_add_the_account_booking_index() {
         .get(0);
     assert!(def.contains("(account_id, booking_date)"), "{def}");
 }
+
+#[tokio::test]
+async fn the_outbox_has_its_autovacuum_settings() {
+    let db = support::start().await;
+    let opts: Vec<String> = db
+        .client
+        .query_one(
+            "SELECT reloptions FROM pg_class WHERE oid = 'public.outbox'::regclass",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mut opts = opts;
+    opts.sort();
+    assert_eq!(
+        opts,
+        vec![
+            "autovacuum_vacuum_cost_delay=0",
+            "autovacuum_vacuum_insert_scale_factor=0",
+            "autovacuum_vacuum_scale_factor=0",
+            "autovacuum_vacuum_threshold=1000",
+        ]
+    );
+}

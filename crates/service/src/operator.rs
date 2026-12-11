@@ -1,6 +1,6 @@
-//! The operator API: the TSQ (intake's `operator_router`), the batches' list and resume
-//! (`intake::batch::http::operator_router`), the flagged accounts, and rolling an account after
-//! a fix. Every request needs the operator token.
+//! The operator API: the flagged accounts, rolling an account after a fix, and the batches' list
+//! and the resume of a parked partition (`intake::batch::http::operator_router`; resuming is the
+//! one use of the TSQ left). Every request needs the operator token.
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use intake::batch::http::BatchApi;
-use intake::http::{Api, operator_router};
+use intake::http::Api;
 use ledger::LedgerError;
 use ledger::catch_up;
 use serde::Deserialize;
@@ -23,8 +23,7 @@ pub const FLAGGED_PAGE: i64 = 500;
 
 /// The operator router, behind the bearer token `token`.
 pub fn router(api: Api, batch: BatchApi, token: Arc<str>) -> Router {
-    operator_router(api.clone())
-        .merge(intake::batch::http::operator_router(batch))
+    intake::batch::http::operator_router(batch)
         .merge(
             Router::new()
                 .route("/accounts/flagged", get(flagged))
@@ -110,9 +109,8 @@ async fn flagged(State(api): State<Api>, after: Result<Query<After>, QueryReject
 
 /// Roll the account up to today now, as the sweep would: after a fix is deployed, its failed
 /// day-end is retried, and every day it then rolls is booked late if the failure was
-/// announced. `announced_now` says whether this roll published a `day_end_failed`. The
-/// account's parked commands stay parked: retry them in the TSQ. An account a worker holds
-/// past the operator connection's statement timeout answers `409`.
+/// announced. `announced_now` says whether this roll published a `day_end_failed`. An account
+/// another transaction holds past the operator connection's statement timeout answers `409`.
 async fn roll(State(api): State<Api>, id: Result<Path<i64>, PathRejection>) -> Response {
     let id = match id {
         Ok(Path(id)) => id,

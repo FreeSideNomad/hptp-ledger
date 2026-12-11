@@ -29,7 +29,7 @@ async fn scrape(http: &reqwest::Client, url: &str) -> String {
 }
 
 #[tokio::test]
-async fn metrics_count_requests_workers_and_rolls() {
+async fn metrics_count_requests_batches_and_rolls() {
     let db = support::start().await;
     at(&db.client, "2027-01-01T09:00").await;
     let metrics_addr = {
@@ -46,7 +46,6 @@ async fn metrics_count_requests_workers_and_rolls() {
         command_addr: command.local_addr().unwrap(),
         operator_addr: operator.local_addr().unwrap(),
         operator_token: "operator-token-0123456789".into(),
-        workers: 2,
         clock: Clock::Simulated,
         // long enough that the first command after midnight is the one that rolls
         sweep_interval: Duration::from_secs(5),
@@ -101,8 +100,6 @@ async fn metrics_count_requests_workers_and_rolls() {
         9.0,
         "{text}"
     );
-    // no worker runs: no worker counts
-    assert_eq!(sum(&text, "hptp_worker_commands_total", ""), 0.0, "{text}");
     // the wait for a pool connection, once per command
     assert_eq!(
         sum(&text, "hptp_api_stage_seconds_count", "stage=\"pool_wait\""),
@@ -133,16 +130,30 @@ async fn metrics_count_requests_workers_and_rolls() {
         let want = if stage == "lock_account" { 9.0 } else { 10.0 };
         assert!(n >= want, "{stage}: {n}\n{text}");
     }
-    let workers: i64 = db
-        .client
-        .query_one(
-            "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'worker-%'",
-            &[],
-        )
+    // a batch of three deposits, decided by the batch workers: its lines are counted
+    let lines: String = (0..3)
+        .map(|_| {
+            format!(
+                "{}\n",
+                json!({
+                    "txn_id": Uuid::now_v7(), "account_id": id, "kind": "deposit",
+                    "amount": "1.00", "value_date": "2027-01-01",
+                })
+            )
+        })
+        .collect();
+    let r = http
+        .put(format!("{base}/batches/{}", Uuid::now_v7()))
+        .body(lines)
+        .send()
         .await
-        .unwrap()
-        .get(0);
-    assert_eq!(workers, 0, "no worker connection");
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    eventually(|| async {
+        let t = scrape(&http, &metrics).await;
+        (sum(&t, "hptp_batch_lines_total", "status=\"accepted\"") == 3.0).then_some(())
+    })
+    .await;
 
     // the first command after midnight rolls the day
     at(&db.client, "2027-01-02T01:00").await;

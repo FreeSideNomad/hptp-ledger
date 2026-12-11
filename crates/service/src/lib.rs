@@ -11,4 +11,3 @@ pub mod roles;
 pub mod schema;
 pub mod shutdown;
 pub mod sweep;
-pub mod workers;

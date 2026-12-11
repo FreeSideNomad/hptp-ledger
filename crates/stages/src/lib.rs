@@ -82,12 +82,6 @@ pub fn record(name: &'static str, stage: &'static str, d: Duration) {
     metrics::histogram!(name, "stage" => stage).record(d.as_secs_f64());
 }
 
-/// As [`record`], for a worker's histogram: adds the `worker` label.
-pub fn record_worker(name: &'static str, worker: u32, stage: &'static str, d: Duration) {
-    metrics::histogram!(name, "worker" => worker.to_string(), "stage" => stage)
-        .record(d.as_secs_f64());
-}
-
 /// The header carrying `accepted_at`.
 pub const ACCEPTED_AT_HEADER: &str = "hptp-accepted-at";
 /// The header carrying `handled_at`.

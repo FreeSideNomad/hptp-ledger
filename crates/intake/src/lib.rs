@@ -1,6 +1,6 @@
-//! Command intake: an HTTP API that validates commands and queues them, and the handler that
-//! runs them through the ledger. Queueing, order per account, retries and the troubleshooting
-//! queue (TSQ) are [`reliable_command`]'s: one FIFO group per account.
+//! Command intake: the command API, which decides each command in the request (the direct path,
+//! [`direct::DirectPath`]), and batch intake, which stores an uploaded file of postings and
+//! decides it in the background by partition ([`batch`]).
 pub mod answer;
 pub mod batch;
 pub mod command;
@@ -9,4 +9,3 @@ pub mod direct;
 pub mod handler;
 pub mod http;
 pub mod query;
-pub mod submit;

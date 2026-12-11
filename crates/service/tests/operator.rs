@@ -71,7 +71,7 @@ async fn call(
 async fn every_operator_endpoint_needs_the_token() {
     let db = support::start().await;
     let app = ops(&db.url, v2()).await;
-    for uri in ["/tsq", "/accounts/flagged"] {
+    for uri in ["/batches", "/accounts/flagged"] {
         // too short, and the right length with two characters swapped
         for token in [
             None,
@@ -94,7 +94,10 @@ async fn every_operator_endpoint_needs_the_token() {
             StatusCode::OK
         );
     }
-    for uri in ["/accounts/1/roll", "/tsq/1/retry"] {
+    for uri in [
+        "/accounts/1/roll",
+        "/batches/00000000-0000-0000-0000-000000000000/partitions/1/resume",
+    ] {
         assert_eq!(
             call(&app, "POST", uri, None).await.0,
             StatusCode::UNAUTHORIZED
@@ -224,7 +227,7 @@ async fn the_operator_connection_waits_at_most_ten_seconds_a_statement() {
     assert_eq!(timeout, "10s");
 }
 
-/// A roll on an account a worker holds gives up after the statement timeout: busy, not 500.
+/// A roll on an account another transaction holds gives up after the statement timeout: busy, not 500.
 #[tokio::test]
 async fn a_roll_on_a_held_account_answers_busy() {
     let mut db = support::start().await;

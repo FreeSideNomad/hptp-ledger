@@ -18,21 +18,7 @@ fn deposit(account_id: i64, amount: Decimal) -> Command {
 }
 
 #[test]
-fn an_accounts_commands_share_its_group_and_an_opening_is_alone() {
-    let open = Command::Open(OpenAccount {
-        txn_id: Uuid::nil(),
-        transit_id: 1,
-    });
-    assert_eq!(open.fifo_group(), format!("open:{}", Uuid::nil()));
-    assert_eq!(deposit(7, dec!(1)).fifo_group(), "account:7");
-    assert_eq!(
-        deposit(7, dec!(2)).fifo_group(),
-        deposit(7, dec!(3)).fifo_group()
-    );
-}
-
-#[test]
-fn a_command_is_queued_as_tagged_json() {
+fn a_command_is_tagged_json() {
     let txn = Uuid::nil();
     let cmd = Command::Post(Posting {
         txn_id: txn,

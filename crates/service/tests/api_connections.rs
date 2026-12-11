@@ -143,7 +143,7 @@ async fn three_connections_named_1_to_3_decide_30_concurrent_deposits() {
     }
     // given back unended, each rolls back first, then is free again
     drop(leases);
-    support::concurrency::within(Duration::from_secs(5), "the slots free", || async {
+    support::within(Duration::from_secs(5), "the slots free", || async {
         (pool.free() == 3).then_some(())
     })
     .await;

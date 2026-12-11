@@ -19,7 +19,6 @@ pub struct Db {
     _container: ContainerAsync<Postgres>,
 }
 
-pub mod concurrency;
 pub mod process;
 #[allow(unused_imports)]
 pub use process::Proc;
@@ -131,25 +130,6 @@ pub async fn events(c: &Client, account_id: i64) -> Vec<serde_json::Value> {
     .collect()
 }
 
-/// Messages still in the queue: waiting, running, or parked in the TSQ.
-pub async fn queued(c: &Client) -> i64 {
-    c.query_one("SELECT count(*) FROM pgmq.q_ledger_commands", &[])
-        .await
-        .unwrap()
-        .get(0)
-}
-
-/// Make every queued message visible now, as if its retry wait had passed; parked messages
-/// (in the TSQ) stay hidden.
-pub async fn expire_waits(c: &Client) {
-    c.execute(
-        "UPDATE pgmq.q_ledger_commands SET vt = clock_timestamp() WHERE vt <> 'infinity'",
-        &[],
-    )
-    .await
-    .unwrap();
-}
-
 /// Wait up to 20 s for `f` to return `Some`.
 pub async fn eventually<T, F, Fut>(mut f: F) -> T
 where
@@ -180,4 +160,83 @@ pub async fn event(
     .iter()
     .map(|r| r.get::<_, serde_json::Value>(0))
     .find(|e| pred(e))
+}
+
+/// Account `id`'s version and last hash.
+pub async fn head(c: &Client, id: i64) -> (i64, Option<String>) {
+    let r = c
+        .query_one(
+            "SELECT version, last_hash FROM account WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1))
+}
+
+/// Account `id`'s events after `version`, as published (the payload text), in version order.
+/// Fails unless they continue the chain from `(version, last_hash)`: versions one apart, each
+/// `prev_hash` the hash of the previous event's bytes, and the account's `version` and
+/// `last_hash` those of the last.
+pub async fn chain(c: &Client, id: i64, from: (i64, Option<String>)) -> Vec<serde_json::Value> {
+    let rows = c
+        .query(
+            "SELECT payload FROM test.outbox WHERE account_id = $1
+               AND (payload::jsonb->>'version')::bigint > $2
+             ORDER BY (payload::jsonb->>'version')::bigint",
+            &[&id, &from.0],
+        )
+        .await
+        .unwrap();
+    let (mut version, mut hash) = from;
+    let mut events = Vec::new();
+    for r in rows {
+        let bytes: String = r.get(0);
+        let e: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(e["version"], version + 1, "account {id}: {e}");
+        assert_eq!(e["prev_hash"], serde_json::json!(hash), "account {id}: {e}");
+        version += 1;
+        hash = Some(ledger::events::hash(bytes.as_bytes()));
+        events.push(e);
+    }
+    assert_eq!(head(c, id).await, (version, hash), "account {id}'s head");
+    events
+}
+
+/// The backend's pid of `c`.
+pub async fn backend_pid(c: &Client) -> i32 {
+    c.query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// How many `command_outcome` rows `txn_id` has.
+pub async fn outcomes(c: &Client, txn_id: uuid::Uuid) -> i64 {
+    c.query_one(
+        "SELECT count(*) FROM command_outcome WHERE txn_id = $1",
+        &[&txn_id],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Poll `f` every 50 ms until it returns `Some`, or fail naming `what` after `within`.
+pub async fn within<T, F, Fut>(within: std::time::Duration, what: &str, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not within {within:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }

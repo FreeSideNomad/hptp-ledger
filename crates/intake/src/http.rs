@@ -1,24 +1,18 @@
-//! The HTTP API: parse and check a command, hand it to a [`CommandPath`] under a deadline, and
-//! answer what the path says (`crate::answer`). The base's path, [`QueuePath`], queues the
-//! command and answers `202 Accepted`, or answers a stored outcome; the account's event is the
-//! result. The TSQ's operator endpoints are a separate router, so they are never served to the
-//! clients that send commands.
-use crate::answer::{Answer, answer, deadline_passed, invalid};
+//! The command API: parse and check a command, run it through the [`DirectPath`] under a
+//! deadline, and answer what it decided (`crate::answer`).
+use crate::answer::{Answer, deadline_passed, invalid};
 use crate::command::Command;
-use crate::db;
-use crate::direct::Pool;
+use crate::direct::{DirectPath, Pool};
 use crate::handler::LedgerHandler;
-use crate::submit::{self, Checked, SubmitError};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use jiff::civil::Date;
 use ledger::commands::{Kind, Posting};
 use ledger::open::OpenAccount;
-use reliable_command::tsq::{self, CancelError};
 use rust_decimal::Decimal;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -29,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-/// What the routes share.
+/// What the service's routes share.
 #[derive(Clone)]
 pub struct Api {
     /// For commands: `API_DB_CONNECTIONS` exclusive connections, each with its statement cache
@@ -37,7 +31,7 @@ pub struct Api {
     pub pool: Pool,
     /// For the operator endpoints, which need transactions: one connection, one at a time.
     pub operator: Arc<Mutex<Client>>,
-    /// Runs the commands, and records what a cancel means.
+    /// Decides the commands.
     pub handler: Arc<LedgerHandler>,
 }
 
@@ -52,60 +46,9 @@ impl Api {
     }
 }
 
-/// How a command is run to its answer. The handlers parse and check the command, call `run`
-/// under the deadline and count the answer; the path does the rest, through
-/// [`crate::answer::answer`] for every ledger result. The base's path is [`QueuePath`].
-pub trait CommandPath: Send + Sync + 'static {
-    fn run(&self, cmd: Command) -> impl Future<Output = Answer> + Send;
-}
-
-/// The base's path: check the command, then queue it and answer `202`, or answer the stored
-/// outcome of an identical command that ran. The mechanism branches replace it.
-pub struct QueuePath {
-    api: Api,
-}
-
-impl QueuePath {
-    pub fn new(api: Api) -> QueuePath {
-        QueuePath { api }
-    }
-}
-
-/// The base's answer to a command it queued. Not part of the contract's closed list of
-/// statuses: only the base answers it, and the mechanism branches never do.
-pub const QUEUED: &str = "queued";
-
-impl CommandPath for QueuePath {
-    async fn run(&self, cmd: Command) -> Answer {
-        // no transaction: once its statements have finished, the lease is given back as it
-        // is; cut short (the deadline drops this future), it is not marked ended, and its drop
-        // rolls back or replaces the connection
-        let mut lease = self.api.pool.get(None).await;
-        let answered = {
-            let (db, prepared) = (lease.client(), lease.prepared());
-            match submit::check_with(db, prepared, &cmd).await {
-                Ok(Checked::Stored(decided)) => answer(&cmd, Ok(decided)),
-                Ok(Checked::New) => match submit::send_with(db, &cmd).await {
-                    Ok(_) => Answer {
-                        status: StatusCode::ACCEPTED,
-                        body: json!({ "txn_id": cmd.txn_id() }),
-                        retry_after: None,
-                        label: QUEUED,
-                    },
-                    Err(e) => answer(&cmd, Err(e.into_ledger())),
-                },
-                Err(SubmitError::Invalid(p)) => invalid(Some(cmd.txn_id()), p),
-                Err(e) => answer(&cmd, Err(e.into_ledger())),
-            }
-        };
-        lease.ended();
-        answered
-    }
-}
-
 /// What the command routes share: the path, and the deadline for each request.
-struct CommandState<P> {
-    path: Arc<P>,
+struct CommandState {
+    path: Arc<DirectPath>,
     deadline: Duration,
 }
 
@@ -113,11 +56,11 @@ struct CommandState<P> {
 /// including the fallbacks for an unknown path and a wrong method. `path` runs each command
 /// that passes the checks, and must answer within `deadline` or the client is told `unknown`
 /// (`503`).
-pub fn command_router<P: CommandPath>(path: Arc<P>, deadline: Duration) -> Router {
+pub fn command_router(path: Arc<DirectPath>, deadline: Duration) -> Router {
     let router = Router::new()
-        .route("/accounts", post(open::<P>))
-        .route("/accounts/{id}/deposits", post(deposit::<P>))
-        .route("/accounts/{id}/withdrawals", post(withdrawal::<P>))
+        .route("/accounts", post(open))
+        .route("/accounts/{id}/deposits", post(deposit))
+        .route("/accounts/{id}/withdrawals", post(withdrawal))
         .fallback(no_route)
         .method_not_allowed_fallback(wrong_method)
         .with_state(Arc::new(CommandState { path, deadline }));
@@ -176,17 +119,6 @@ pub fn time_requests(router: Router) -> Router {
     ))
 }
 
-/// The operator API: list, retry and cancel TSQ entries. A cancel publishes a rejection for
-/// a customer's command, so this is served only to operators: on its own listener or behind
-/// authentication (plan 4), never next to [`command_router`].
-pub fn operator_router(api: Api) -> Router {
-    Router::new()
-        .route("/tsq", get(tsq_list))
-        .route("/tsq/{id}/retry", post(tsq_retry))
-        .route("/tsq/{id}/cancel", post(tsq_cancel))
-        .with_state(api)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenBody {
@@ -202,12 +134,6 @@ pub(crate) struct PostBody {
     #[serde(deserialize_with = "strict_amount")]
     pub(crate) amount: Decimal,
     pub(crate) value_date: Date,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelBody {
-    note: String,
 }
 
 /// An amount as digits, with at most 2 decimals after a point: `"10"`, `"10.5"`, `"10.50"`.
@@ -266,20 +192,12 @@ fn bad_path(e: PathRejection) -> Answer {
     invalid(None, vec![e.body_text()])
 }
 
-fn internal(e: impl std::fmt::Display) -> Response {
-    tracing::error!("database: {e}");
-    problems(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        vec!["database error".into()],
-    )
-}
-
 /// Run a parsed command to its answer, and count it under `hptp_api_commands_total{kind,
 /// status}` (`status` is the answer's label; the `400`s are counted too). A command with
 /// problems is answered `400` without calling the path; one the path does not answer within the
 /// deadline is answered `unknown`.
-async fn run<P: CommandPath>(
-    state: &CommandState<P>,
+async fn run(
+    state: &CommandState,
     kind: &'static str,
     parsed: Result<Command, Answer>,
 ) -> Response {
@@ -302,8 +220,8 @@ async fn run<P: CommandPath>(
     answer.into_response()
 }
 
-async fn open<P: CommandPath>(
-    State(state): State<Arc<CommandState<P>>>,
+async fn open(
+    State(state): State<Arc<CommandState>>,
     body: Result<Json<OpenBody>, JsonRejection>,
 ) -> Response {
     let parsed = match body {
@@ -316,8 +234,8 @@ async fn open<P: CommandPath>(
     run(&state, "open", parsed).await
 }
 
-async fn posting<P: CommandPath>(
-    state: &CommandState<P>,
+async fn posting(
+    state: &CommandState,
     id: Result<Path<i64>, PathRejection>,
     kind: Kind,
     body: Result<Json<PostBody>, JsonRejection>,
@@ -339,73 +257,20 @@ async fn posting<P: CommandPath>(
     run(state, name, parsed).await
 }
 
-async fn deposit<P: CommandPath>(
-    State(state): State<Arc<CommandState<P>>>,
+async fn deposit(
+    State(state): State<Arc<CommandState>>,
     id: Result<Path<i64>, PathRejection>,
     body: Result<Json<PostBody>, JsonRejection>,
 ) -> Response {
     posting(&state, id, Kind::Deposit, body).await
 }
 
-async fn withdrawal<P: CommandPath>(
-    State(state): State<Arc<CommandState<P>>>,
+async fn withdrawal(
+    State(state): State<Arc<CommandState>>,
     id: Result<Path<i64>, PathRejection>,
     body: Result<Json<PostBody>, JsonRejection>,
 ) -> Response {
     posting(&state, id, Kind::Withdrawal, body).await
-}
-
-/// On the operator connection, so a long list never delays submissions.
-async fn tsq_list(State(api): State<Api>) -> Response {
-    let c = api.operator.lock().await;
-    match tsq::list(&*c, &db::queue()).await {
-        Ok(items) => Json(items).into_response(),
-        Err(e) => internal(e),
-    }
-}
-
-fn no_entry(id: i64) -> Response {
-    problems(
-        StatusCode::NOT_FOUND,
-        vec![format!("no open TSQ entry {id}")],
-    )
-}
-
-async fn tsq_retry(State(api): State<Api>, id: Result<Path<i64>, PathRejection>) -> Response {
-    let id = match id {
-        Ok(Path(id)) => id,
-        Err(e) => return bad_path(e).into_response(),
-    };
-    let mut c = api.operator.lock().await;
-    match tsq::retry(&mut c, &db::queue(), id).await {
-        Ok(true) => StatusCode::ACCEPTED.into_response(),
-        Ok(false) => no_entry(id),
-        Err(e) => internal(e),
-    }
-}
-
-async fn tsq_cancel(
-    State(api): State<Api>,
-    id: Result<Path<i64>, PathRejection>,
-    body: Result<Json<CancelBody>, JsonRejection>,
-) -> Response {
-    let id = match id {
-        Ok(Path(id)) => id,
-        Err(e) => return bad_path(e).into_response(),
-    };
-    let note = match body {
-        Ok(Json(b)) => b.note,
-        Err(e) => return bad_json(e).into_response(),
-    };
-    let mut c = api.operator.lock().await;
-    match tsq::cancel(&mut c, &db::queue(), id, &note, &*api.handler).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => no_entry(id),
-        Err(CancelError::Handler(m)) => {
-            problems(StatusCode::CONFLICT, vec![format!("could not cancel: {m}")])
-        }
-        Err(CancelError::Db(e)) => internal(e),
-    }
 }
 
 #[cfg(test)]

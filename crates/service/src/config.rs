@@ -24,13 +24,12 @@ pub struct Config {
     /// `OPERATOR_TOKEN`, required, at least [`MIN_TOKEN_LEN`] visible ASCII characters (no
     /// spaces): every operator request carries it as `Authorization: Bearer <token>`.
     pub operator_token: String,
-    /// `WORKERS`, default 4, at least 1: intake workers, each on its own connection.
-    pub workers: usize,
     /// `CLOCK`, `wall` (default) or `simulated`.
     pub clock: Clock,
     /// `SWEEP_INTERVAL_SECS`, default 60, at least 1: the pause between sweep passes.
     pub sweep_interval: Duration,
-    /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the workers' lease.
+    /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the lease, whose
+    /// statement timeout the api's connections take.
     pub lease: Lease,
     /// `METRICS_ADDR`, optional (unset or empty: no endpoint): where `GET /metrics` is served,
     /// on its own listener.
@@ -65,7 +64,6 @@ impl fmt::Debug for Config {
             .field("command_addr", &self.command_addr)
             .field("operator_addr", &self.operator_addr)
             .field("operator_token", &"(set)")
-            .field("workers", &self.workers)
             .field("clock", &self.clock)
             .field("sweep_interval", &self.sweep_interval)
             .field("lease", &self.lease)
@@ -89,7 +87,6 @@ impl fmt::Debug for Config {
 pub enum Role {
     Migrate,
     Api,
-    Worker,
     BatchWorker,
     Sweep,
     All,
@@ -102,11 +99,10 @@ impl Role {
             None | Some("all") => Ok(Role::All),
             Some("migrate") => Ok(Role::Migrate),
             Some("api") => Ok(Role::Api),
-            Some("worker") => Ok(Role::Worker),
             Some("batch-worker") => Ok(Role::BatchWorker),
             Some("sweep") => Ok(Role::Sweep),
             Some(other) => Err(format!(
-                "unknown role {other:?}: migrate, api, worker, batch-worker, sweep or all"
+                "unknown role {other:?}: migrate, api, batch-worker, sweep or all"
             )),
         }
     }
@@ -115,7 +111,6 @@ impl Role {
         match self {
             Role::Migrate => "migrate",
             Role::Api => "api",
-            Role::Worker => "worker",
             Role::BatchWorker => "batch-worker",
             Role::Sweep => "sweep",
             Role::All => "all",
@@ -123,7 +118,7 @@ impl Role {
     }
 }
 
-/// The workers' lease on a command: how long it stays hidden, and the statement timeout below it.
+/// The lease: a visibility, and the statement timeout below it that the api's connections take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lease {
     /// `COMMAND_VISIBILITY_SECS`, default 30, at least 1.
@@ -162,15 +157,6 @@ impl Lease {
             statement_timeout_secs,
         })
     }
-
-    /// The default worker settings with this lease.
-    pub fn worker_config(&self) -> reliable_command::worker::Config {
-        reliable_command::worker::Config {
-            visibility_secs: self.visibility_secs,
-            statement_timeout_secs: self.statement_timeout_secs,
-            ..reliable_command::worker::Config::default()
-        }
-    }
 }
 
 /// The `migrate` role's settings.
@@ -208,22 +194,6 @@ pub struct ApiConfig {
     pub query_database_url: Option<String>,
     /// The batch uploads.
     pub upload: UploadConfig,
-}
-
-/// The `worker` role's settings.
-#[derive(Clone, PartialEq)]
-pub struct WorkerConfig {
-    pub database_url: String,
-    pub product_path: PathBuf,
-    pub clock: Clock,
-    /// `HEALTH_ADDR`, default `0.0.0.0:8080`.
-    pub health_addr: SocketAddr,
-    pub workers: usize,
-    pub lease: Lease,
-    pub schema_wait: Duration,
-    pub metrics_addr: Option<SocketAddr>,
-    /// `PREPARED_STATEMENTS`, `on` (default) or `off`.
-    pub prepared_statements: bool,
 }
 
 /// The `batch-worker` role's settings.
@@ -282,16 +252,6 @@ debug_hiding_secrets!(ApiConfig {
     lease,
     query_addr,
     upload
-});
-debug_hiding_secrets!(WorkerConfig {
-    product_path,
-    clock,
-    health_addr,
-    workers,
-    lease,
-    schema_wait,
-    metrics_addr,
-    prepared_statements
 });
 debug_hiding_secrets!(BatchWorkerConfig {
     product_path,
@@ -359,14 +319,6 @@ fn seconds(
         return Err(format!("{name} must be at least 1"));
     }
     Ok(Duration::from_secs(secs))
-}
-
-fn workers(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
-    let workers: usize = parse(var, "WORKERS", "4")?;
-    if workers == 0 {
-        return Err("WORKERS must be at least 1".into());
-    }
-    Ok(workers)
 }
 
 fn api_db_connections(var: &impl Fn(&str) -> Option<String>) -> Result<usize, String> {
@@ -470,22 +422,6 @@ impl BatchWorkerConfig {
     }
 }
 
-impl WorkerConfig {
-    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<WorkerConfig, String> {
-        Ok(WorkerConfig {
-            clock: clock(&var)?,
-            workers: workers(&var)?,
-            lease: Lease::from_env(&var)?,
-            database_url: required(&var, "DATABASE_URL")?,
-            product_path: required(&var, "PRODUCT_PATH")?.into(),
-            health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
-            schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
-            metrics_addr: metrics_addr(&var)?,
-            prepared_statements: prepared_statements(&var)?,
-        })
-    }
-}
-
 impl SweepConfig {
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<SweepConfig, String> {
         Ok(SweepConfig {
@@ -507,7 +443,6 @@ impl Config {
         Ok(Config {
             operator_token: operator_token(&var)?,
             clock: clock(&var)?,
-            workers: workers(&var)?,
             sweep_interval: seconds(&var, "SWEEP_INTERVAL_SECS", "60")?,
             lease: Lease::from_env(&var)?,
             database_url: required(&var, "DATABASE_URL")?,

@@ -94,22 +94,4 @@ pub async fn events(c: &Client, account_id: i64) -> Vec<serde_json::Value> {
     .collect()
 }
 
-/// Messages still in the queue: waiting, running, or parked in the TSQ.
-pub async fn queued(c: &Client) -> i64 {
-    c.query_one("SELECT count(*) FROM pgmq.q_ledger_commands", &[])
-        .await
-        .unwrap()
-        .get(0)
-}
-
-/// Make every queued message visible now, as if its retry wait had passed; parked messages
-/// (in the TSQ) stay hidden.
-pub async fn expire_waits(c: &Client) {
-    c.execute(
-        "UPDATE pgmq.q_ledger_commands SET vt = clock_timestamp() WHERE vt <> 'infinity'",
-        &[],
-    )
-    .await
-    .unwrap();
-}
 pub mod batch;

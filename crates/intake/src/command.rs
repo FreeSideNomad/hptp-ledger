@@ -1,10 +1,10 @@
-//! The commands the intake accepts, their FIFO group and their syntax checks.
+//! The commands the intake accepts and their syntax checks.
 use ledger::commands::{Posting, amount_is_valid};
 use ledger::open::OpenAccount;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// A command as queued: the ledger's own command types, tagged.
+/// A command: the ledger's own command types, tagged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -17,15 +17,6 @@ impl Command {
         match self {
             Command::Open(o) => o.txn_id,
             Command::Post(p) => p.txn_id,
-        }
-    }
-
-    /// The pgmq FIFO group: commands of one group run one at a time, in the order sent. An
-    /// account's commands share its group; an opening has no account yet, so it is alone.
-    pub fn fifo_group(&self) -> String {
-        match self {
-            Command::Open(o) => format!("open:{}", o.txn_id),
-            Command::Post(p) => format!("account:{}", p.account_id),
         }
     }
 

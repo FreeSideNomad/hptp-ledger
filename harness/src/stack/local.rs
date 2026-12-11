@@ -549,7 +549,6 @@ async fn spawn_service(
         command_addr: command.local_addr().expect("bound"),
         operator_addr: operator.local_addr().expect("bound"),
         operator_token: OPERATOR_TOKEN.into(),
-        workers,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(1),
         lease: service::config::Lease::default(),
@@ -559,7 +558,7 @@ async fn spawn_service(
         deadline: Duration::from_secs(5),
         query_addr: None,
         query_database_url: None,
-        // the run's `workers` feeds the batch workers (`Config.workers` goes in Task 9)
+        // the run's `workers` are the batch workers
         batch: service::config::BatchConfig {
             workers,
             ..service::config::BatchConfig::default()

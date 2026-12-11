@@ -321,7 +321,7 @@ pub struct RunOutcome {
     pub recorded: BTreeMap<Date, Vec<Seen>>,
     /// The ledger's account ids, by opening `txn_id`.
     pub ids: BTreeMap<Uuid, i64>,
-    /// Messages the command queue ever received (`pgmq.metrics`' `total_messages`).
+    /// Messages the batch queue ever received (`pgmq.metrics`' `total_messages`).
     pub queued: i64,
     /// Decided answers the server gave, discarded ones and resends' included.
     pub answered_decided: u64,
@@ -1175,7 +1175,7 @@ impl Driver {
         let queued: i64 = admin
             .query_one(
                 "SELECT total_messages FROM pgmq.metrics($1)",
-                &[&intake::db::QUEUE],
+                &[&intake::db::BATCH_QUEUE],
             )
             .await
             .map_err(|e| DriveError::Setup(format!("pgmq.metrics: {e}")))?
@@ -1284,9 +1284,9 @@ impl Driver {
         found
     }
 
-    /// V3's last part: the command queue is empty at the end.
+    /// V3's last part: the batch queue is empty at the end.
     async fn queue_empty(&self, admin: &tokio_postgres::Client) -> Vec<Finding> {
-        let sql = format!("SELECT count(*) FROM pgmq.q_{}", intake::db::QUEUE);
+        let sql = format!("SELECT count(*) FROM pgmq.q_{}", intake::db::BATCH_QUEUE);
         let start = Instant::now();
         loop {
             let n: i64 = match admin.query_one(&sql, &[]).await {

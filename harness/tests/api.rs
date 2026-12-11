@@ -325,7 +325,7 @@ async fn a_run_starts_runs_stops_and_is_served_from_its_files_after() {
         300
     );
     assert!(snap["throughput"]["by_outcome"].get("rejected").is_some());
-    assert!(snap["queue"].get("parked").is_some());
+    assert!(snap["queue"].get("partitions_open").is_some());
     assert!(snap["lag"].get("archiver").is_some());
     assert!(snap["output_lag_s"].get("recon_checks").is_some());
 

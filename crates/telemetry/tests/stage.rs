@@ -19,12 +19,6 @@ fn recorder_renders_stage_and_bytes_as_histograms() {
         metrics::histogram!("x_stage_seconds", "stage" => "read").record(0.5);
         metrics::histogram!("x_bytes").record(2048.0);
         stages::record("hptp_test_stage_seconds", "read", Duration::from_millis(3));
-        stages::record_worker(
-            "hptp_test_stage_seconds",
-            2,
-            "ack",
-            Duration::from_millis(3),
-        );
     });
     let text = handle.render();
     assert!(
@@ -38,10 +32,6 @@ fn recorder_renders_stage_and_bytes_as_histograms() {
     assert!(text.contains("x_bytes_bucket{le=\"4194304\"}"), "{text}");
     assert!(
         text.contains("hptp_test_stage_seconds_bucket{stage=\"read\""),
-        "{text}"
-    );
-    assert!(
-        text.contains("worker=\"2\"") && text.contains("stage=\"ack\""),
         "{text}"
     );
     assert!(telemetry::unexpected_label_names(&text).is_empty());

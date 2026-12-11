@@ -39,7 +39,6 @@ async fn query_requests_leave_the_command_metrics_alone_on_a_read_only_connectio
         command_addr: command.local_addr().unwrap(),
         operator_addr: operator.local_addr().unwrap(),
         operator_token: "operator-token-0123456789".into(),
-        workers: 1,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_secs(60),
         lease: service::config::Lease::default(),

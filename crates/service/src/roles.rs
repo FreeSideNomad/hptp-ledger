@@ -1,17 +1,17 @@
 //! The roles a process runs, besides `all` (`crate::app::serve`). Only `migrate` changes the
-//! schema; `api`, `worker`, `batch-worker` and `sweep` wait for it (`crate::schema::wait`).
+//! schema; `api`, `batch-worker` and `sweep` wait for it (`crate::schema::wait`).
 //!
 //! Each long-running role returns `Ok` once `shutdown` completes, during setup too (then
 //! nothing starts), and `Err` when it cannot go on, as `serve` does.
 use crate::app::{self, api_listeners, open_api, open_batch_api, run_until};
-use crate::config::{ApiConfig, BatchWorkerConfig, MigrateConfig, SweepConfig, WorkerConfig};
+use crate::config::{ApiConfig, BatchWorkerConfig, MigrateConfig, SweepConfig};
 use crate::{batch, db, health, schema, sweep};
 use std::future::Future;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-/// Apply the schema (the ledger's, reliable-command's, the command queue), then return. A
+/// Apply the schema (the ledger's, reliable-command's, the batch queue), then return. A
 /// database with a ledger migration this binary does not know is refused.
 pub async fn migrate(cfg: MigrateConfig) -> Result<(), String> {
     let mut c = db::connect_as(&cfg.database_url, "hptp-ledger migrate")
@@ -67,39 +67,6 @@ pub async fn api(
         query,
     );
     run_until(listeners, JoinSet::new(), Some(&api), stop, shutdown).await
-}
-
-/// Once the schema is right: `/health` on `health`, 200 at once. On this branch the api decides
-/// each command in its request, so the role starts no intake worker, whatever `cfg.workers`
-/// says, and is ready with none (the stack's health checks and the harness's shape check pass
-/// unchanged).
-pub async fn worker(
-    cfg: WorkerConfig,
-    health: TcpListener,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), String> {
-    let mut shutdown = std::pin::pin!(shutdown);
-    let setup = async {
-        schema::wait(&cfg.database_url, cfg.schema_wait).await?;
-        app::handler(&cfg.product_path, cfg.clock)
-    };
-    tokio::select! {
-        h = setup => { h?; }
-        _ = &mut shutdown => return Ok(()),
-    };
-    tracing::info!(
-        workers = cfg.workers,
-        "the api decides each command in its request: no intake worker starts"
-    );
-    let (stop, _) = watch::channel(false);
-    run_until(
-        vec![(health, health::router(|| true))],
-        JoinSet::new(),
-        None,
-        stop,
-        shutdown,
-    )
-    .await
 }
 
 /// Once the schema is right: `BATCH_WORKERS` batch workers and the batch monitor, and `/health`

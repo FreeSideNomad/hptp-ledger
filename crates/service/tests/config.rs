@@ -1,5 +1,7 @@
 use ledger::clock::Clock;
-use service::config::{ApiConfig, Config, Lease, MigrateConfig, Role, SweepConfig, WorkerConfig};
+use service::config::{
+    ApiConfig, BatchWorkerConfig, Config, Lease, MigrateConfig, Role, SweepConfig,
+};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -32,19 +34,17 @@ fn the_required_settings_and_the_defaults() {
     assert_eq!(c.command_addr, "0.0.0.0:8080".parse().unwrap());
     assert_eq!(c.operator_addr, "0.0.0.0:8081".parse().unwrap());
     assert_eq!(c.operator_token, TOKEN);
-    assert_eq!(c.workers, 4);
     assert_eq!(c.clock, Clock::Wall);
     assert_eq!(c.sweep_interval, Duration::from_secs(60));
     let c = Config::from_env(env(&[
         ("COMMAND_ADDR", "127.0.0.1:9000"),
-        ("WORKERS", "8"),
         ("CLOCK", "simulated"),
         ("SWEEP_INTERVAL_SECS", "5"),
     ]))
     .unwrap();
     assert_eq!(
-        (c.command_addr.port(), c.workers, c.clock, c.sweep_interval),
-        (9000, 8, Clock::Simulated, Duration::from_secs(5))
+        (c.command_addr.port(), c.clock, c.sweep_interval),
+        (9000, Clock::Simulated, Duration::from_secs(5))
     );
 }
 
@@ -64,8 +64,6 @@ fn missing_or_bad_settings_are_refused_by_name() {
             "OPERATOR_TOKEN",
         ),
         (vec![("CLOCK", "lunar")], "CLOCK"),
-        (vec![("WORKERS", "0")], "WORKERS"),
-        (vec![("WORKERS", "many")], "WORKERS"),
         (vec![("SWEEP_INTERVAL_SECS", "0")], "SWEEP_INTERVAL_SECS"),
         (vec![("OPERATOR_ADDR", "nowhere")], "OPERATOR_ADDR"),
     ] {
@@ -81,7 +79,7 @@ fn neither_the_token_nor_the_database_url_is_in_the_debug_output() {
     assert!(!shown.contains(TOKEN), "{shown}");
     assert!(!shown.contains("s3cret"), "{shown}");
     // the other settings are shown
-    assert!(shown.contains("workers: 4"), "{shown}");
+    assert!(shown.contains("workers: 8"), "{shown}");
 }
 
 /// The environment of `env`, minus the named variables.
@@ -103,7 +101,7 @@ fn a_role_is_named_or_defaults_to_all() {
     for (name, role) in [
         ("migrate", Role::Migrate),
         ("api", Role::Api),
-        ("worker", Role::Worker),
+        ("batch-worker", Role::BatchWorker),
         ("sweep", Role::Sweep),
         ("all", Role::All),
     ] {
@@ -112,7 +110,7 @@ fn a_role_is_named_or_defaults_to_all() {
     }
     for bad in ["ledger", "nope"] {
         let e = Role::from_arg(Some(bad)).unwrap_err();
-        for name in ["migrate", "api", "worker", "sweep", "all"] {
+        for name in ["migrate", "api", "batch-worker", "sweep", "all"] {
             assert!(e.contains(name), "{bad}: {e}");
         }
     }
@@ -127,9 +125,9 @@ fn migrate_needs_only_the_database_url() {
 }
 
 #[test]
-fn worker_and_sweep_start_without_an_operator_token() {
-    let w = WorkerConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap();
-    assert_eq!(w.workers, 4);
+fn batch_worker_and_sweep_start_without_an_operator_token() {
+    let w = BatchWorkerConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap();
+    assert_eq!(w.batch.workers, 8);
     SweepConfig::from_env(env_without(&[], &["OPERATOR_TOKEN"])).unwrap();
 }
 
@@ -148,7 +146,7 @@ fn every_role_but_migrate_needs_the_product_path() {
     let none = || env_without(&[], &["PRODUCT_PATH"]);
     for e in [
         ApiConfig::from_env(none()).unwrap_err(),
-        WorkerConfig::from_env(none()).unwrap_err(),
+        BatchWorkerConfig::from_env(none()).unwrap_err(),
         SweepConfig::from_env(none()).unwrap_err(),
         Config::from_env(none()).unwrap_err(),
     ] {
@@ -164,11 +162,10 @@ fn the_new_defaults() {
     assert_eq!(a.command_addr, "0.0.0.0:8080".parse().unwrap());
     assert_eq!(a.operator_addr, "0.0.0.0:8081".parse().unwrap());
     assert_eq!(a.clock, Clock::Wall);
-    let w = WorkerConfig::from_env(env(&[])).unwrap();
+    let w = BatchWorkerConfig::from_env(env(&[])).unwrap();
     assert_eq!(w.health_addr, "0.0.0.0:8080".parse().unwrap());
     assert_eq!(w.schema_wait, Duration::from_secs(300));
-    assert_eq!(w.workers, 4);
-    assert_eq!(w.lease, Lease::default());
+    assert_eq!(w.batch.workers, 8);
     let s = SweepConfig::from_env(env(&[])).unwrap();
     assert_eq!(s.health_addr, "0.0.0.0:8080".parse().unwrap());
     assert_eq!(s.sweep_interval, Duration::from_secs(60));
@@ -180,14 +177,14 @@ fn the_new_defaults() {
             statement_timeout_secs: 20
         }
     );
-    let w = WorkerConfig::from_env(env(&[
+    let w = BatchWorkerConfig::from_env(env(&[
         ("HEALTH_ADDR", "127.0.0.1:9100"),
         ("SCHEMA_WAIT_SECS", "7"),
-        ("WORKERS", "2"),
+        ("BATCH_WORKERS", "2"),
     ]))
     .unwrap();
     assert_eq!(
-        (w.health_addr.port(), w.schema_wait, w.workers),
+        (w.health_addr.port(), w.schema_wait, w.batch.workers),
         (9100, Duration::from_secs(7), 2)
     );
     let e = SweepConfig::from_env(env(&[("SCHEMA_WAIT_SECS", "0")])).unwrap_err();
@@ -212,28 +209,18 @@ fn the_lease_keeps_the_statement_timeout_below_the_visibility() {
         ("COMMAND_STATEMENT_TIMEOUT_SECS", "2"),
     ]))
     .unwrap();
-    let w = l.worker_config();
-    assert_eq!((w.visibility_secs, w.statement_timeout_secs), (3, 2));
-    let d = reliable_command::worker::Config::default();
-    assert_eq!(
-        reliable_command::worker::Config {
-            visibility_secs: d.visibility_secs,
-            statement_timeout_secs: d.statement_timeout_secs,
-            ..w
-        },
-        d
-    );
-    // every role that runs workers refuses a bad lease
+    assert_eq!((l.visibility_secs, l.statement_timeout_secs), (3, 2));
+    // the roles that read the lease refuse a bad one
     let bad = [("COMMAND_STATEMENT_TIMEOUT_SECS", "30")];
-    assert!(WorkerConfig::from_env(env(&bad)).is_err());
+    assert!(ApiConfig::from_env(env(&bad)).is_err());
     assert!(Config::from_env(env(&bad)).is_err());
     assert_eq!(Config::from_env(env(&[])).unwrap().lease, Lease::default());
 }
 
 #[test]
 fn the_settings_of_another_role_are_ignored() {
-    WorkerConfig::from_env(env(&[("COMMAND_ADDR", "garbage")])).unwrap();
-    WorkerConfig::from_env(env(&[("SWEEP_INTERVAL_SECS", "garbage")])).unwrap();
+    BatchWorkerConfig::from_env(env(&[("COMMAND_ADDR", "garbage")])).unwrap();
+    BatchWorkerConfig::from_env(env(&[("SWEEP_INTERVAL_SECS", "garbage")])).unwrap();
     SweepConfig::from_env(env(&[("WORKERS", "garbage")])).unwrap();
     ApiConfig::from_env(env(&[("WORKERS", "garbage"), ("HEALTH_ADDR", "x")])).unwrap();
     MigrateConfig::from_env(env(&[("CLOCK", "lunar"), ("PRODUCT_PATH", "")])).unwrap();
@@ -244,7 +231,7 @@ fn no_role_shows_the_url_or_the_token_in_debug() {
     let shown = [
         format!("{:?}", MigrateConfig::from_env(env(&[])).unwrap()),
         format!("{:?}", ApiConfig::from_env(env(&[])).unwrap()),
-        format!("{:?}", WorkerConfig::from_env(env(&[])).unwrap()),
+        format!("{:?}", BatchWorkerConfig::from_env(env(&[])).unwrap()),
         format!("{:?}", SweepConfig::from_env(env(&[])).unwrap()),
         format!("{:?}", Config::from_env(env(&[])).unwrap()),
     ];
@@ -278,16 +265,22 @@ fn every_role_but_migrate_reads_the_metrics_addr() {
     let set = || env(&[("METRICS_ADDR", "127.0.0.1:9100")]);
     let addr = Some("127.0.0.1:9100".parse().unwrap());
     assert_eq!(ApiConfig::from_env(set()).unwrap().metrics_addr, addr);
-    assert_eq!(WorkerConfig::from_env(set()).unwrap().metrics_addr, addr);
+    assert_eq!(
+        BatchWorkerConfig::from_env(set()).unwrap().metrics_addr,
+        addr
+    );
     assert_eq!(SweepConfig::from_env(set()).unwrap().metrics_addr, addr);
     assert_eq!(Config::from_env(set()).unwrap().metrics_addr, addr);
     assert_eq!(ApiConfig::from_env(env(&[])).unwrap().metrics_addr, None);
-    assert_eq!(WorkerConfig::from_env(env(&[])).unwrap().metrics_addr, None);
+    assert_eq!(
+        BatchWorkerConfig::from_env(env(&[])).unwrap().metrics_addr,
+        None
+    );
     assert_eq!(SweepConfig::from_env(env(&[])).unwrap().metrics_addr, None);
     let bad = || env(&[("METRICS_ADDR", "nine-thousand")]);
     for e in [
         ApiConfig::from_env(bad()).unwrap_err(),
-        WorkerConfig::from_env(bad()).unwrap_err(),
+        BatchWorkerConfig::from_env(bad()).unwrap_err(),
         SweepConfig::from_env(bad()).unwrap_err(),
         Config::from_env(bad()).unwrap_err(),
     ] {
@@ -320,14 +313,14 @@ fn api_db_connections_is_1_to_64_default_8() {
         assert!(e.contains("API_DB_CONNECTIONS"), "{bad:?}: {e}");
     }
     // the api's setting only
-    WorkerConfig::from_env(env(&[("API_DB_CONNECTIONS", "0")])).unwrap();
+    BatchWorkerConfig::from_env(env(&[("API_DB_CONNECTIONS", "0")])).unwrap();
 }
 
 #[test]
 fn prepared_statements_is_on_or_off_default_on() {
     assert!(ApiConfig::from_env(env(&[])).unwrap().prepared_statements);
     assert!(
-        WorkerConfig::from_env(env(&[]))
+        BatchWorkerConfig::from_env(env(&[]))
             .unwrap()
             .prepared_statements
     );
@@ -341,7 +334,7 @@ fn prepared_statements_is_on_or_off_default_on() {
             want
         );
         assert_eq!(
-            WorkerConfig::from_env(env(&pairs))
+            BatchWorkerConfig::from_env(env(&pairs))
                 .unwrap()
                 .prepared_statements,
             want
@@ -355,7 +348,7 @@ fn prepared_statements_is_on_or_off_default_on() {
         let pairs = [("PREPARED_STATEMENTS", bad)];
         for e in [
             ApiConfig::from_env(env(&pairs)).unwrap_err(),
-            WorkerConfig::from_env(env(&pairs)).unwrap_err(),
+            BatchWorkerConfig::from_env(env(&pairs)).unwrap_err(),
             Config::from_env(env(&pairs)).unwrap_err(),
         ] {
             assert!(e.contains("PREPARED_STATEMENTS"), "{bad:?}: {e}");
@@ -391,7 +384,7 @@ fn api_request_deadline_ms_is_at_least_100_default_5000() {
         }
     }
     // the api's setting only
-    WorkerConfig::from_env(env(&[("API_REQUEST_DEADLINE_MS", "0")])).unwrap();
+    BatchWorkerConfig::from_env(env(&[("API_REQUEST_DEADLINE_MS", "0")])).unwrap();
     SweepConfig::from_env(env(&[("API_REQUEST_DEADLINE_MS", "0")])).unwrap();
 }
 

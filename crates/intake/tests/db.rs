@@ -1,26 +1,28 @@
+//! The intake's schema: the ledger's migrations, reliable-command's, and the batch queue.
 mod support;
 
 #[tokio::test]
-async fn migrate_creates_the_queue_and_the_tsq_and_runs_again() {
+async fn migrate_creates_the_batch_queue_and_no_command_queue() {
     let mut db = support::start().await;
-    intake::db::migrate(&mut db.client).await.unwrap();
-    let mut queues: Vec<String> = db
+    let queues: Vec<String> = db
         .client
-        .query("SELECT queue_name::text FROM pgmq.list_queues()", &[])
+        .query(
+            "SELECT queue_name::text FROM pgmq.list_queues() ORDER BY 1",
+            &[],
+        )
         .await
         .unwrap()
         .iter()
         .map(|r| r.get(0))
         .collect();
-    queues.sort();
-    assert_eq!(queues, ["batch", "ledger_commands"]);
-    let open: i64 = db
-        .client
-        .query_one("SELECT count(*) FROM reliable.tsq", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(open, 0);
+    assert_eq!(queues, vec!["batch".to_string()]);
+    assert!(
+        intake::db::batch_queue()
+            .has_fifo_index(&db.client)
+            .await
+            .unwrap()
+    );
+    intake::db::migrate(&mut db.client).await.unwrap();
 }
 
 #[tokio::test]

@@ -127,16 +127,11 @@ pub struct Check {
     pub detail: String,
 }
 
-/// The intake's own statements (`intake::submit`), by their full text: matched whole
-/// (whitespace aside, [`same_statement`]), since a part of the text also matches the workers'
-/// statements (`lock_account`'s `FROM account a JOIN transit t ... FOR UPDATE OF a`,
-/// `open_account`'s `SELECT time_zone FROM transit WHERE id`). The clock's text is shared with
-/// the workers and the sweep, so its server time cannot be split by role.
-pub const API_STATEMENTS: [(&str, &str); 3] = [
-    ("transit lookup", intake::submit::TRANSIT_LOOKUP),
-    ("account lookup", intake::submit::ACCOUNT_LOOKUP),
-    ("outcome lookup", intake::submit::OUTCOME_LOOKUP),
-];
+/// The intake's own statements, by their full text, matched whole (whitespace aside,
+/// [`same_statement`]). The api now decides each command in its request through the ledger's
+/// statements, which the workers and the sweep share, so it has none of its own: the list is
+/// empty, and the section says so.
+pub const API_STATEMENTS: [(&str, &str); 0] = [];
 
 /// Whether `query`, as `pg_stat_statements` holds it, is the statement `text`: the same words
 /// whatever the whitespace between them.

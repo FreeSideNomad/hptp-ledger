@@ -284,6 +284,14 @@ pub async fn parked(c: &Client) -> Vec<(Value, Option<String>)> {
         .collect()
 }
 
+/// Put `msg` of the batch queue into the TSQ (`note`), as a park does.
+pub async fn put_in_tsq(c: &mut Client, msg: &reliable_command::queue::Message, note: &str) {
+    reliable_command::tsq::put(c, &intake::db::batch_queue(), msg, note)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// `(line, status, result)` of every line, in line order.
 pub async fn results(c: &Client, id: Uuid) -> Vec<(i64, Option<String>, Option<Value>)> {
     c.query(

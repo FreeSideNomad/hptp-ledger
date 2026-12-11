@@ -30,7 +30,6 @@ async fn start(url: &str) -> Running {
         command_addr: command.local_addr().unwrap(),
         operator_addr: operator.local_addr().unwrap(),
         operator_token: TOKEN.into(),
-        workers: 2,
         clock: Clock::Simulated,
         sweep_interval: Duration::from_millis(200),
         lease: service::config::Lease::default(),
@@ -142,7 +141,7 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
 
     // the operator API needs its token, on its own listener
     assert_eq!(
-        http.get(format!("{ops}/tsq"))
+        http.get(format!("{ops}/accounts/flagged"))
             .send()
             .await
             .unwrap()
@@ -150,14 +149,14 @@ async fn the_service_runs_commands_rolls_days_and_shuts_down_cleanly() {
         401
     );
     let r = http
-        .get(format!("{ops}/tsq"))
+        .get(format!("{ops}/accounts/flagged"))
         .bearer_auth(TOKEN)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(
-        http.get(format!("{base}/tsq"))
+        http.get(format!("{base}/accounts/flagged"))
             .send()
             .await
             .unwrap()

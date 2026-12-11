@@ -19,8 +19,7 @@ use std::net::SocketAddr;
 /// `store` (which store a query read), `source` and `kind` (a discrepancy's check and kind).
 /// So are batch intake's: `reason` (why a line failed), `cause` (why a pass ended abnormally)
 /// and `state` (a batch's).
-pub const LABELS: [&str; 13] = [
-    "worker",
+pub const LABELS: [&str; 12] = [
     "status",
     "outcome",
     "collection",
@@ -65,8 +64,8 @@ pub const KINDS: [&str; 3] = ["open", "deposit", "withdrawal"];
 
 /// The words `status` may take besides a three-digit HTTP code: the `status` of an api answer
 /// (docs/design/sync-posting.md, "Answers"), in `hptp_api_commands_total`; `invalid` for a
-/// `400`; and `queued`, which only the base's queueing path answers.
-pub const ANSWER_STATUSES: [&str; 9] = [
+/// `400`.
+pub const ANSWER_STATUSES: [&str; 8] = [
     "opened",
     "accepted",
     "rejected",
@@ -75,7 +74,6 @@ pub const ANSWER_STATUSES: [&str; 9] = [
     "account_under_repair",
     "unknown",
     "invalid",
-    "queued",
 ];
 
 /// The values `collection` may take.
@@ -219,7 +217,7 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 /// [`stages::STAGES`]; `status` a three-digit code or one of [`ANSWER_STATUSES`]; `kind` one of
 /// [`RECON_KINDS`] on a metric named `hptp_recon_*` (recon's discrepancies), else one of
 /// [`KINDS`] (the api's commands);
-/// `worker` a positive integer; `collection` one of [`COLLECTIONS`]; recon's `cause`, `object`,
+/// `collection` one of [`COLLECTIONS`]; recon's `cause`, `object`,
 /// `store` and `source` one of [`CAUSES`], [`OBJECTS`], [`STORES`] and [`SOURCES`]. On a metric
 /// named `hptp_batch*` (batch intake's), `status` is one of [`LINE_STATUSES`] and `cause` one of
 /// [`PASS_CAUSES`]; `reason` is one of [`FAIL_REASONS`] and `state` one of [`BATCH_STATES`].
@@ -253,7 +251,6 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
                         || ANSWER_STATUSES.contains(&value)
                 }
                 "kind" => kinds.contains(&value),
-                "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),
                 "cause" => causes.contains(&value),
                 "reason" => FAIL_REASONS.contains(&value),
                 "state" => BATCH_STATES.contains(&value),
