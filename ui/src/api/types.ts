@@ -49,11 +49,15 @@ export interface Snapshot {
   day: string | null; // null until the run reaches its first day
   phase: string | null;
   throughput: {
+    /** The old name of `decided_per_s` (sync-posting), still written for one release. */
     accepted_per_s: Series;
+    /** Decided answers (200, 201, 422) a second; absent before sync-posting. */
+    decided_per_s?: Series;
     published_per_s: Series;
     by_outcome: { deposited: number; withdrawn: number; rejected: number };
   };
-  latency_ms: { accept: Percentiles; publish: Percentiles };
+  /** `accept` is the old name of `answered` (sync-posting), still written for one release. */
+  latency_ms: { accept: Percentiles; answered?: Percentiles; publish: Percentiles };
   queue: { depth: number | null; parked: number | null }; // null until sampled
   lag: { readstore: number | null; gl: number | null; archiver: number | null }; // null until sampled
   output_lag_s: { gl: number | null; recon_report: number | null; recon_checks: number | null };
@@ -146,6 +150,9 @@ export interface Results {
   headline: {
     published_per_s_median: number | null; published_per_s_p5: number | null;
     accept_p99_ms: number | null; publish_p99_ms: number | null; ordinary_roll_s: number | null;
+    /** Sync-posting's headline (decided answers a second, the answer latency); absent before it.
+     *  `accept_p99_ms` is the old name of `answered_p99_ms`, still written for one release. */
+    decided_per_s_median?: number | null; decided_per_s_p5?: number | null; answered_p99_ms?: number | null;
   };
   published_per_s: Series;
   /** The CPU probe (harness cpu_probe.rs): a fixed piece of work timed before and during the
@@ -160,11 +167,14 @@ export interface Results {
 
 /** The keys of results.json beyond the ones `Results` types, as the harness writes them
  *  (control.rs `finish`; checked against a recording of ce57557 in test/recording.test.tsx).
+ *  Sync-posting adds `decided` (commands decided; `accepted` is its old name, kept for one
+ *  release) and `unresolved` (V3's `unresolved` findings).
  *  `stack` is `{kind, limits}` with `limits` a string ("none") when no limits are set;
  *  `commits` fields are `null` when unknown; `figures` has `judged`, `notes`,
  *  `negative_publish_latencies`, `published_by_type`, `rejection_share`. */
-export const RESULTS_IGNORED_KEYS: readonly string[] = ["accepted", "commits", "criteria", "error", "faults",
-  "figures", "findings", "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status"];
+export const RESULTS_IGNORED_KEYS: readonly string[] = ["accepted", "commits", "criteria", "decided", "error",
+  "faults", "figures", "findings", "notes", "performance", "profile", "run_id", "sent", "snapshot", "stack", "status",
+  "unresolved"];
 
 /** A run's worker containers and its workers in all; results without the plan 11 fields
  *  (older runs) are one container, `workers` in all. */
