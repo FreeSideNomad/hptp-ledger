@@ -1,4 +1,5 @@
-//! `hptp-recon`'s settings, from its environment: the runner's `Config` and its `Store`.
+//! `hptp-recon`'s settings, from its environment: the runner's `Config` and its `Store`, and
+//! recon by query's [`RunConfig`] (plan 9b, Task 5), which `main` switches to in Task 6.
 //! An empty variable counts as unset. The S3 credentials and region are object_store's `AWS_*`
 //! variables, read by `AmazonS3Builder::from_env`.
 use crate::adapters::gl::GlSource;
@@ -38,6 +39,98 @@ fn bucket(name: &str, endpoint: Option<&str>) -> Result<Arc<dyn ObjectStore>, Re
     }
     let built = b.build().map_err(|e| bad(format!("bucket {name}: {e}")))?;
     Ok(Arc::new(built))
+}
+
+/// Recon by query's settings (plan 9b, Task 5): what [`crate::run`] and [`crate::check`] take.
+pub struct RunConfig {
+    /// `LEDGER_READ_URL`: the ledger's primary, as `ledger_repair`; the lock is taken there.
+    pub ledger_url: String,
+    /// `PRODUCT_PATHS`, loaded.
+    pub products: crate::ledger::Products,
+    /// `GL_RULES_PATH`, loaded: the GL's own rules file.
+    pub gl_rules: ::gl::rules::Rules,
+    /// `GL_FIRST_DAY`.
+    pub first_day: jiff::civil::Date,
+    /// `RECON_BUCKET`, where the objects are written.
+    pub recon: Arc<dyn ObjectStore>,
+    /// `GL_BUCKET`.
+    pub gl: Arc<dyn ObjectStore>,
+    /// `MONGODB_URI` and `MONGODB_DATABASE` (default `readstore`).
+    pub mongodb_uri: String,
+    pub mongodb_database: String,
+    /// `RECON_EVERY_SECS` (10): the time between passes.
+    pub every: Duration,
+    /// `RECON_SETTLE_SECS` (60; 0 allowed).
+    pub settle: Duration,
+    /// `RECON_CHUNK` (10000).
+    pub chunk: i64,
+    /// `RECON_OVERDUE_SECS` (3600).
+    pub overdue: Duration,
+    /// `ARCHIVE_BUCKET`: audited daily if set.
+    pub archive: Option<Arc<dyn ObjectStore>>,
+    /// `AUDIT_AFTER_MINUTES` (60).
+    pub audit_after: jiff::SignedDuration,
+    /// `METRICS_ADDR`.
+    pub metrics_addr: Option<std::net::SocketAddr>,
+    /// Process time, for settle and overdue.
+    pub clock: Arc<dyn crate::pass::Elapsed>,
+}
+
+impl RunConfig {
+    /// The settings from `get`, or the first bad one, named. Opening the buckets makes no
+    /// request, and MongoDB is connected by the pass.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<RunConfig, ReconError> {
+        let value = |k: &str| get(k).filter(|v| !v.is_empty());
+        let required = |k: &str| value(k).ok_or_else(|| bad(format!("{k} is not set")));
+        let number = |k: &str, default: u64, least: u64| -> Result<u64, ReconError> {
+            match value(k) {
+                None => Ok(default),
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) if n >= least => Ok(n),
+                    _ => Err(bad(format!(
+                        "{k}={v:?} is not a whole number of at least {least}"
+                    ))),
+                },
+            }
+        };
+        let products = crate::ledger::Products::from_paths(&required("PRODUCT_PATHS")?)?;
+        let rules_path = required("GL_RULES_PATH")?;
+        let gl_rules = ::gl::rules::Rules::load(Path::new(&rules_path))
+            .map_err(|e| bad(format!("GL_RULES_PATH {rules_path}: {e}")))?;
+        let first = required("GL_FIRST_DAY")?;
+        let first_day = first
+            .parse()
+            .map_err(|e| bad(format!("GL_FIRST_DAY {first}: {e}")))?;
+        let chunk = number("RECON_CHUNK", 10_000, 1)?;
+        let audit_minutes = number("AUDIT_AFTER_MINUTES", 60, 1)?;
+        let endpoint = value("S3_ENDPOINT");
+        let endpoint = endpoint.as_deref();
+        let archive = match value("ARCHIVE_BUCKET") {
+            Some(name) => Some(bucket(&name, endpoint)?),
+            None => None,
+        };
+        Ok(RunConfig {
+            ledger_url: required("LEDGER_READ_URL")?,
+            products,
+            gl_rules,
+            first_day,
+            recon: bucket(&required("RECON_BUCKET")?, endpoint)?,
+            gl: bucket(&required("GL_BUCKET")?, endpoint)?,
+            mongodb_uri: required("MONGODB_URI")?,
+            mongodb_database: value("MONGODB_DATABASE").unwrap_or_else(|| "readstore".into()),
+            every: Duration::from_secs(number("RECON_EVERY_SECS", 10, 1)?),
+            settle: Duration::from_secs(number("RECON_SETTLE_SECS", 60, 0)?),
+            chunk: i64::try_from(chunk).map_err(|_| bad(format!("RECON_CHUNK={chunk}")))?,
+            overdue: Duration::from_secs(number("RECON_OVERDUE_SECS", 3600, 1)?),
+            archive,
+            audit_after: jiff::SignedDuration::from_mins(
+                i64::try_from(audit_minutes)
+                    .map_err(|e| bad(format!("AUDIT_AFTER_MINUTES: {e}")))?,
+            ),
+            metrics_addr: telemetry::addr_from(value("METRICS_ADDR")).map_err(bad)?,
+            clock: Arc::new(crate::pass::Monotonic::new()),
+        })
+    }
 }
 
 impl Config {
@@ -219,6 +312,105 @@ mod tests {
                 let e = from(&refs).await.err().expect("an error").to_string();
                 assert!(e.contains(name), "{name}: {e}");
             }
+        }
+    }
+
+    fn gl_rules() -> String {
+        format!(
+            "{}/../../products/gl-rules.json",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn run_base() -> Vec<(String, String)> {
+        [
+            ("LEDGER_READ_URL", "postgres://ledger_repair@pg/ledger"),
+            ("PRODUCT_PATHS", &product()),
+            ("GL_RULES_PATH", &gl_rules()),
+            ("GL_FIRST_DAY", "2026-01-05"),
+            ("RECON_BUCKET", "recon"),
+            ("GL_BUCKET", "gl"),
+            ("S3_ENDPOINT", "http://minio:9000"),
+            ("MONGODB_URI", "mongodb://mongo:27017"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec()
+    }
+
+    fn run_with(extra: &[(&str, &str)], without: &str) -> Result<RunConfig, ReconError> {
+        let mut vars: HashMap<String, String> = run_base().into_iter().collect();
+        vars.remove(without);
+        vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        RunConfig::from_env(|k| vars.get(k).cloned())
+    }
+
+    #[test]
+    fn the_run_config_reads_every_setting_with_its_default() {
+        let c = run_with(&[], "").unwrap();
+        assert_eq!(c.ledger_url, "postgres://ledger_repair@pg/ledger");
+        assert_eq!(c.products.all().count(), 1);
+        assert_eq!(c.first_day.to_string(), "2026-01-05");
+        assert_eq!(c.mongodb_database, "readstore");
+        assert_eq!(c.every, Duration::from_secs(10));
+        assert_eq!(c.settle, Duration::from_secs(60));
+        assert_eq!(c.chunk, 10_000);
+        assert_eq!(c.overdue, Duration::from_secs(3600));
+        assert_eq!(c.audit_after, jiff::SignedDuration::from_mins(60));
+        assert!(c.archive.is_none());
+        assert_eq!(c.metrics_addr, None);
+        let c = run_with(
+            &[
+                ("MONGODB_DATABASE", "rs"),
+                ("RECON_EVERY_SECS", "2"),
+                ("RECON_SETTLE_SECS", "0"),
+                ("RECON_CHUNK", "3"),
+                ("RECON_OVERDUE_SECS", "5"),
+                ("ARCHIVE_BUCKET", "archive"),
+                ("AUDIT_AFTER_MINUTES", "7"),
+                ("METRICS_ADDR", "0.0.0.0:9100"),
+            ],
+            "",
+        )
+        .unwrap();
+        assert_eq!(c.mongodb_database, "rs");
+        assert_eq!(c.every, Duration::from_secs(2));
+        assert_eq!(c.settle, Duration::ZERO);
+        assert_eq!(c.chunk, 3);
+        assert_eq!(c.overdue, Duration::from_secs(5));
+        assert!(c.archive.is_some());
+        assert_eq!(c.audit_after, jiff::SignedDuration::from_mins(7));
+        assert_eq!(c.metrics_addr.map(|a| a.port()), Some(9100));
+    }
+
+    #[test]
+    fn the_run_config_names_a_missing_or_bad_setting() {
+        for name in [
+            "LEDGER_READ_URL",
+            "PRODUCT_PATHS",
+            "GL_RULES_PATH",
+            "GL_FIRST_DAY",
+            "RECON_BUCKET",
+            "GL_BUCKET",
+            "MONGODB_URI",
+        ] {
+            let e = run_with(&[], name).err().expect("an error").to_string();
+            assert!(e.contains(name), "{name}: {e}");
+        }
+        for (name, v) in [
+            ("RECON_EVERY_SECS", "0"),
+            ("RECON_CHUNK", "0"),
+            ("RECON_OVERDUE_SECS", "0"),
+            ("RECON_SETTLE_SECS", "-1"),
+            ("RECON_SETTLE_SECS", "x"),
+            ("GL_FIRST_DAY", "someday"),
+            ("GL_RULES_PATH", "/no/such/rules.json"),
+            ("METRICS_ADDR", "x"),
+        ] {
+            let e = run_with(&[(name, v)], "")
+                .err()
+                .expect("an error")
+                .to_string();
+            assert!(e.contains(name), "{name}={v}: {e}");
         }
     }
 

@@ -16,6 +16,10 @@ pub enum ReconError {
     Store(String),
     /// A setting missing or not readable.
     Config(String),
+    /// Another recon holds the single-writer lock.
+    Busy,
+    /// The lock's connection is gone: another recon may take the lock, so this one stops.
+    LockLost(String),
 }
 
 impl fmt::Display for ReconError {
@@ -29,6 +33,8 @@ impl fmt::Display for ReconError {
             ReconError::Kafka(s) => write!(f, "kafka: {s}"),
             ReconError::Store(s) => write!(f, "store: {s}"),
             ReconError::Config(s) => write!(f, "config: {s}"),
+            ReconError::Busy => write!(f, "another recon holds the lock"),
+            ReconError::LockLost(s) => write!(f, "the lock's connection is lost: {s}"),
         }
     }
 }

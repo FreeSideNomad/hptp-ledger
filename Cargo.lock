@@ -499,6 +499,7 @@ dependencies = [
  "skeleton",
  "stages",
  "telemetry",
+ "tempfile",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

@@ -37,3 +37,4 @@ recon.workspace = true
 futures.workspace = true
 telemetry.workspace = true
 metrics.workspace = true
+tempfile.workspace = true

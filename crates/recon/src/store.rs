@@ -1,12 +1,13 @@
 //! The checkpoint and the outputs in S3.
 use crate::error::ReconError;
+use crate::objects::Object;
 use crate::state::Saved;
 use futures::TryStreamExt;
 use jiff::civil::Date;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const CHECKPOINT: &str = "recon/checkpoint.json";
@@ -125,6 +126,53 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The recon-by-query objects under `reports/`, as (transit, day, object): all of them, or
+    /// with `start_after`, those of that day and later. `audit.json` and any other key are left
+    /// out.
+    pub async fn listing(
+        &self,
+        start_after: Option<Date>,
+    ) -> Result<BTreeSet<(i32, Date, Object)>, ReconError> {
+        let prefix = Path::from(REPORTS);
+        let metas: Vec<_> = match start_after {
+            None => self.os.list(Some(&prefix)).try_collect().await,
+            // every key of day D sorts after `reports/dt=D`, and every key of an earlier day
+            // before it
+            Some(d) => {
+                let offset = Path::from(format!("{REPORTS}/dt={d}"));
+                self.os
+                    .list_with_offset(Some(&prefix), &offset)
+                    .try_collect()
+                    .await
+            }
+        }
+        .map_err(store_err)?;
+        Ok(metas
+            .iter()
+            .filter_map(|m| Object::parse_path(m.location.as_ref()))
+            .filter(|(_, d, _)| start_after.is_none_or(|s| *d >= s))
+            .collect())
+    }
+
+    /// The last day whose `reports/dt=D/audit.json` is written.
+    pub async fn last_audit(&self) -> Result<Option<Date>, ReconError> {
+        let metas: Vec<_> = self
+            .os
+            .list(Some(&Path::from(REPORTS)))
+            .try_collect()
+            .await
+            .map_err(store_err)?;
+        Ok(metas
+            .iter()
+            .filter_map(|m| {
+                let rest = m.location.as_ref().strip_prefix("reports/dt=")?;
+                rest.strip_suffix("/audit.json")?.parse::<Date>().ok()
+            })
+            .max())
+    }
+}
+
 /// Count a put object: a day-end report, or a check; late arrivals and the audit are neither.
 fn count_put(path: &str) {
     if path.ends_with("/day-end.json") {
@@ -140,4 +188,68 @@ pub fn parse_report_path(path: &str) -> Option<(i32, Date)> {
     let (day, rest) = rest.split_once("/transit=")?;
     let transit = rest.strip_suffix("/day-end.json")?;
     Some((transit.parse().ok()?, day.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    fn d(s: &str) -> Date {
+        s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_listing_reads_the_three_objects_and_starts_at_a_day() {
+        let os = Arc::new(InMemory::new());
+        for key in [
+            "reports/dt=2027-01-03/transit=1/day-end.json",
+            "reports/dt=2027-01-04/transit=1/day-end.json",
+            "reports/dt=2027-01-04/transit=1/checks-gl.json",
+            "reports/dt=2027-01-04/transit=12/checks-readstore.json",
+            "reports/dt=2027-01-05/transit=2/day-end.json",
+            "reports/dt=2027-01-04/audit.json",
+            "reports/dt=2027-01-05/audit.json",
+            "reports/dt=2027-01-04/transit=1/late/9.json",
+            "reports/dt=2027-01-04/transit=01/day-end.json",
+            "reports/dt=2027-01-04/transit=1/other.json",
+            "recon/checkpoint.json",
+        ] {
+            os.put(&Path::from(key), PutPayload::from("{}"))
+                .await
+                .unwrap();
+        }
+        let store = Store::new(os);
+        let all = store.listing(None).await.unwrap();
+        assert_eq!(
+            all,
+            BTreeSet::from([
+                (1, d("2027-01-03"), Object::DayEnd),
+                (1, d("2027-01-04"), Object::DayEnd),
+                (1, d("2027-01-04"), Object::ChecksGl),
+                (12, d("2027-01-04"), Object::ChecksReadstore),
+                (2, d("2027-01-05"), Object::DayEnd),
+            ])
+        );
+        let from = store.listing(Some(d("2027-01-04"))).await.unwrap();
+        assert_eq!(
+            from,
+            all.iter()
+                .filter(|(_, day, _)| *day >= d("2027-01-04"))
+                .copied()
+                .collect()
+        );
+        assert_eq!(from.len(), 4);
+        assert!(
+            store
+                .listing(Some(d("2027-01-06")))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.last_audit().await.unwrap(), Some(d("2027-01-05")));
+        let empty = Store::new(Arc::new(InMemory::new()));
+        assert_eq!(empty.last_audit().await.unwrap(), None);
+        assert!(empty.listing(None).await.unwrap().is_empty());
+    }
 }

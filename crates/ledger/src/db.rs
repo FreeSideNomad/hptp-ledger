@@ -48,8 +48,9 @@ pub async fn connect_with(config: &Config) -> Result<Client, tokio_postgres::Err
     Ok(client)
 }
 
-/// The advisory lock key that serialises migrations.
-const MIGRATION_LOCK: i64 = 0x6c65_6467_6572; // "ledger"
+/// The advisory lock key that serialises migrations. Public so that other session locks on the
+/// ledger's database (recon's) can be shown not to collide with it.
+pub const MIGRATION_LOCK: i64 = 0x6c65_6467_6572; // "ledger"
 
 /// Which of the ledger's migrations a database lacks, and which it has that this binary
 /// does not know (it was migrated by a newer one).
