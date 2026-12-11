@@ -461,6 +461,71 @@ async fn an_outage_on_the_queue_backs_off_the_read_and_counts_it() {
 }
 
 #[tokio::test]
+async fn each_pass_takes_a_fresh_lease_record_so_a_failed_read_counts_no_failed_pass() {
+    // a pass that ends abnormally counts one failed pass for the partition it leased. A pass
+    // whose read fails leased nothing, so it counts none: a lease record kept from an earlier
+    // pass (hoisted out of the loop) would count the earlier partition again on every failed read
+    let mut db = support::start().await;
+    at(&db.client, "2027-01-01T09:00").await;
+    let a = open_account(&mut db.client, 1).await;
+    let id = uploaded(&db.url, &[dep(a), dep(a)]).await;
+    // first 53100 on every result write: a global error under the partition's lease
+    db.client.batch_execute(
+        "CREATE SEQUENCE test.reads;
+         CREATE FUNCTION test.full() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END $$;
+         CREATE FUNCTION test.queue_full() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM nextval('test.reads'); RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END $$;
+         CREATE TRIGGER lines_full BEFORE UPDATE ON batch_line FOR EACH ROW EXECUTE FUNCTION test.full();",
+    ).await.unwrap();
+    let settings = intake::batch::worker::WorkerSettings {
+        backoff: Duration::from_secs(2),
+        ..quick()
+    };
+    // a high limit: no park; the message is visible again 1 s after each read
+    let w = Workers::start(
+        &db.url,
+        parking_after(1000, 1),
+        settings,
+        Session::default(),
+        1,
+    );
+    until(
+        Duration::from_secs(10),
+        "one failed pass under the lease",
+        || async {
+            w.sum(|s| &s.global_restarts) == 1 && failed_passes(&db.client, id).await == vec![1]
+        },
+    )
+    .await;
+    // within the 2 s back-off: now the queue's read fails instead, before any lease
+    db.client
+        .batch_execute(
+            "DROP TRIGGER lines_full ON batch_line;
+             CREATE TRIGGER queue_full BEFORE UPDATE ON pgmq.q_batch FOR EACH ROW EXECUTE FUNCTION test.queue_full();",
+        )
+        .await
+        .unwrap();
+    until(Duration::from_secs(15), "two failed reads", || async {
+        w.sum(|s| &s.global_restarts) >= 3
+    })
+    .await;
+    assert!(queue_reads(&db.client).await >= 2);
+    assert_eq!(failed_passes(&db.client, id).await, vec![1]);
+    db.client
+        .batch_execute("DROP TRIGGER queue_full ON pgmq.q_batch")
+        .await
+        .unwrap();
+    until(Duration::from_secs(30), "the batch finished", || {
+        finished(&db.client, id)
+    })
+    .await;
+    all_accepted(&db.client, id).await;
+    assert_eq!(failed_passes(&db.client, id).await, vec![0]);
+    w.stop().await;
+}
+
+#[tokio::test]
 async fn two_workers_decide_two_batches_on_one_partition_one_after_the_other() {
     // C1 (review 5), the `Done` end in the worker loop: workers keep their connection after
     // `Done`; one that kept the partition's lease too would make the other worker hide the
