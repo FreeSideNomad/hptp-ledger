@@ -160,7 +160,8 @@ pub struct ReadstoreInputs<'a> {
     pub store: &'a BTreeMap<i64, StoreAccount>,
     /// The read store's postings booked on the day.
     pub store_postings: &'a StorePostings,
-    /// The ledger's positions of the candidates, by id, with their current `open_day`.
+    /// The ledger's positions of the candidates, by id, with their current `open_day` and the
+    /// X they were read for.
     pub ledger: &'a BTreeMap<i64, LedgerAccount>,
     pub rules: &'a ProductRules,
     /// Documents of the transit the ledger does not have, found by the pass.
@@ -174,9 +175,16 @@ pub enum ReadstoreOutcome {
     Pending(Vec<i64>),
     /// The check, with candidate findings the pass confirms, and why each account in
     /// `not_comparable` is there.
+    ///
+    /// `reread` are the accounts whose ledger positions were read for another X than the
+    /// store's X now (the document moved on between the reads). Their positions are neither
+    /// compared nor counted, and they are not in `not_comparable`: the pass reads their
+    /// ledger positions again at the store's X and compares again before it writes the
+    /// object. So `compared + not_comparable + reread` is the counted accounts.
     Done {
         check: ReadstoreCheck,
         not_comparable: BTreeMap<i64, NotComparable>,
+        reread: Vec<i64>,
     },
 }
 
@@ -235,6 +243,7 @@ pub fn readstore_check(i: ReadstoreInputs<'_>) -> Result<ReadstoreOutcome, Recon
     // Positions: at each account's X, when comparable.
     let mut positions = Vec::new();
     let mut not_comparable = BTreeMap::new();
+    let mut reread = Vec::new();
     let mut compared = 0;
     for id in i.counted {
         let s = &i.store[id];
@@ -248,6 +257,10 @@ pub fn readstore_check(i: ReadstoreInputs<'_>) -> Result<ReadstoreOutcome, Recon
         let l = i.ledger.get(id).ok_or_else(|| {
             ReconError::Ledger(format!("account {id}: no positions read for {x}"))
         })?;
+        if l.as_of != x {
+            reread.push(*id);
+            continue;
+        }
         if l.open_day <= x {
             not_comparable.insert(*id, NotComparable::LedgerBehind);
             continue;
@@ -287,6 +300,7 @@ pub fn readstore_check(i: ReadstoreInputs<'_>) -> Result<ReadstoreOutcome, Recon
             unknown_accounts: unknown.into_iter().collect(),
         },
         not_comparable,
+        reread,
     })
 }
 
@@ -311,7 +325,14 @@ pub fn gl_check(
         rules_mismatch: false,
         damaged: vec![],
     };
+    let manifest: BTreeSet<i64> = gl.accounts.iter().copied().collect();
+    check.missing_accounts = counted.difference(&manifest).copied().collect();
+    check.unknown_accounts = manifest.difference(counted).copied().collect();
+    let damaged: BTreeSet<&String> = gl.damaged.iter().collect();
+    check.damaged = damaged.into_iter().cloned().collect();
     if gl.rules != rules.sha256() {
+        // two rule files would give false differences: the rows are not compared, but the
+        // account lists and damaged files do not depend on the rules
         check.rules_mismatch = true;
         return Ok(check);
     }
@@ -319,6 +340,13 @@ pub fn gl_check(
     // postings: the GL amount is |sum| and each side gets `count` legs.
     let mut ours: BTreeMap<(i64, String), (Decimal, Decimal, i64)> = BTreeMap::new();
     for r in summary {
+        debug_assert_eq!(
+            r.negative,
+            r.sum < Decimal::ZERO,
+            "account {} {}: a summary row mixes signs",
+            r.account_id,
+            r.posting_type
+        );
         let line = ::gl::line::Line {
             account_id: r.account_id,
             transit_id: transit,
@@ -363,11 +391,6 @@ pub fn gl_check(
             }
         }
     }
-    let manifest: BTreeSet<i64> = gl.accounts.iter().copied().collect();
-    check.missing_accounts = counted.difference(&manifest).copied().collect();
-    check.unknown_accounts = manifest.difference(counted).copied().collect();
-    let damaged: BTreeSet<&String> = gl.damaged.iter().collect();
-    check.damaged = damaged.into_iter().cloned().collect();
     Ok(check)
 }
 
@@ -536,6 +559,7 @@ mod tests {
             product_version: 2,
             open_day: d(open_day),
             positions: positions.to_vec(),
+            as_of: day(),
             later: later
                 .iter()
                 .map(|(b, t, a)| (d(b), t.to_string(), *a))
@@ -703,12 +727,17 @@ mod tests {
             .unwrap()
         }
 
+        /// The check and the not-comparable causes; nothing to re-read.
         fn done(&self) -> (ReadstoreCheck, BTreeMap<i64, NotComparable>) {
             match self.run() {
                 ReadstoreOutcome::Done {
                     check,
                     not_comparable,
-                } => (check, not_comparable),
+                    reread,
+                } => {
+                    assert_eq!(reread, Vec::<i64>::new());
+                    (check, not_comparable)
+                }
                 other => panic!("not done: {other:?}"),
             }
         }
@@ -811,6 +840,7 @@ mod tests {
         );
         // The ledger is at D+2 now; D+2's deposit is taken back to compare at X = D+1.
         let mut l = ledger(2, "2027-02-04");
+        l.as_of = d("2027-02-03");
         l.positions[0] = dec!(1050);
         l.later = vec![(d("2027-02-04"), "deposit".into(), dec!(50))];
         c.ledger.insert(2, l);
@@ -890,6 +920,62 @@ mod tests {
         let v: Value = serde_json::from_slice(&check.to_bytes()).unwrap();
         assert_eq!(v["positions"][0]["store"], json!("95"));
         assert_eq!(v["positions"][1]["store"], Value::Null);
+    }
+
+    #[test]
+    fn a_ledger_read_for_another_x_is_re_read_not_compared_or_counted() {
+        // The document moved on to X = D+1 after the ledger was read for X = D: the positions
+        // read are for the wrong X, and would be compared wrong.
+        let mut c = Case::new();
+        c.store.insert(
+            2,
+            doc(2, Some("2027-02-03"), Some("2027-02-03"), Some(false)),
+        );
+        c.store
+            .get_mut(&2)
+            .unwrap()
+            .positions
+            .insert("balance".into(), dec!(1)); // not compared
+        c.ledger.insert(2, ledger(2, "2027-02-04"));
+        let ReadstoreOutcome::Done {
+            check,
+            not_comparable,
+            reread,
+        } = c.run()
+        else {
+            panic!("not done");
+        };
+        assert_eq!(reread, vec![2]);
+        assert!(not_comparable.is_empty());
+        assert_eq!(check.not_comparable, Vec::<i64>::new());
+        assert_eq!(check.compared, 1);
+        assert!(check.positions.is_empty());
+        // Its postings are still compared.
+        assert!(check.postings.is_empty());
+
+        // An earlier X than the store's is re-read too.
+        let mut c = Case::new();
+        c.ledger.get_mut(&1).unwrap().as_of = d("2027-02-01");
+        let ReadstoreOutcome::Done { check, reread, .. } = c.run() else {
+            panic!("not done");
+        };
+        assert_eq!((reread, check.compared), (vec![1], 1));
+    }
+
+    #[test]
+    fn store_postings_of_a_type_not_kept_or_an_account_not_counted_are_ignored() {
+        let mut c = Case::new();
+        // the read store keeps no accrual postings; if it had some they are not compared
+        c.postings
+            .insert((2, "accrual".into(), false), (3, dec!(9)));
+        // account 5 is not counted on the day, on either side
+        c.postings
+            .insert((5, "deposit".into(), false), (1, dec!(40)));
+        c.summary
+            .push(row(5, "withdrawal", false, "2027-02-02", 1, dec!(8)));
+        let (check, _) = c.done();
+        assert!(check.postings.is_empty(), "{:?}", check.postings);
+        assert!(check.flagged().is_empty());
     }
 
     #[test]
@@ -1066,16 +1152,90 @@ mod tests {
     }
 
     #[test]
-    fn a_rules_mismatch_compares_nothing() {
+    fn a_rules_mismatch_compares_no_rows_but_keeps_the_account_lists_and_damage() {
         let r = gl_rules();
         let summary = [row(1, "deposit", false, "2027-02-02", 1, dec!(10))];
-        let mut gl = gl_day(&r, &[2], Rows::new());
+        let mut gl = gl_day(&r, &[2], rows(&[(2, "cash", dec!(4), dec!(0), 1)]));
         gl.rules = "another".into();
+        gl.damaged = vec!["z.parquet".into(), "accounts.parquet".into()];
         let c = check(&summary, &gl, &r);
-        assert!(c.rules_mismatch);
-        assert_eq!(c.rules, r.sha256());
-        assert!(c.differences.is_empty() && c.missing_accounts.is_empty());
-        assert!(c.unknown_accounts.is_empty() && c.damaged.is_empty());
+        assert_eq!(
+            c,
+            GlCheck {
+                source: "gl".into(),
+                transit_id: 1,
+                day: day(),
+                rules: r.sha256().into(),
+                differences: vec![],
+                missing_accounts: vec![1],
+                unknown_accounts: vec![2],
+                rules_mismatch: true,
+                damaged: vec!["accounts.parquet".into(), "z.parquet".into()],
+            }
+        );
+    }
+
+    /// With the test rules: a fee debits `customer_deposits` and credits `fee_income`; a
+    /// negative one swaps them.
+    #[test]
+    fn a_fee_and_a_fee_refund_of_one_day_map_to_opposite_sides() {
+        let r = gl_rules();
+        let summary = [
+            row(1, "deposit", false, "2027-02-02", 1, dec!(10)),
+            row(1, "fee", false, "2027-02-02", 1, dec!(5)),
+            row(1, "fee", false, "2027-02-02", 1, dec!(-2)),
+        ];
+        // deposit 10: cash Dr 10, customer_deposits Cr 10
+        // fee 5: customer_deposits Dr 5, fee_income Cr 5
+        // fee -2, swapped: fee_income Dr 2, customer_deposits Cr 2
+        let expected = rows(&[
+            (1, "cash", dec!(10), dec!(0), 1),
+            (1, "customer_deposits", dec!(5), dec!(12), 3),
+            (1, "fee_income", dec!(2), dec!(5), 2),
+        ]);
+        assert_eq!(
+            check(&summary, &gl_day(&r, &[1], expected), &r).differences,
+            vec![]
+        );
+        // Mapping the net fee (3) instead would give one fee leg pair with no refund side.
+        let netted = rows(&[
+            (1, "cash", dec!(10), dec!(0), 1),
+            (1, "customer_deposits", dec!(3), dec!(10), 2),
+            (1, "fee_income", dec!(0), dec!(3), 1),
+        ]);
+        assert_eq!(
+            check(&summary, &gl_day(&r, &[1], netted), &r)
+                .differences
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn one_type_with_two_value_dates_sums_into_one_row() {
+        let r = gl_rules();
+        let summary = [
+            row(1, "deposit", false, "2027-02-02", 2, dec!(30)),
+            row(1, "deposit", false, "2027-01-29", 1, dec!(7)),
+        ];
+        let expected = rows(&[
+            (1, "cash", dec!(37), dec!(0), 3),
+            (1, "customer_deposits", dec!(0), dec!(37), 3),
+        ]);
+        assert_eq!(
+            check(&summary, &gl_day(&r, &[1], expected), &r).differences,
+            vec![]
+        );
+        let one_date = rows(&[
+            (1, "cash", dec!(30), dec!(0), 2),
+            (1, "customer_deposits", dec!(0), dec!(30), 2),
+        ]);
+        assert_eq!(
+            check(&summary, &gl_day(&r, &[1], one_date), &r)
+                .differences
+                .len(),
+            2
+        );
     }
 
     #[test]

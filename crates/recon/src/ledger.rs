@@ -286,14 +286,21 @@ impl LedgerReader {
     }
 
     /// The accounts of `ids_with_x`, each with its current `open_day` and positions and its
-    /// postings booked after its own X, in one `REPEATABLE READ READ ONLY` transaction. An id
-    /// the ledger does not have is left out. In id order.
+    /// postings booked after its own X, which it keeps as its `as_of`, in one `REPEATABLE READ
+    /// READ ONLY` transaction. An id the ledger does not have is left out; an id asked twice is
+    /// an error. In id order.
     pub async fn positions(
         &mut self,
         ids_with_x: &[(i64, Date)],
     ) -> Result<Vec<LedgerAccount>, ReconError> {
         let ids: Vec<i64> = ids_with_x.iter().map(|(id, _)| *id).collect();
         let xs: Vec<String> = ids_with_x.iter().map(|(_, x)| x.to_string()).collect();
+        let asked: BTreeMap<i64, Date> = ids_with_x.iter().copied().collect();
+        if asked.len() != ids_with_x.len() {
+            return Err(ReconError::Ledger(
+                "positions: an account is asked for twice".into(),
+            ));
+        }
         let tx = self.snapshot().await?;
         let accounts = tx
             .query(
@@ -327,6 +334,7 @@ impl LedgerReader {
                     product_version: version,
                     open_day: date(r.get(3))?,
                     positions,
+                    as_of: asked[&id],
                     later: Vec::new(),
                 },
             );

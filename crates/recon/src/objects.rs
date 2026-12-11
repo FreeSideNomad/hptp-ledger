@@ -36,16 +36,18 @@ impl Object {
         format!("reports/dt={day}/transit={transit}/{}", self.file_name())
     }
 
-    /// The (transit, day, object) of a path [`Object::path`] built; `None` for any other key.
+    /// The (transit, day, object) of a path [`Object::path`] built; `None` for any other key,
+    /// including one not in canonical form (such as `transit=01` or `transit=+1`).
     pub fn parse_path(path: &str) -> Option<(i32, Date, Object)> {
         let rest = path.strip_prefix("reports/dt=")?;
         let (day, rest) = rest.split_once("/transit=")?;
         let (transit, name) = rest.split_once('/')?;
-        Some((
+        let (t, d, o) = (
             transit.parse().ok()?,
             day.parse().ok()?,
             Object::from_file_name(name)?,
-        ))
+        );
+        (o.path(t, d) == path).then_some((t, d, o))
     }
 }
 
@@ -203,6 +205,188 @@ impl GlCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
+
+    fn d(s: &str) -> Date {
+        s.parse().unwrap()
+    }
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The spec's `day-end.json` example: every field, in order, with decimals as strings.
+    #[test]
+    fn day_end_serialises_to_the_spec_shape() {
+        let o = DayEnd {
+            transit_id: 1,
+            day: d("2027-02-02"),
+            accounts: Counted { counted: 3 },
+            lines: vec![Line {
+                event_type: "deposited".into(),
+                posting_type: "deposit".into(),
+                adjustment: false,
+                item: None,
+                value_date: d("2027-01-30"),
+                count: 1,
+                amount: dec!(200),
+            }],
+            totals: vec![Total {
+                event_type: "month_end_adjusted".into(),
+                posting_type: "fee".into(),
+                adjustment: true,
+                item: Some("fee_charged".into()),
+                count: 4,
+                amount: dec!(-9.5),
+            }],
+        };
+        let expected = r#"{
+  "transit_id": 1,
+  "day": "2027-02-02",
+  "accounts": {
+    "counted": 3
+  },
+  "lines": [
+    {
+      "event_type": "deposited",
+      "posting_type": "deposit",
+      "adjustment": false,
+      "item": null,
+      "value_date": "2027-01-30",
+      "count": 1,
+      "amount": "200"
+    }
+  ],
+  "totals": [
+    {
+      "event_type": "month_end_adjusted",
+      "posting_type": "fee",
+      "adjustment": true,
+      "item": "fee_charged",
+      "count": 4,
+      "amount": "-9.5"
+    }
+  ]
+}"#;
+        assert_eq!(text(o.to_bytes()), expected);
+    }
+
+    /// The spec's `checks-readstore.json` example.
+    #[test]
+    fn checks_readstore_serialises_to_the_spec_shape() {
+        let o = ReadstoreCheck {
+            source: "readstore".into(),
+            transit_id: 1,
+            day: d("2027-02-02"),
+            compared: 4998,
+            not_comparable: vec![17, 230],
+            positions: vec![PositionFinding {
+                account_id: 42,
+                as_of: d("2027-02-02"),
+                position: "balance".into(),
+                ledger: Some(dec!(100.00)),
+                store: None,
+            }],
+            postings: vec![PostingFinding {
+                account_id: 42,
+                posting_type: "withdrawal".into(),
+                adjustment: false,
+                count: 1,
+                amount: dec!(-5.00),
+                store_count: 0,
+                store_amount: dec!(0),
+            }],
+            unknown_accounts: vec![7],
+        };
+        let expected = r#"{
+  "source": "readstore",
+  "transit_id": 1,
+  "day": "2027-02-02",
+  "compared": 4998,
+  "not_comparable": [
+    17,
+    230
+  ],
+  "positions": [
+    {
+      "account_id": 42,
+      "as_of": "2027-02-02",
+      "position": "balance",
+      "ledger": "100.00",
+      "store": null
+    }
+  ],
+  "postings": [
+    {
+      "account_id": 42,
+      "posting_type": "withdrawal",
+      "adjustment": false,
+      "count": 1,
+      "amount": "-5.00",
+      "store_count": 0,
+      "store_amount": "0"
+    }
+  ],
+  "unknown_accounts": [
+    7
+  ]
+}"#;
+        assert_eq!(text(o.to_bytes()), expected);
+    }
+
+    /// The spec's `checks-gl.json` example.
+    #[test]
+    fn checks_gl_serialises_to_the_spec_shape() {
+        let o = GlCheck {
+            source: "gl".into(),
+            transit_id: 1,
+            day: d("2027-02-02"),
+            rules: "abc123".into(),
+            differences: vec![GlDifference {
+                account_id: 42,
+                gl_account: "2100-deposits".into(),
+                debit: dec!(0),
+                credit: dec!(200),
+                legs: 1,
+                gl_debit: dec!(0),
+                gl_credit: dec!(0),
+                gl_legs: 0,
+            }],
+            missing_accounts: vec![5],
+            unknown_accounts: vec![6],
+            rules_mismatch: false,
+            damaged: vec!["accounts.parquet".into()],
+        };
+        let expected = r#"{
+  "source": "gl",
+  "transit_id": 1,
+  "day": "2027-02-02",
+  "rules": "abc123",
+  "differences": [
+    {
+      "account_id": 42,
+      "gl_account": "2100-deposits",
+      "debit": "0",
+      "credit": "200",
+      "legs": 1,
+      "gl_debit": "0",
+      "gl_credit": "0",
+      "gl_legs": 0
+    }
+  ],
+  "missing_accounts": [
+    5
+  ],
+  "unknown_accounts": [
+    6
+  ],
+  "rules_mismatch": false,
+  "damaged": [
+    "accounts.parquet"
+  ]
+}"#;
+        assert_eq!(text(o.to_bytes()), expected);
+    }
 
     #[test]
     fn paths_round_trip_and_other_keys_are_not_objects() {
@@ -220,6 +404,9 @@ mod tests {
             "reports/dt=2027-02-02/audit.json",
             "reports/dt=2027-02-02/transit=1/late/7.json",
             "reports/dt=x/transit=1/day-end.json",
+            "reports/dt=2027-02-02/transit=01/day-end.json",
+            "reports/dt=2027-02-02/transit=+1/day-end.json",
+            "reports/dt=2027-2-2/transit=1/day-end.json",
             "checkpoint.json",
         ] {
             assert_eq!(Object::parse_path(other), None, "{other}");

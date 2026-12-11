@@ -32,7 +32,9 @@ pub struct LedgerAccount {
     pub open_day: Date,
     /// `engine_state.positions`, in the product's order.
     pub positions: Vec<Decimal>,
-    /// The postings booked after the read store's X: (`booking_date`, posting type, sum).
+    /// The X `later` was read for: the read store's X when the account was read.
+    pub as_of: Date,
+    /// The postings booked after `as_of`: (`booking_date`, posting type, sum).
     pub later: Vec<(Date, String, Decimal)>,
 }
 

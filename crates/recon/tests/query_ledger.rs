@@ -406,6 +406,7 @@ async fn positions_work_from_each_accounts_own_x_and_return_the_current_open_day
                 product_version: 2,
                 open_day: d("2027-01-07"),
                 positions: with(dec!(500)),
+                as_of: d("2027-01-04"),
                 later: vec![
                     (d("2027-01-05"), "deposit".into(), dec!(15)),
                     (d("2027-01-05"), "fee".into(), dec!(1)),
@@ -418,6 +419,7 @@ async fn positions_work_from_each_accounts_own_x_and_return_the_current_open_day
                 product_version: 1,
                 open_day: d("2027-01-06"),
                 positions: with(dec!(80)),
+                as_of: d("2027-01-05"),
                 later: vec![(d("2027-01-06"), "withdrawal".into(), dec!(4))],
             },
         ]
@@ -433,6 +435,11 @@ async fn positions_work_from_each_accounts_own_x_and_return_the_current_open_day
     let read = r.positions(&asked[1..2]).await.unwrap();
     assert_eq!(read[0].open_day, d("2027-01-08"));
     assert!(r.positions(&[]).await.unwrap().is_empty());
+    // an account asked twice, at two X, would mix its later postings: refused
+    assert!(matches!(
+        r.positions(&[(1, d("2027-01-04")), (1, d("2027-01-05"))]).await,
+        Err(ReconError::Ledger(m)) if m.contains("twice")
+    ));
 }
 
 #[tokio::test]
@@ -485,6 +492,7 @@ async fn positions_read_the_engine_state_the_ledger_writes() {
         .unwrap()
         .unwrap();
     let a = &read[0];
+    assert_eq!(a.as_of, x);
     assert_eq!(a.open_day, snapshot.open_day);
     assert_eq!(
         a.positions,

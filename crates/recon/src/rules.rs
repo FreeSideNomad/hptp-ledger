@@ -71,23 +71,24 @@ impl PositionRules {
     }
 
     /// The rules recon by query runs with (spec "Positions at X", start check): refused for a
-    /// product with a `StartOfDay` schedule or instalment, whose start-of-day postings of X+1
-    /// are booked on X, and for a product with a reportable position that is not checked.
+    /// product with a schedule or instalment of any timing but `EndOfDay` (a `StartOfDay` one
+    /// books X+1's start-of-day postings on X, and `Timing` may gain other variants), and for a
+    /// product with a reportable position that is not checked.
     pub fn for_recon(product: &AccountType) -> Result<PositionRules, ReconError> {
         let refused = |why: String| ReconError::Config(format!("product {}: {why}", product.name));
         for s in &product.scheduled_transactions {
-            if s.timing == Timing::StartOfDay {
+            if s.timing != Timing::EndOfDay {
                 return Err(refused(format!(
-                    "scheduled {} is StartOfDay",
-                    s.transaction_type
+                    "scheduled {} is {:?}, not EndOfDay",
+                    s.transaction_type, s.timing
                 )));
             }
         }
         let instalment = product.instalment.as_ref();
-        if let Some(i) = instalment.filter(|i| i.timing == Timing::StartOfDay) {
+        if let Some(i) = instalment.filter(|i| i.timing != Timing::EndOfDay) {
             return Err(refused(format!(
-                "instalment {} is StartOfDay",
-                i.transaction_type
+                "instalment {} is {:?}, not EndOfDay",
+                i.transaction_type, i.timing
             )));
         }
         let rules = PositionRules::new(product);
@@ -179,11 +180,29 @@ mod tests {
     }
 
     #[test]
+    fn only_end_of_day_schedules_and_instalments_are_accepted() {
+        let mut p = savings();
+        p.instalment = Some(InstalmentType {
+            timing: Timing::EndOfDay,
+            schedule: "month_end".into(),
+            transaction_type: "withdrawal".into(),
+            solve_for_zero_position: "balance".into(),
+            solve_for_date: "end".into(),
+        });
+        assert!(
+            p.scheduled_transactions
+                .iter()
+                .all(|s| s.timing == Timing::EndOfDay)
+        );
+        assert!(PositionRules::for_recon(&p).is_ok());
+    }
+
+    #[test]
     fn a_start_of_day_schedule_is_refused() {
         let mut p = savings();
         p.scheduled_transactions[0].timing = Timing::StartOfDay;
         assert!(
-            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay"))
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay, not EndOfDay"))
         );
         let mut p = savings();
         p.instalment = Some(InstalmentType {
@@ -194,7 +213,7 @@ mod tests {
             solve_for_date: "end".into(),
         });
         assert!(
-            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay"))
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay, not EndOfDay"))
         );
     }
 
