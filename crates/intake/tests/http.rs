@@ -3,14 +3,17 @@ mod support;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use intake::answer::Answer;
+use intake::command::Command;
 use intake::db;
 use intake::handler::LedgerHandler;
-use intake::http::{Api, command_router, operator_router};
+use intake::http::{Api, CommandPath, QueuePath, command_router, operator_router};
 use ledger::open::{self, OpenAccount};
 use ledger::store::Stamps;
 use reliable_command::worker;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 use support::{SIM, at, queued, v2};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -27,9 +30,38 @@ async fn api(url: &str) -> Api {
     )
 }
 
-/// The command API.
+/// The command API, on the base's queueing path.
 async fn app(url: &str) -> axum::Router {
-    command_router(api(url).await)
+    let api = api(url).await;
+    command_router(
+        api.clone(),
+        Arc::new(QueuePath::new(api)),
+        Duration::from_secs(5),
+    )
+}
+
+/// A path that must not be reached.
+struct Never;
+
+impl CommandPath for Never {
+    async fn run(&self, cmd: Command) -> Answer {
+        panic!("run was called for {cmd:?}")
+    }
+}
+
+/// A path that takes this long to answer.
+struct Slow(Duration);
+
+impl CommandPath for Slow {
+    async fn run(&self, cmd: Command) -> Answer {
+        tokio::time::sleep(self.0).await;
+        intake::answer::deadline_passed(&cmd)
+    }
+}
+
+/// The command API over `path`, with `deadline`.
+async fn app_with<P: CommandPath>(url: &str, path: P, deadline: Duration) -> axum::Router {
+    command_router(api(url).await, Arc::new(path), deadline)
 }
 
 /// The operator API.
@@ -62,6 +94,16 @@ async fn queued_kinds(c: &tokio_postgres::Client) -> Vec<String> {
 }
 
 async fn call(app: &axum::Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+    let (status, _, json) = call_full(app, method, uri, body).await;
+    (status, json)
+}
+
+async fn call_full(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
@@ -69,14 +111,14 @@ async fn call(app: &axum::Router, method: &str, uri: &str, body: &str) -> (Statu
         .body(Body::from(body.to_string()))
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
-    let status = res.status();
+    let (status, headers) = (res.status(), res.headers().clone());
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
     let json = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap()
     };
-    (status, json)
+    (status, headers, json)
 }
 
 #[tokio::test]
@@ -111,7 +153,8 @@ async fn well_formed_deposits_and_withdrawals_are_accepted_and_queued() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(queued_kinds(&db.client).await, ["deposit", "withdrawal"]);
-    let accepted_on: String = db
+    // queued without an accepted day: the one that decides it sets it
+    let accepted_on: Option<String> = db
         .client
         .query_one(
             "SELECT message->>'accepted_on' FROM pgmq.q_ledger_commands WHERE message->>'kind' = 'withdrawal'",
@@ -120,7 +163,7 @@ async fn well_formed_deposits_and_withdrawals_are_accepted_and_queued() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(accepted_on, "2027-01-01");
+    assert_eq!(accepted_on, None);
 }
 
 #[tokio::test]
@@ -296,30 +339,167 @@ async fn operators_list_retry_and_cancel_tsq_entries() {
     assert_eq!(queued(&db.client).await, 1);
 }
 
+/// A resend of a command that ran is answered from its stored outcome, as the ledger would
+/// answer it: the same status and the same bytes, now or later, and nothing is queued.
 #[tokio::test]
-async fn a_clock_that_cannot_be_read_is_a_clock_error_not_a_database_error() {
+async fn a_resend_of_a_command_that_ran_gets_its_stored_answer() {
     let mut db = support::start().await;
     let id = opened(&mut db).await;
     let app = app(&db.url).await;
-    db.client
-        .execute("UPDATE platform_clock SET instant = NULL", &[])
+    let txn = Uuid::now_v7();
+    let body = json!({ "txn_id": txn, "amount": "10.00", "value_date": "2027-01-01" }).to_string();
+    let uri = format!("/accounts/{id}/deposits");
+    assert_eq!(
+        call(&app, "POST", &uri, &body).await.0,
+        StatusCode::ACCEPTED
+    );
+    let h = LedgerHandler {
+        rt: v2(),
+        clock: SIM,
+    };
+    while worker::run_once(&mut db.client, &db::queue(), &h, &worker::Config::default())
         .await
-        .unwrap();
-    let body = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
-    let (status, json) = call(
-        &app,
-        "POST",
-        &format!("/accounts/{id}/deposits"),
-        &body.to_string(),
+        .unwrap()
+    {}
+    let (status, json) = call(&app, "POST", &uri, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["status"], "accepted");
+    assert_eq!(json["txn_id"], json!(txn));
+    // 10.0 is 10.00: the same command, the same answer, a day later
+    at(&db.client, "2027-01-02T09:00").await;
+    let again = json!({ "txn_id": txn, "amount": "10.0", "value_date": "2027-01-01" });
+    let (status2, json2) = call(&app, "POST", &uri, &again.to_string()).await;
+    assert_eq!((status2, &json2), (status, &json));
+    assert_eq!(queued(&db.client).await, 0);
+    // a reused txn_id is a conflict even for an account that does not exist
+    let (status, json) = call(&app, "POST", "/accounts/9999/withdrawals", &body).await;
+    assert_eq!(
+        (status, json["status"].as_str()),
+        (StatusCode::CONFLICT, Some("txn_id_conflict"))
+    );
+}
+
+/// An opening that ran is answered `201` with its `Location`, again on a resend.
+#[tokio::test]
+async fn a_resend_of_an_opening_that_ran_is_201_with_its_location() {
+    let mut db = support::start().await;
+    at(&db.client, "2027-01-01T09:00").await;
+    let app = app(&db.url).await;
+    let txn = Uuid::now_v7();
+    let body = json!({ "txn_id": txn, "transit_id": 1 }).to_string();
+    assert_eq!(
+        call(&app, "POST", "/accounts", &body).await.0,
+        StatusCode::ACCEPTED
+    );
+    let h = LedgerHandler {
+        rt: v2(),
+        clock: SIM,
+    };
+    while worker::run_once(&mut db.client, &db::queue(), &h, &worker::Config::default())
+        .await
+        .unwrap()
+    {}
+    let (status, headers, json) = call_full(&app, "POST", "/accounts", &body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let account_id = json["account_id"].as_i64().unwrap();
+    assert_eq!(
+        headers["location"],
+        format!("/accounts/{account_id}").as_str()
+    );
+    assert_eq!(
+        json,
+        json!({ "txn_id": txn, "status": "opened", "account_id": account_id, "opened_on": "2027-01-01" })
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_route_or_method_is_a_json_404_or_405() {
+    let db = support::start().await;
+    let app = app(&db.url).await;
+    let (status, json) = call(&app, "GET", "/nope", "").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        json["problems"].as_array().is_some_and(|p| !p.is_empty()),
+        "{json}"
+    );
+    let (status, json) = call(&app, "PUT", "/accounts", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        json["problems"].as_array().is_some_and(|p| !p.is_empty()),
+        "{json}"
+    );
+}
+
+/// The deadline covers the whole request: a path that is slower than it is answered `unknown`.
+#[tokio::test]
+async fn a_path_slower_than_the_deadline_is_answered_unknown() {
+    let db = support::start().await;
+    let app = app_with(
+        &db.url,
+        Slow(Duration::from_millis(500)),
+        Duration::from_millis(100),
     )
     .await;
-    assert_eq!(
-        (status, json),
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "problems": ["clock or time zone error"] })
-        )
+    let txn = Uuid::now_v7();
+    let body = json!({ "txn_id": txn, "amount": "1.00", "value_date": "2027-01-01" }).to_string();
+    let t0 = std::time::Instant::now();
+    let (status, headers, json) = call_full(&app, "POST", "/accounts/1/deposits", &body).await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        t0.elapsed()
     );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(
+        (json["status"].as_str(), &json["txn_id"]),
+        (Some("unknown"), &json!(txn))
+    );
+}
+
+/// A command with problems is answered `400` before the path is called, and the `400` and
+/// the `unknown` are counted under `hptp_api_commands_total{kind,status}`.
+#[tokio::test]
+async fn a_command_with_problems_is_never_run_and_every_answer_is_counted() {
+    let db = support::start().await;
+    let (recorder, handle) = telemetry::recorder(&[]);
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let never = app_with(&db.url, Never, Duration::from_secs(5)).await;
+    let zero = json!({ "txn_id": Uuid::now_v7(), "amount": "0", "value_date": "2027-01-01" });
+    let (status, json) = call(&never, "POST", "/accounts/1/deposits", &zero.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json["txn_id"], zero["txn_id"]);
+    assert!(json["problems"].as_array().is_some_and(|p| !p.is_empty()));
+    let nil = json!({ "txn_id": Uuid::nil(), "amount": "1.00", "value_date": "2027-01-01" });
+    let (status, _) = call(&never, "POST", "/accounts/1/withdrawals", &nil.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let open = json!({ "txn_id": Uuid::now_v7(), "transit_id": 0 });
+    let (status, _) = call(&never, "POST", "/accounts", &open.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // not json at all
+    let (status, _) = call(&never, "POST", "/accounts/1/deposits", "nope").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // and one the deadline cuts off
+    let slow = app_with(
+        &db.url,
+        Slow(Duration::from_millis(300)),
+        Duration::from_millis(50),
+    )
+    .await;
+    let ok = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
+    let (status, _) = call(&slow, "POST", "/accounts/1/deposits", &ok.to_string()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let text = handle.render();
+    for series in [
+        "hptp_api_commands_total{kind=\"deposit\",status=\"invalid\"} 2",
+        "hptp_api_commands_total{kind=\"withdrawal\",status=\"invalid\"} 1",
+        "hptp_api_commands_total{kind=\"open\",status=\"invalid\"} 1",
+        "hptp_api_commands_total{kind=\"deposit\",status=\"unknown\"} 1",
+        "hptp_intake_requests_total{status=\"400\"} 4",
+        "hptp_intake_requests_total{status=\"503\"} 1",
+    ] {
+        assert!(text.contains(series), "missing {series} in:\n{text}");
+    }
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 //! Check a command and queue it: the checks the HTTP API makes before answering 202.
+use crate::answer::Decided;
 use crate::command::Command;
 use crate::db;
 use jiff::Timestamp;
 use ledger::LedgerError;
-use ledger::clock::{self, Clock};
-use ledger::commands::{self, Posting};
+use ledger::commands;
 use ledger::prepared::Prepared;
 use std::time::Instant;
 use tokio_postgres::{GenericClient, Row, types::ToSql};
@@ -16,8 +16,11 @@ pub const TRANSIT_LOOKUP: &str = "SELECT 1 FROM transit WHERE id = $1";
 pub const ACCOUNT_LOOKUP: &str =
     "SELECT t.time_zone FROM account a JOIN transit t ON t.id = a.transit_id
                      WHERE a.id = $1";
-/// and the stored outcome of a `txn_id`.
-pub const OUTCOME_LOOKUP: &str = "SELECT command FROM command_outcome WHERE txn_id = $1";
+/// and the stored outcome and command of a `txn_id`. The columns are in this order so that the
+/// text differs from the ledger's own (`store::outcome`, `SELECT command, outcome ...`):
+/// `pg_stat_statements` then keeps the api's and the workers' lookups apart, and the profiling
+/// report matches the api's by its text.
+pub const OUTCOME_LOOKUP: &str = "SELECT outcome, command FROM command_outcome WHERE txn_id = $1";
 
 /// Run `fut`, recording its time under api stage `stage`.
 async fn timed<T>(stage: &'static str, fut: impl Future<Output = T>) -> T {
@@ -62,20 +65,11 @@ pub enum SubmitError {
     Invalid(Vec<String>),
     UnknownAccount(i64),
     UnknownTransit(i32),
-    /// The `txn_id` already ran as a different command.
+    /// The `txn_id` has a recorded outcome for a different command.
     Conflict(uuid::Uuid),
     Db(tokio_postgres::Error),
-    /// The platform clock could not be read, or the transit's time zone is unknown.
-    Clock(String),
-}
-
-impl From<LedgerError> for SubmitError {
-    fn from(e: LedgerError) -> Self {
-        match e {
-            LedgerError::Db(e) => SubmitError::Db(e),
-            e => SubmitError::Clock(e.to_string()),
-        }
-    }
+    /// The stored outcome of the `txn_id` does not decode.
+    Stored(String),
 }
 
 impl From<tokio_postgres::Error> for SubmitError {
@@ -84,69 +78,101 @@ impl From<tokio_postgres::Error> for SubmitError {
     }
 }
 
-/// Check a command and queue it at the end of its FIFO group: its syntax and values, that its
-/// account (or, for an opening, its transit) exists, and that its `txn_id` did not already run
-/// as a different command. Returns the pgmq message id.
-///
-/// A posting is queued with `accepted_on` set to today in its transit's time zone, whatever
-/// the sender put there: its value-date window counts from the day it was accepted, however
-/// long it then waits in the queue (docs/business/deposit-account.md, "Deposit").
-///
-/// Two different commands sent with one `txn_id` before either runs both pass; the second then
-/// fails in the ledger and is parked in the TSQ for an operator.
-pub async fn submit(
-    c: &impl GenericClient,
-    clock: Clock,
-    cmd: &Command,
-) -> Result<i64, SubmitError> {
-    submit_with(c, &Prepared::off(), clock, cmd).await
+impl SubmitError {
+    /// The ledger's error for it, which [`crate::answer::answer`] turns into an answer.
+    pub fn into_ledger(self) -> LedgerError {
+        match self {
+            SubmitError::Invalid(p) => LedgerError::Engine(format!("invalid command: {p:?}")),
+            SubmitError::UnknownAccount(id) => LedgerError::NotFound(format!("account {id}")),
+            SubmitError::UnknownTransit(id) => LedgerError::NotFound(format!("transit {id}")),
+            SubmitError::Conflict(id) => {
+                LedgerError::Conflict(format!("{id} was a different command"))
+            }
+            SubmitError::Db(e) => LedgerError::Db(e),
+            SubmitError::Stored(m) => LedgerError::Engine(m),
+        }
+    }
 }
 
-/// [`submit`] through `prep`, `c`'s statement cache (`PREPARED_STATEMENTS`). The queue's `send`
-/// is `reliable_command`'s and stays unprepared (see `ledger::prepared`).
-pub async fn submit_with(
+/// What [`check_with`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Checked {
+    /// No outcome is stored for the `txn_id`, and the account (or transit) exists: queue it.
+    New,
+    /// The same command already ran: this is its outcome, to answer with. Nothing is queued.
+    Stored(Decided),
+}
+
+/// Check a command before it is queued, in the ledger's order (`post_with`: the stored outcome,
+/// then the account): its syntax and values; then the `txn_id`'s stored outcome, which is
+/// [`Checked::Stored`] for the same command and [`SubmitError::Conflict`] for a different one,
+/// whether or not the account exists; then that the account (or, for an opening, the transit)
+/// exists. It reads no clock: the posting's accepted day is the day it is decided.
+pub async fn check_with(
     c: &impl GenericClient,
     prep: &Prepared,
-    clock: Clock,
     cmd: &Command,
-) -> Result<i64, SubmitError> {
+) -> Result<Checked, SubmitError> {
     let problems = cmd.problems();
     if !problems.is_empty() {
         return Err(SubmitError::Invalid(problems));
     }
-    let (cmd, canonical) = match cmd {
+    let canonical = match cmd {
+        Command::Open(o) => serde_json::to_value(o).expect("a command serialises"),
+        Command::Post(p) => commands::canonical(p),
+    };
+    if let Some(row) = query_opt(c, prep, OUTCOME_LOOKUP, &[&cmd.txn_id()]).await? {
+        if row.get::<_, serde_json::Value>(1) != canonical {
+            return Err(SubmitError::Conflict(cmd.txn_id()));
+        }
+        let outcome: serde_json::Value = row.get(0);
+        let stored = |e: serde_json::Error| {
+            SubmitError::Stored(format!("the stored outcome of {}: {e}", cmd.txn_id()))
+        };
+        return Ok(Checked::Stored(match cmd {
+            Command::Open(_) => Decided::Opened(serde_json::from_value(outcome).map_err(stored)?),
+            Command::Post(_) => Decided::Posting(serde_json::from_value(outcome).map_err(stored)?),
+        }));
+    }
+    match cmd {
         Command::Open(o) => {
             query_opt(c, prep, TRANSIT_LOOKUP, &[&o.transit_id])
                 .await?
                 .ok_or(SubmitError::UnknownTransit(o.transit_id))?;
-            (
-                cmd.clone(),
-                serde_json::to_value(o).expect("a command serialises"),
-            )
         }
         Command::Post(p) => {
-            let time_zone: String = query_opt(c, prep, ACCOUNT_LOOKUP, &[&p.account_id])
+            query_opt(c, prep, ACCOUNT_LOOKUP, &[&p.account_id])
                 .await?
-                .ok_or(SubmitError::UnknownAccount(p.account_id))?
-                .get(0);
-            let clock_row = query_opt(c, prep, clock::sql(clock), &[])
-                .await?
-                .ok_or_else(|| SubmitError::Clock("the clock returned no row".into()))?;
-            let today = clock::date_in(clock::from_row(&clock_row)?, &time_zone)?;
-            let stamped = Posting {
-                accepted_on: Some(today),
-                ..p.clone()
-            };
-            let canonical = commands::canonical(&stamped);
-            (Command::Post(stamped), canonical)
+                .ok_or(SubmitError::UnknownAccount(p.account_id))?;
         }
-    };
-    let stored = query_opt(c, prep, OUTCOME_LOOKUP, &[&cmd.txn_id()]).await?;
-    if stored.is_some_and(|r| r.get::<_, serde_json::Value>(0) != canonical) {
-        return Err(SubmitError::Conflict(cmd.txn_id()));
     }
-    let body = queued_body(&cmd, Timestamp::now());
+    Ok(Checked::New)
+}
+
+/// Queue a checked command at the end of its FIFO group. Returns the pgmq message id. The
+/// command is queued as it is: the accepted day is not set here but by whoever decides it. The
+/// queue's `send` is `reliable_command`'s and stays unprepared (see `ledger::prepared`).
+pub async fn send_with(c: &impl GenericClient, cmd: &Command) -> Result<i64, SubmitError> {
+    let body = queued_body(cmd, Timestamp::now());
     Ok(timed("send", db::queue().send(c, &body, &cmd.fifo_group())).await?)
+}
+
+/// [`check_with`] then [`send_with`]: queue a command that has no stored outcome, and return its
+/// pgmq message id; `None` when the command already ran (nothing is queued).
+pub async fn submit(c: &impl GenericClient, cmd: &Command) -> Result<Option<i64>, SubmitError> {
+    submit_with(c, &Prepared::off(), cmd).await
+}
+
+/// [`submit`] through `prep`, `c`'s statement cache (`PREPARED_STATEMENTS`).
+pub async fn submit_with(
+    c: &impl GenericClient,
+    prep: &Prepared,
+    cmd: &Command,
+) -> Result<Option<i64>, SubmitError> {
+    match check_with(c, prep, cmd).await? {
+        Checked::New => Ok(Some(send_with(c, cmd).await?)),
+        Checked::Stored(_) => Ok(None),
+    }
 }
 
 /// The body that is queued: the command as the ledger's types serialise it, plus `accepted_at`

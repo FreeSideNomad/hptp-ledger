@@ -48,7 +48,7 @@ pub async fn api(
         _ = &mut shutdown => return Ok(()),
     };
     let (stop, _) = watch::channel(false);
-    let listeners = api_listeners(&api, &cfg.operator_token, command, operator);
+    let listeners = api_listeners(&api, &cfg.operator_token, cfg.deadline, command, operator);
     run_until(listeners, JoinSet::new(), Some(&api), stop, shutdown).await
 }
 

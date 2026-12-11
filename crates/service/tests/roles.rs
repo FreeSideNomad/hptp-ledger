@@ -378,7 +378,10 @@ async fn deposit(c: &Client, account_id: i64, amount: Decimal, value_date: &str)
         value_date: value_date.parse().unwrap(),
         accepted_on: None,
     });
-    let msg_id = intake::submit::submit(c, SIM, &cmd).await.unwrap();
+    let msg_id = intake::submit::submit(c, &cmd)
+        .await
+        .unwrap()
+        .expect("queued");
     (txn_id, msg_id)
 }
 

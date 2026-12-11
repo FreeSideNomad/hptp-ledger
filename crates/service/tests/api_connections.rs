@@ -5,7 +5,7 @@ mod support;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use intake::handler::LedgerHandler;
-use intake::http::{Api, command_router};
+use intake::http::{Api, QueuePath, command_router};
 use ledger::open::{self, OpenAccount};
 use ledger::store::Stamps;
 use serde_json::json;
@@ -29,6 +29,15 @@ async fn api(url: &str, n: usize, prepared: bool) -> Api {
             rt: v2(),
             clock: SIM,
         }),
+    )
+}
+
+/// The command API on the base's queueing path.
+fn router(api: &Api) -> axum::Router {
+    command_router(
+        api.clone(),
+        Arc::new(QueuePath::new(api.clone())),
+        std::time::Duration::from_secs(5),
     )
 }
 
@@ -117,7 +126,7 @@ async fn three_connections_named_1_to_3_share_30_concurrent_submissions() {
     assert_eq!(per.len(), 3);
     assert!(per.values().all(|n| *n == 10), "{per:?}");
     // 30 concurrent submissions finish with the 3 connections open, each pipelined
-    let app = command_router(api.clone());
+    let app = router(&api);
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         thirty_deposits(&app, id),
@@ -139,20 +148,17 @@ async fn one_connection_is_todays_behaviour_and_the_cache_works_with_three() {
     let (b, _) = one.next();
     assert!(std::ptr::eq(a, b));
     assert!(!pa.is_on());
-    thirty_deposits(&command_router(one.clone()), id).await;
+    thirty_deposits(&router(&one), id).await;
     assert_eq!(queued(&db.client).await, 30);
     drop(one);
 
     // with the cache on, each connection has its own
     let three = api(&db.url, 3, true).await;
-    thirty_deposits(&command_router(three.clone()), id).await;
+    thirty_deposits(&router(&three), id).await;
     assert_eq!(queued(&db.client).await, 60);
     for _ in 0..3 {
         let (_, p) = three.next();
         assert!(p.is_on());
-        assert!(
-            p.cached("SELECT command FROM command_outcome WHERE txn_id = $1")
-                .is_some()
-        );
+        assert!(p.cached(intake::submit::OUTCOME_LOOKUP).is_some());
     }
 }

@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::{db, health, operator, shutdown, sweep, workers};
 use axum::Router;
 use intake::handler::LedgerHandler;
-use intake::http::{Api, command_router};
+use intake::http::{Api, QueuePath, command_router};
 use ledger::clock::Clock;
 use std::future::Future;
 use std::path::Path;
@@ -79,17 +79,20 @@ pub(crate) async fn open_api(
 }
 
 /// The command API, with `/health` (200 while the process serves: one that loses an API
-/// connection exits instead), on `command`, and the operator API on `operator`.
+/// connection exits instead), on `command`, and the operator API on `operator`. A command
+/// request is answered within `deadline`.
 pub(crate) fn api_listeners(
     api: &Api,
     operator_token: &str,
+    deadline: Duration,
     command: TcpListener,
     operator: TcpListener,
 ) -> Vec<(TcpListener, Router)> {
+    let path = Arc::new(QueuePath::new(api.clone()));
     vec![
         (
             command,
-            command_router(api.clone()).merge(health::router(|| true)),
+            command_router(api.clone(), path, deadline).merge(health::router(|| true)),
         ),
         (
             operator,
@@ -204,6 +207,12 @@ pub async fn serve(
         config.sweep_interval,
         stopped,
     ));
-    let listeners = api_listeners(&api, &config.operator_token, command, operator);
+    let listeners = api_listeners(
+        &api,
+        &config.operator_token,
+        config.deadline,
+        command,
+        operator,
+    );
     run_until(listeners, tasks, Some(&api), stop, shutdown).await
 }

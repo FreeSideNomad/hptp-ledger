@@ -35,7 +35,7 @@
  {
   "database": "ledger",
   "queryid": 3,
-  "query": "SELECT command FROM command_outcome WHERE txn_id = $1",
+  "query": "SELECT outcome, command FROM command_outcome WHERE txn_id = $1",
   "calls": 1000,
   "total_exec_ms": 300.0,
   "mean_exec_ms": 0.3,

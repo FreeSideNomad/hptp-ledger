@@ -1,10 +1,11 @@
 //! The ledger as a [`reliable_command`] handler: run each command, and say which failures are
 //! worth retrying.
+use crate::answer::Decided;
 use crate::command::Command;
 use jiff::Timestamp;
 use ledger::LedgerError;
 use ledger::clock::Clock;
-use ledger::commands::{self, Outcome};
+use ledger::commands::{self, Outcome, Posting};
 use ledger::open;
 use ledger::prepared::Prepared;
 use ledger::store::Stamps;
@@ -60,13 +61,40 @@ impl LedgerHandler {
         cmd: &Command,
         stamps: Stamps,
     ) -> Result<Option<Outcome>, LedgerError> {
+        self.decide(c, prep, cmd, stamps)
+            .await
+            .map(|decided| match decided {
+                Decided::Opened(_) => None,
+                Decided::Posting(outcome) => Some(outcome),
+            })
+    }
+
+    /// Run one command and return the ledger's raw result, for [`crate::answer::answer`]: an
+    /// opening's `Opened`, a posting's `Outcome` (a rejection and an account under repair
+    /// are outcomes), or the ledger's error. A posting is decided with `accepted_on: None`,
+    /// whatever the command carries: its accepted day is the business date on which it is
+    /// decided. This is what a mechanism that answers calls; [`Handler::handle`] classifies the
+    /// same result for the workers' retries.
+    pub async fn decide(
+        &self,
+        c: &mut Client,
+        prep: &Prepared,
+        cmd: &Command,
+        stamps: Stamps,
+    ) -> Result<Decided, LedgerError> {
         match cmd {
             Command::Open(o) => open::open_account_with(c, prep, &self.rt, self.clock, o, stamps)
                 .await
-                .map(|_| None),
-            Command::Post(p) => commands::post_with(c, prep, &self.rt, self.clock, p, stamps)
-                .await
-                .map(Some),
+                .map(Decided::Opened),
+            Command::Post(p) => {
+                let p = Posting {
+                    accepted_on: None,
+                    ..p.clone()
+                };
+                commands::post_with(c, prep, &self.rt, self.clock, &p, stamps)
+                    .await
+                    .map(Decided::Posting)
+            }
         }
     }
 }

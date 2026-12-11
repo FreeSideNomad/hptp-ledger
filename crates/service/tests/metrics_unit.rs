@@ -262,3 +262,37 @@ async fn queue_wait_uses_the_handlers_handled_at() {
     let handled = cell.lock().unwrap().expect("the cell is set");
     assert_eq!(handled.queue_wait, Some(Duration::from_micros(500_321)));
 }
+
+/// `hptp_api_commands_total{kind, status}`: `kind` is the command's, `status` the answer's body
+/// `status` (or `invalid`, or the base's `queued`): words, not ids and not codes.
+#[test]
+fn the_api_commands_counter_passes_the_label_rule() {
+    let (recorder, handle) = metrics::recorder();
+    let _guard = set_default_local_recorder(&recorder);
+    for kind in ["open", "deposit", "withdrawal"] {
+        for status in [
+            "opened",
+            "accepted",
+            "rejected",
+            "txn_id_conflict",
+            "not_found",
+            "account_under_repair",
+            "unknown",
+            "invalid",
+            "queued",
+        ] {
+            ::metrics::counter!("hptp_api_commands_total", "kind" => kind, "status" => status)
+                .increment(1);
+        }
+    }
+    let t = handle.render();
+    assert!(metrics::unexpected_label_names(&t).is_empty(), "{t}");
+    assert!(metrics::unexpected_label_values(&t).is_empty(), "{t}");
+    // an id or an unlisted word is still caught
+    assert_eq!(
+        metrics::unexpected_label_values(
+            "a{kind=\"transfer\"} 1\na{status=\"teleported\"} 1\na{kind=\"open\",status=\"unknown\"} 1\n"
+        ),
+        ["kind=transfer", "status=teleported"]
+    );
+}

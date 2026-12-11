@@ -84,17 +84,17 @@ async fn a_submission_records_its_prepares_executes_and_send() {
         .unwrap()
         .account_id;
 
-    // a posting: the time zone lookup, the clock, the outcome lookup, then send
+    // a posting: the outcome lookup, the account lookup, then send (no clock read)
     {
         let (recorder, handle) = telemetry::recorder(&[]);
         let _guard = set_default_local_recorder(&recorder);
-        submit::submit(&db.client, SIM, &deposit(id)).await.unwrap();
+        submit::submit(&db.client, &deposit(id)).await.unwrap();
         let text = handle.render();
-        assert_eq!(count(&text, "prepare"), 3.0, "{text}");
-        assert_eq!(count(&text, "execute"), 3.0, "{text}");
+        assert_eq!(count(&text, "prepare"), 2.0, "{text}");
+        assert_eq!(count(&text, "execute"), 2.0, "{text}");
         assert_eq!(count(&text, "send"), 1.0, "{text}");
     }
-    // an opening: the transit lookup, the outcome lookup, then send
+    // an opening: the outcome lookup, the transit lookup, then send
     {
         let (recorder, handle) = telemetry::recorder(&[]);
         let _guard = set_default_local_recorder(&recorder);
@@ -102,7 +102,7 @@ async fn a_submission_records_its_prepares_executes_and_send() {
             txn_id: Uuid::now_v7(),
             transit_id: 1,
         });
-        submit::submit(&db.client, SIM, &open).await.unwrap();
+        submit::submit(&db.client, &open).await.unwrap();
         let text = handle.render();
         assert_eq!(count(&text, "prepare"), 2.0, "{text}");
         assert_eq!(count(&text, "execute"), 2.0, "{text}");
@@ -183,15 +183,13 @@ async fn with_the_cache_on_a_second_submission_records_no_prepare() {
         .account_id;
     let api = ledger::db::connect(&db.url).await.unwrap();
     let p = Prepared::new(true);
-    for (round, prepares) in [(1, 3.0), (2, 0.0), (3, 0.0)] {
+    for (round, prepares) in [(1, 2.0), (2, 0.0), (3, 0.0)] {
         let (recorder, handle) = telemetry::recorder(&[]);
         let _guard = set_default_local_recorder(&recorder);
-        submit::submit_with(&api, &p, SIM, &deposit(id))
-            .await
-            .unwrap();
+        submit::submit_with(&api, &p, &deposit(id)).await.unwrap();
         let text = handle.render();
         assert_eq!(count(&text, "prepare"), prepares, "round {round}: {text}");
-        assert_eq!(count(&text, "execute"), 3.0, "round {round}: {text}");
+        assert_eq!(count(&text, "execute"), 2.0, "round {round}: {text}");
         assert_eq!(count(&text, "send"), 1.0, "round {round}: {text}");
     }
     // off: every submission prepares again, on the same connection
@@ -199,11 +197,9 @@ async fn with_the_cache_on_a_second_submission_records_no_prepare() {
     for round in 1..=2 {
         let (recorder, handle) = telemetry::recorder(&[]);
         let _guard = set_default_local_recorder(&recorder);
-        submit::submit_with(&api, &off, SIM, &deposit(id))
-            .await
-            .unwrap();
+        submit::submit_with(&api, &off, &deposit(id)).await.unwrap();
         let text = handle.render();
-        assert_eq!(count(&text, "prepare"), 3.0, "off round {round}: {text}");
-        assert_eq!(count(&text, "execute"), 3.0, "off round {round}: {text}");
+        assert_eq!(count(&text, "prepare"), 2.0, "off round {round}: {text}");
+        assert_eq!(count(&text, "execute"), 2.0, "off round {round}: {text}");
     }
 }

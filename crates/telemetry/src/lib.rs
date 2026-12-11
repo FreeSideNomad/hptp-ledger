@@ -15,7 +15,33 @@ use metrics_exporter_prometheus::{
 use std::net::SocketAddr;
 
 /// The only label names any metric may carry: no id (account, transit, transaction) is ever one.
-pub const LABELS: [&str; 6] = ["worker", "status", "outcome", "collection", "by", "stage"];
+pub const LABELS: [&str; 7] = [
+    "worker",
+    "status",
+    "outcome",
+    "collection",
+    "by",
+    "stage",
+    "kind",
+];
+
+/// The values `kind` may take: the command, in `hptp_api_commands_total`.
+pub const KINDS: [&str; 3] = ["open", "deposit", "withdrawal"];
+
+/// The words `status` may take besides a three-digit HTTP code: the `status` of an api answer
+/// (docs/design/sync-posting.md, "Answers"), in `hptp_api_commands_total`; `invalid` for a
+/// `400`; and `queued`, which only the base's queueing path answers.
+pub const ANSWER_STATUSES: [&str; 9] = [
+    "opened",
+    "accepted",
+    "rejected",
+    "txn_id_conflict",
+    "not_found",
+    "account_under_repair",
+    "unknown",
+    "invalid",
+    "queued",
+];
 
 /// The values `collection` may take.
 pub const COLLECTIONS: [&str; 4] = ["accounts", "postings", "rejections", "position_history"];
@@ -127,7 +153,8 @@ pub fn unexpected_label_names(text: &str) -> Vec<String> {
 
 /// The label values in rendered Prometheus text that are outside their lists: `outcome` one of
 /// ok, rejected, transient, permanent; `by` command or catch_up; `stage` one of
-/// [`stages::STAGES`]; `status` a three-digit code;
+/// [`stages::STAGES`]; `status` a three-digit code or one of [`ANSWER_STATUSES`]; `kind` one of
+/// [`KINDS`];
 /// `worker` a positive integer; `collection` one of [`COLLECTIONS`]. Each is `name=value`.
 pub fn unexpected_label_values(text: &str) -> Vec<String> {
     let mut bad = Vec::new();
@@ -145,7 +172,11 @@ pub fn unexpected_label_values(text: &str) -> Vec<String> {
                 "by" => ["command", "catch_up"].contains(&value),
                 "stage" => stages::STAGES.contains(&value),
                 "collection" => COLLECTIONS.contains(&value),
-                "status" => value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()),
+                "status" => {
+                    (value.len() == 3 && value.bytes().all(|b| b.is_ascii_digit()))
+                        || ANSWER_STATUSES.contains(&value)
+                }
+                "kind" => KINDS.contains(&value),
                 "worker" => value.parse::<u32>().is_ok_and(|n| n > 0),
                 _ => true,
             };

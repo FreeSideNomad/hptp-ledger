@@ -1,10 +1,13 @@
-//! The HTTP API: validate a command, queue it, answer `202 Accepted`. The account's event is
-//! the result; nothing waits for it. The TSQ's operator endpoints are a separate router, so
-//! they are never served to the clients that send commands.
+//! The HTTP API: parse and check a command, hand it to a [`CommandPath`] under a deadline, and
+//! answer what the path says (`crate::answer`). The base's path, [`QueuePath`], queues the
+//! command and answers `202 Accepted`, or answers a stored outcome; the account's event is the
+//! result. The TSQ's operator endpoints are a separate router, so they are never served to the
+//! clients that send commands.
+use crate::answer::{Answer, answer, deadline_passed, invalid};
 use crate::command::Command;
 use crate::db;
 use crate::handler::LedgerHandler;
-use crate::submit::{self, SubmitError};
+use crate::submit::{self, Checked, SubmitError};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -22,6 +25,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -80,19 +84,87 @@ pub fn round_robin(next: &AtomicUsize, n: usize) -> usize {
     next.fetch_add(1, Ordering::Relaxed) % n
 }
 
-/// The command API, for clients: open an account, deposit, withdraw.
-pub fn command_router(api: Api) -> Router {
+/// How a command is run to its answer. The handlers parse and check the command, call `run`
+/// under the deadline and count the answer; the path does the rest, through
+/// [`crate::answer::answer`] for every ledger result. The base's path is [`QueuePath`].
+pub trait CommandPath: Send + Sync + 'static {
+    fn run(&self, cmd: Command) -> impl Future<Output = Answer> + Send;
+}
+
+/// The base's path: check the command, then queue it and answer `202`, or answer the stored
+/// outcome of an identical command that ran. The mechanism branches replace it.
+pub struct QueuePath {
+    api: Api,
+}
+
+impl QueuePath {
+    pub fn new(api: Api) -> QueuePath {
+        QueuePath { api }
+    }
+}
+
+/// The base's answer to a command it queued. Not part of the contract's closed list of
+/// statuses: only the base answers it, and the mechanism branches never do.
+pub const QUEUED: &str = "queued";
+
+impl CommandPath for QueuePath {
+    async fn run(&self, cmd: Command) -> Answer {
+        let (db, prepared) = self.api.next();
+        let result = match submit::check_with(db, prepared, &cmd).await {
+            Ok(Checked::Stored(decided)) => Ok(decided),
+            Ok(Checked::New) => match submit::send_with(db, &cmd).await {
+                Ok(_) => {
+                    return Answer {
+                        status: StatusCode::ACCEPTED,
+                        body: json!({ "txn_id": cmd.txn_id() }),
+                        retry_after: None,
+                        label: QUEUED,
+                    };
+                }
+                Err(e) => Err(e.into_ledger()),
+            },
+            Err(SubmitError::Invalid(p)) => return invalid(Some(cmd.txn_id()), p),
+            Err(e) => Err(e.into_ledger()),
+        };
+        answer(&cmd, result)
+    }
+}
+
+/// What the command routes share: the path, and the deadline for each request.
+struct CommandState<P> {
+    path: Arc<P>,
+    deadline: Duration,
+}
+
+/// The command API, for clients: open an account, deposit, withdraw. Every answer is JSON,
+/// including the fallbacks for an unknown path and a wrong method. `path` runs each command
+/// that passes the checks, and must answer within `deadline` or the client is told `unknown`
+/// (`503`). `api` is the candidates' paths' state (the base's [`QueuePath`] holds its own).
+pub fn command_router<P: CommandPath>(_api: Api, path: Arc<P>, deadline: Duration) -> Router {
     let router = Router::new()
-        .route("/accounts", post(open))
-        .route("/accounts/{id}/deposits", post(deposit))
-        .route("/accounts/{id}/withdrawals", post(withdrawal))
-        .with_state(api);
+        .route("/accounts", post(open::<P>))
+        .route("/accounts/{id}/deposits", post(deposit::<P>))
+        .route("/accounts/{id}/withdrawals", post(withdrawal::<P>))
+        .fallback(no_route)
+        .method_not_allowed_fallback(wrong_method)
+        .with_state(Arc::new(CommandState { path, deadline }));
     time_requests(count_statuses(router))
 }
 
+async fn no_route() -> Response {
+    problems(StatusCode::NOT_FOUND, vec!["no such route".into()])
+}
+
+async fn wrong_method() -> Response {
+    problems(
+        StatusCode::METHOD_NOT_ALLOWED,
+        vec!["method not allowed".into()],
+    )
+}
+
 /// Count every answer under `hptp_intake_requests_total{status}`, by its HTTP status code
-/// (without a recorder installed this does nothing), and log every answer other than `202`
-/// with its reasons: a `4xx` as a warning, a `5xx` as an error.
+/// (without a recorder installed this does nothing), and log every answer other than `200`,
+/// `201`, `202` and `422` with its reasons: a `4xx` as a warning, a `5xx` as an error.
 pub fn count_statuses(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(
         async |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -186,7 +258,7 @@ fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
 
 /// The reasons an answer gives, kept on the response for [`count_statuses`]'s log line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Problems(Vec<String>);
+pub(crate) struct Problems(pub(crate) Vec<String>);
 
 fn problems(status: StatusCode, problems: Vec<String>) -> Response {
     let mut r = (status, Json(json!({ "problems": problems }))).into_response();
@@ -194,15 +266,15 @@ fn problems(status: StatusCode, problems: Vec<String>) -> Response {
     r
 }
 
-/// The log line for an answer other than `202`: the request, the status and the reasons the
-/// answer gave, if any. `None` for a `202`.
+/// The log line for an answer other than `200`, `201`, `202` and `422` (the answers that need no
+/// attention): the request, the status and the reasons the answer gave, if any.
 fn answer_line(
     status: StatusCode,
     method: &str,
     path: &str,
     problems: Option<&Problems>,
 ) -> Option<String> {
-    if status == StatusCode::ACCEPTED {
+    if matches!(status.as_u16(), 200 | 201 | 202 | 422) {
         return None;
     }
     let mut line = format!("{method} {path} answered {}", status.as_u16());
@@ -213,12 +285,12 @@ fn answer_line(
     Some(line)
 }
 
-fn bad_json(e: JsonRejection) -> Response {
-    problems(StatusCode::BAD_REQUEST, vec![e.body_text()])
+fn bad_json(e: JsonRejection) -> Answer {
+    invalid(None, vec![e.body_text()])
 }
 
-fn bad_path(e: PathRejection) -> Response {
-    problems(StatusCode::BAD_REQUEST, vec![e.body_text()])
+fn bad_path(e: PathRejection) -> Answer {
+    invalid(None, vec![e.body_text()])
 }
 
 fn internal(e: impl std::fmt::Display) -> Response {
@@ -229,90 +301,85 @@ fn internal(e: impl std::fmt::Display) -> Response {
     )
 }
 
-async fn submit(api: &Api, cmd: Command) -> Response {
-    let (db, prepared) = api.next();
-    match submit::submit_with(db, prepared, api.handler.clock, &cmd).await {
-        Ok(_) => (
-            StatusCode::ACCEPTED,
-            Json(json!({ "txn_id": cmd.txn_id() })),
-        )
-            .into_response(),
-        Err(SubmitError::Invalid(p)) => problems(StatusCode::BAD_REQUEST, p),
-        Err(SubmitError::UnknownAccount(id)) => {
-            problems(StatusCode::NOT_FOUND, vec![format!("no account {id}")])
+/// Run a parsed command to its answer, and count it under `hptp_api_commands_total{kind,
+/// status}` (`status` is the answer's label; the `400`s are counted too). A command with
+/// problems is answered `400` without calling the path; one the path does not answer within the
+/// deadline is answered `unknown`.
+async fn run<P: CommandPath>(
+    state: &CommandState<P>,
+    kind: &'static str,
+    parsed: Result<Command, Answer>,
+) -> Response {
+    let answer = match parsed {
+        Err(a) => a,
+        Ok(cmd) => {
+            let problems = cmd.problems();
+            if !problems.is_empty() {
+                invalid(Some(cmd.txn_id()), problems)
+            } else {
+                match tokio::time::timeout(state.deadline, state.path.run(cmd.clone())).await {
+                    Ok(a) => a,
+                    Err(_) => deadline_passed(&cmd),
+                }
+            }
         }
-        Err(SubmitError::UnknownTransit(id)) => {
-            problems(StatusCode::NOT_FOUND, vec![format!("no transit {id}")])
-        }
-        Err(SubmitError::Conflict(txn_id)) => problems(
-            StatusCode::CONFLICT,
-            vec![format!("txn_id {txn_id} was used for a different command")],
-        ),
-        Err(SubmitError::Db(e)) => internal(e),
-        Err(SubmitError::Clock(e)) => {
-            tracing::error!("clock or time zone: {e}");
-            problems(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                vec!["clock or time zone error".into()],
-            )
-        }
-    }
+    };
+    metrics::counter!("hptp_api_commands_total", "kind" => kind, "status" => answer.label)
+        .increment(1);
+    answer.into_response()
 }
 
-async fn open(State(api): State<Api>, body: Result<Json<OpenBody>, JsonRejection>) -> Response {
-    match body {
-        Ok(Json(b)) => {
-            let cmd = Command::Open(OpenAccount {
-                txn_id: b.txn_id,
-                transit_id: b.transit_id,
-            });
-            submit(&api, cmd).await
-        }
-        Err(e) => bad_json(e),
-    }
+async fn open<P: CommandPath>(
+    State(state): State<Arc<CommandState<P>>>,
+    body: Result<Json<OpenBody>, JsonRejection>,
+) -> Response {
+    let parsed = match body {
+        Ok(Json(b)) => Ok(Command::Open(OpenAccount {
+            txn_id: b.txn_id,
+            transit_id: b.transit_id,
+        })),
+        Err(e) => Err(bad_json(e)),
+    };
+    run(&state, "open", parsed).await
 }
 
-async fn posting(
-    api: &Api,
+async fn posting<P: CommandPath>(
+    state: &CommandState<P>,
     id: Result<Path<i64>, PathRejection>,
     kind: Kind,
     body: Result<Json<PostBody>, JsonRejection>,
 ) -> Response {
-    let account_id = match id {
-        Ok(Path(id)) => id,
-        Err(e) => return bad_path(e),
+    let name = kind.posting_type();
+    let parsed = match (id, body) {
+        (Err(e), _) => Err(bad_path(e)),
+        (_, Err(e)) => Err(bad_json(e)),
+        (Ok(Path(account_id)), Ok(Json(b))) => Ok(Command::Post(Posting {
+            txn_id: b.txn_id,
+            account_id,
+            kind,
+            amount: b.amount,
+            value_date: b.value_date,
+            // the day it is decided, not the day it arrived: the ledger sets it
+            accepted_on: None,
+        })),
     };
-    match body {
-        Ok(Json(b)) => {
-            let cmd = Command::Post(Posting {
-                txn_id: b.txn_id,
-                account_id,
-                kind,
-                amount: b.amount,
-                value_date: b.value_date,
-                // the intake sets the day it was accepted
-                accepted_on: None,
-            });
-            submit(api, cmd).await
-        }
-        Err(e) => bad_json(e),
-    }
+    run(state, name, parsed).await
 }
 
-async fn deposit(
-    State(api): State<Api>,
+async fn deposit<P: CommandPath>(
+    State(state): State<Arc<CommandState<P>>>,
     id: Result<Path<i64>, PathRejection>,
     body: Result<Json<PostBody>, JsonRejection>,
 ) -> Response {
-    posting(&api, id, Kind::Deposit, body).await
+    posting(&state, id, Kind::Deposit, body).await
 }
 
-async fn withdrawal(
-    State(api): State<Api>,
+async fn withdrawal<P: CommandPath>(
+    State(state): State<Arc<CommandState<P>>>,
     id: Result<Path<i64>, PathRejection>,
     body: Result<Json<PostBody>, JsonRejection>,
 ) -> Response {
-    posting(&api, id, Kind::Withdrawal, body).await
+    posting(&state, id, Kind::Withdrawal, body).await
 }
 
 /// On the operator connection, so a long list never delays submissions.
@@ -334,7 +401,7 @@ fn no_entry(id: i64) -> Response {
 async fn tsq_retry(State(api): State<Api>, id: Result<Path<i64>, PathRejection>) -> Response {
     let id = match id {
         Ok(Path(id)) => id,
-        Err(e) => return bad_path(e),
+        Err(e) => return bad_path(e).into_response(),
     };
     let mut c = api.operator.lock().await;
     match tsq::retry(&mut c, &db::queue(), id).await {
@@ -351,11 +418,11 @@ async fn tsq_cancel(
 ) -> Response {
     let id = match id {
         Ok(Path(id)) => id,
-        Err(e) => return bad_path(e),
+        Err(e) => return bad_path(e).into_response(),
     };
     let note = match body {
         Ok(Json(b)) => b.note,
-        Err(e) => return bad_json(e),
+        Err(e) => return bad_json(e).into_response(),
     };
     let mut c = api.operator.lock().await;
     match tsq::cancel(&mut c, &db::queue(), id, &note, &*api.handler).await {
@@ -373,11 +440,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_answer_other_than_202_is_described_with_its_reasons() {
-        assert_eq!(
-            answer_line(StatusCode::ACCEPTED, "POST", "/accounts/1/deposits", None),
-            None
-        );
+    fn an_answer_other_than_200_201_202_and_422_is_described_with_its_reasons() {
+        for ok in [200, 201, 202, 422] {
+            assert_eq!(
+                answer_line(
+                    StatusCode::from_u16(ok).unwrap(),
+                    "POST",
+                    "/accounts/1/deposits",
+                    None
+                ),
+                None,
+                "{ok}"
+            );
+        }
         assert_eq!(
             answer_line(
                 StatusCode::CONFLICT,
@@ -392,10 +467,23 @@ mod tests {
                     .into()
             )
         );
-        // an answer axum gives itself (no route, wrong method) has no reasons
-        assert_eq!(
-            answer_line(StatusCode::METHOD_NOT_ALLOWED, "GET", "/accounts", None),
-            Some("GET /accounts answered 405".into())
-        );
+        for (status, line) in [
+            (StatusCode::METHOD_NOT_ALLOWED, "GET /accounts answered 405"),
+            (StatusCode::BAD_REQUEST, "GET /accounts answered 400"),
+            (StatusCode::NOT_FOUND, "GET /accounts answered 404"),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GET /accounts answered 503",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "GET /accounts answered 500",
+            ),
+        ] {
+            assert_eq!(
+                answer_line(status, "GET", "/accounts", None),
+                Some(line.into())
+            );
+        }
     }
 }

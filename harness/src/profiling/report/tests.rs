@@ -725,7 +725,7 @@ fn the_api_statements_are_the_intakes_not_the_workers() {
     assert_eq!(by("account lookup").calls, 1000);
     assert_eq!(
         by("outcome lookup").query,
-        "SELECT command FROM command_outcome WHERE txn_id = $1"
+        "SELECT outcome, command FROM command_outcome WHERE txn_id = $1"
     );
     assert_eq!(s.len(), 3);
     for a in &s {

@@ -1,5 +1,6 @@
 mod support;
 
+use intake::answer::Decided;
 use intake::command::Command;
 use intake::db;
 use intake::handler::{LedgerHandler, classify};
@@ -7,6 +8,7 @@ use intake::submit;
 use ledger::LedgerError;
 use ledger::commands::{CANCELLED_BY_OPERATOR, Kind, Outcome, Posting};
 use ledger::open::{self, OpenAccount};
+use ledger::prepared::Prepared;
 use ledger::store::Stamps;
 use reliable_command::tsq;
 use reliable_command::worker::{self, Config, Failure, Handler};
@@ -138,7 +140,7 @@ async fn a_queued_deposit_and_a_rejected_withdrawal_end_in_their_events() {
         post(id, Kind::Deposit, dec!(100.00)),
         post(id, Kind::Withdrawal, dec!(500.00)),
     ] {
-        submit::submit(&db.client, SIM, &cmd).await.unwrap();
+        submit::submit(&db.client, &cmd).await.unwrap();
     }
     drain(&mut db.client, &h).await;
     let ev = events(&db.client, id).await;
@@ -171,7 +173,7 @@ async fn a_queued_command_stamps_its_events_and_a_body_without_accepted_at_does_
     at(&db.client, "2027-01-01T09:00").await;
     let id = account(&mut db.client, &h.rt).await;
     let before = jiff::Timestamp::now().as_microsecond();
-    submit::submit(&db.client, SIM, &post(id, Kind::Deposit, dec!(100.00)))
+    submit::submit(&db.client, &post(id, Kind::Deposit, dec!(100.00)))
         .await
         .unwrap();
     // a body queued by hand, as an api without stamps would have
@@ -201,7 +203,7 @@ async fn a_queued_opening_announces_its_command_id() {
         txn_id: txn,
         transit_id: 1,
     });
-    submit::submit(&db.client, SIM, &cmd).await.unwrap();
+    submit::submit(&db.client, &cmd).await.unwrap();
     drain(&mut db.client, &h).await;
     let ev: serde_json::Value = db
         .client
@@ -238,7 +240,7 @@ async fn a_malformed_message_is_parked() {
 async fn under_repair(db: &mut support::Db, h: &LedgerHandler) -> i64 {
     at(&db.client, "2027-01-01T09:00").await;
     let id = account(&mut db.client, &h.rt).await;
-    submit::submit(&db.client, SIM, &post(id, Kind::Deposit, dec!(950000.00)))
+    submit::submit(&db.client, &post(id, Kind::Deposit, dec!(950000.00)))
         .await
         .unwrap();
     drain(&mut db.client, h).await;
@@ -253,8 +255,8 @@ async fn an_account_under_repair_keeps_its_commands_in_order_until_an_operator_r
     let id = under_repair(&mut db, &broken).await;
     let withdraw = post(id, Kind::Withdrawal, dec!(950000.00));
     let deposit = post(id, Kind::Deposit, dec!(5.00));
-    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
-    submit::submit(&db.client, SIM, &deposit).await.unwrap();
+    submit::submit(&db.client, &withdraw).await.unwrap();
+    submit::submit(&db.client, &deposit).await.unwrap();
     drain(&mut db.client, &broken).await;
     let items = tsq::list(&db.client, &db::queue()).await.unwrap();
     assert_eq!(items.len(), 1);
@@ -295,7 +297,7 @@ async fn a_cancelled_command_ends_in_a_rejection_and_the_account_goes_on() {
     let broken = handler(broken_v2());
     let id = under_repair(&mut db, &broken).await;
     let withdraw = post(id, Kind::Withdrawal, dec!(10.00));
-    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
+    submit::submit(&db.client, &withdraw).await.unwrap();
     drain(&mut db.client, &broken).await;
     let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
     assert!(
@@ -357,8 +359,8 @@ async fn a_technical_failure_is_retried_then_parked_and_the_order_still_holds() 
     let id = account(&mut db.client, &h.rt).await;
     let first = post(id, Kind::Deposit, dec!(1.00));
     let second = post(id, Kind::Deposit, dec!(2.00));
-    submit::submit(&db.client, SIM, &first).await.unwrap();
-    submit::submit(&db.client, SIM, &second).await.unwrap();
+    submit::submit(&db.client, &first).await.unwrap();
+    submit::submit(&db.client, &second).await.unwrap();
 
     // another session holds the account row: the worker's command times out on the lock
     let mut worker_db = ledger::db::connect(&db.url).await.unwrap();
@@ -377,9 +379,8 @@ async fn a_technical_failure_is_retried_then_parked_and_the_order_still_holds() 
     }
     let items = tsq::list(&db.client, &db::queue()).await.unwrap();
     assert_eq!((items.len(), items[0].attempts), (1, 3));
-    // the first deposit, queued with the day it was accepted
-    let mut parked = serde_json::to_value(&first).unwrap();
-    parked["accepted_on"] = "2027-01-01".into();
+    // the first deposit, queued as it is: no accepted day, the one that decides it sets it
+    let parked = serde_json::to_value(&first).unwrap();
     // the intake adds the instant it accepted the command, outside `Command`
     let mut body = items[0].message.clone();
     let accepted = body.as_object_mut().unwrap().remove("accepted_at");
@@ -426,7 +427,7 @@ async fn workers_running_at_once_keep_each_accounts_order() {
             sent.entry(id)
                 .or_insert_with(Vec::new)
                 .push(cmd.txn_id().to_string());
-            submit::submit(&db.client, SIM, &cmd).await.unwrap();
+            submit::submit(&db.client, &cmd).await.unwrap();
         }
     }
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
@@ -462,6 +463,13 @@ async fn workers_running_at_once_keep_each_accounts_order() {
     }
 }
 
+fn posting_of(cmd: &Command) -> Posting {
+    match cmd {
+        Command::Post(p) => p.clone(),
+        Command::Open(_) => unreachable!(),
+    }
+}
+
 fn deposit_on(account_id: i64, amount: Decimal, value_date: jiff::civil::Date) -> Command {
     Command::Post(Posting {
         txn_id: Uuid::now_v7(),
@@ -473,17 +481,21 @@ fn deposit_on(account_id: i64, amount: Decimal, value_date: jiff::civil::Date) -
     })
 }
 
-/// Deposits accepted on Jan 2 wait behind a parked command until Jan 9: they keep the day they
-/// were accepted, so their value date stays valid (7 days back, within the 10-day limit).
+/// Deposits sent on Jan 2 wait behind a parked command until Jan 9. Their accepted day is the
+/// day they are decided, so a value date of Jan 2 is then 7 days back, outside the 5-day request
+/// window: both are rejected `invalid_value_date`, booked on Jan 9 (docs/design/sync-posting.md,
+/// "The accepted day"). One valued Jan 6 is inside it, and accepted.
 #[tokio::test]
-async fn deposits_queued_behind_a_repair_keep_the_day_they_were_accepted() {
+async fn deposits_queued_behind_a_repair_are_decided_on_the_day_they_run() {
     let mut db = support::start().await;
     let broken = handler(broken_v2());
     let id = under_repair(&mut db, &broken).await;
     let blocker = deposit_on(id, dec!(1.00), d(2027, 1, 2));
     let waiting = deposit_on(id, dec!(5.00), d(2027, 1, 2));
-    submit::submit(&db.client, SIM, &blocker).await.unwrap();
-    submit::submit(&db.client, SIM, &waiting).await.unwrap();
+    let recent = deposit_on(id, dec!(7.00), d(2027, 1, 6));
+    for cmd in [&blocker, &waiting, &recent] {
+        submit::submit(&db.client, cmd).await.unwrap();
+    }
     drain(&mut db.client, &broken).await;
     let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
     at(&db.client, "2027-01-09T09:00").await;
@@ -495,21 +507,28 @@ async fn deposits_queued_behind_a_repair_keep_the_day_they_were_accepted() {
     );
     drain(&mut db.client, &fixed).await;
     let ev = events(&db.client, id).await;
-    for cmd in [&blocker, &waiting] {
+    let of = |cmd: &Command| {
         let e = ev
             .iter()
             .find(|e| e["txn_id"] == cmd.txn_id().to_string())
             .unwrap();
+        (
+            e["event_type"].as_str().unwrap().to_string(),
+            e["booking_date"].as_str().unwrap().to_string(),
+            e["reason"].as_str().map(str::to_string),
+        )
+    };
+    for cmd in [&blocker, &waiting] {
         assert_eq!(
-            (&e["event_type"], &e["booking_date"], &e["value_date"]),
+            of(cmd),
             (
-                &"deposited".into(),
-                &"2027-01-09".into(),
-                &"2027-01-02".into()
-            ),
-            "{e}"
+                "transaction_rejected".into(),
+                "2027-01-09".into(),
+                Some("invalid_value_date".into())
+            )
         );
     }
+    assert_eq!(of(&recent), ("deposited".into(), "2027-01-09".into(), None));
 }
 
 /// Once `day_end_failed` for Jan 1 is published, a cancel on Jan 5 books its rejection on the
@@ -523,7 +542,7 @@ async fn a_cancel_after_the_failure_was_announced_books_on_the_repair_day() {
         .await
         .unwrap();
     let withdraw = post(id, Kind::Withdrawal, dec!(10.00));
-    submit::submit(&db.client, SIM, &withdraw).await.unwrap();
+    submit::submit(&db.client, &withdraw).await.unwrap();
     drain(&mut db.client, &broken).await;
     at(&db.client, "2027-01-05T09:00").await;
     let item = tsq::list(&db.client, &db::queue()).await.unwrap()[0].clone();
@@ -604,4 +623,98 @@ async fn an_opening_parked_for_a_txn_id_of_another_command_can_be_cancelled() {
             .unwrap();
         tx.rollback().await.unwrap();
     }
+}
+
+/// `decide` returns the ledger's raw result, for the answer function: an opening's `Opened`, a
+/// posting's `Outcome`, and the ledger's errors as they are.
+#[tokio::test]
+async fn decide_returns_the_ledgers_result_as_it_is() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let off = Prepared::off();
+    // an opening
+    let opening = OpenAccount {
+        txn_id: Uuid::now_v7(),
+        transit_id: 1,
+    };
+    let Ok(Decided::Opened(opened)) = h
+        .decide(
+            &mut db.client,
+            &off,
+            &Command::Open(opening.clone()),
+            Stamps::NONE,
+        )
+        .await
+    else {
+        panic!("an opening is Opened")
+    };
+    assert_eq!(opened.opened_on, d(2027, 1, 1));
+    // the same opening again is the stored result
+    let again = h
+        .decide(&mut db.client, &off, &Command::Open(opening), Stamps::NONE)
+        .await;
+    assert!(
+        matches!(again, Ok(Decided::Opened(ref o)) if *o == opened),
+        "{again:?}"
+    );
+    // a posting
+    let dep = post(opened.account_id, Kind::Deposit, dec!(100.00));
+    let decided = h.decide(&mut db.client, &off, &dep, Stamps::NONE).await;
+    assert!(
+        matches!(decided, Ok(Decided::Posting(Outcome::Accepted { .. }))),
+        "{decided:?}"
+    );
+    // its txn_id reused for another command: the ledger's conflict
+    let Command::Post(p) = &dep else {
+        unreachable!()
+    };
+    let other = Command::Post(Posting {
+        amount: dec!(7.00),
+        ..p.clone()
+    });
+    let clash = h.decide(&mut db.client, &off, &other, Stamps::NONE).await;
+    assert!(matches!(clash, Err(LedgerError::Conflict(_))), "{clash:?}");
+}
+
+#[tokio::test]
+async fn decide_ignores_a_commands_accepted_day() {
+    let mut db = support::start().await;
+    let h = handler(v2());
+    at(&db.client, "2027-01-01T09:00").await;
+    let id = account(&mut db.client, &h.rt).await;
+    at(&db.client, "2027-01-08T09:00").await;
+    // value-dated Jan 1, "accepted" on Jan 1: inside the 5-day request window if the sender's
+    // accepted day counted; decided on Jan 8 it is 7 days back, outside it
+    let cmd = Command::Post(Posting {
+        accepted_on: Some(d(2027, 1, 1)),
+        ..posting_of(&deposit_on(id, dec!(1.00), d(2027, 1, 1)))
+    });
+    let decided = h
+        .decide(&mut db.client, &Prepared::off(), &cmd, Stamps::NONE)
+        .await;
+    assert!(
+        matches!(&decided, Ok(Decided::Posting(Outcome::Rejected { reason, rule, .. }))
+            if reason == "invalid_value_date" && rule == "command"),
+        "{decided:?}"
+    );
+}
+
+#[tokio::test]
+async fn decide_returns_an_account_under_repair_as_an_outcome() {
+    let mut db = support::start().await;
+    let broken = handler(broken_v2());
+    let id = under_repair(&mut db, &broken).await;
+    let decided = broken
+        .decide(
+            &mut db.client,
+            &Prepared::off(),
+            &post(id, Kind::Deposit, dec!(5.00)),
+            Stamps::NONE,
+        )
+        .await;
+    assert!(
+        matches!(decided, Ok(Decided::Posting(Outcome::UnderRepair { day })) if day == d(2027, 1, 1)),
+        "{decided:?}"
+    );
 }
