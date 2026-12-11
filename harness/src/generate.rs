@@ -5,7 +5,7 @@
 //! commands for any day can be regenerated alone, in any order and in parallel, and the
 //! generator holds no random state.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::ToSpan;
 use jiff::civil::Date;
@@ -115,11 +115,16 @@ pub struct Generator {
     commands_per_day: u32,
     first_day: Date,
     last_day: Date,
-    command_days: u32,
     profile: Profile,
     plans: Vec<AccountPlan>,
     reserved: HashSet<u32>,
     directed: BTreeMap<Date, Vec<Directed>>,
+    /// A staircase's stair day (plan 13), and its draws.
+    stair_day: Option<Date>,
+    stair_total: u64,
+    /// Each eligible account's index among them, in account order (open on or before the stair
+    /// day, not reserved).
+    stair_index: HashMap<u32, u32>,
 }
 
 impl Generator {
@@ -172,10 +177,6 @@ impl Generator {
                 opening_deposit,
             });
         }
-
-        let command_days = day_range(first, last)
-            .filter(|d| profile.has_commands(*d))
-            .count() as u32;
 
         // The directed cases.
         let mut directed: BTreeMap<Date, Vec<Directed>> = BTreeMap::new();
@@ -274,16 +275,34 @@ impl Generator {
             });
         }
 
+        // the stair's draws are spread over its eligible accounts, in account order
+        let stair_day = profile.stair_day();
+        let stair_total = match profile.load {
+            crate::profile::Load::Staircase(p) => p.total(),
+            _ => 0,
+        };
+        let mut stair_index = HashMap::new();
+        if let Some(stair) = stair_day {
+            for a in plans
+                .iter()
+                .filter(|a| a.open_day <= stair && !reserved.contains(&a.number))
+            {
+                stair_index.insert(a.number, stair_index.len() as u32);
+            }
+        }
+
         Generator {
             seed,
             commands_per_day: profile.commands_per_day,
             first_day: first,
             last_day: last,
-            command_days,
             profile: profile.clone(),
             plans,
             reserved,
             directed,
+            stair_day,
+            stair_total,
+            stair_index,
         }
     }
 
@@ -304,32 +323,62 @@ impl Generator {
     /// A staircase's eligible accounts: open on or before its stair day, and not reserved
     /// (0 for any other load). The stair's draws are spread over them.
     pub fn stair_eligible(&self) -> u32 {
-        let Some(stair) = self.profile.stair_day() else {
-            return 0;
-        };
-        self.plans
-            .iter()
-            .filter(|a| a.open_day <= stair && !self.reserved.contains(&a.number))
-            .count() as u32
+        self.stair_index.len() as u32
     }
 
-    /// The account's random commands on `day`, in the order they are sent: none before its
-    /// opening, on a day without commands, or for a reserved account.
-    pub fn day(&self, account: u32, day: Date) -> Vec<Planned> {
+    /// The account's draws of the random mix on `day`: on a staircase's stair day its share of
+    /// the stair's `total` (`total / n`, one more for the first `total % n` eligible accounts),
+    /// on another command day `commands_per_day`; 0 before its opening, on a day without
+    /// commands, or for a reserved account.
+    pub fn draws_on(&self, account: u32, day: Date) -> u32 {
         let Some(plan) = self.plans.get(account as usize) else {
-            return vec![];
+            return 0;
         };
         if day < plan.open_day
             || day > self.last_day
             || !self.has_commands(day)
             || self.reserved.contains(&account)
         {
+            return 0;
+        }
+        if self.stair_day == Some(day) {
+            return match self.stair_index.get(&account) {
+                Some(k) => {
+                    let n = self.stair_index.len() as u64;
+                    (self.stair_total / n + u64::from((*k as u64) < self.stair_total % n)) as u32
+                }
+                None => 0,
+            };
+        }
+        self.commands_per_day
+    }
+
+    /// The most draws any account gets on `day` (a command day).
+    fn most_draws_on(&self, day: Date) -> u64 {
+        if self.stair_day == Some(day) {
+            let n = self.stair_index.len() as u64;
+            if n == 0 {
+                0
+            } else {
+                self.stair_total.div_ceil(n)
+            }
+        } else {
+            self.commands_per_day as u64
+        }
+    }
+
+    /// The account's random commands on `day`, in the order they are sent: none before its
+    /// opening, on a day without commands, or for a reserved account.
+    pub fn day(&self, account: u32, day: Date) -> Vec<Planned> {
+        let draws = self.draws_on(account, day);
+        if draws == 0 {
             return vec![];
         }
+        let plan = &self.plans[account as usize];
         let mut rng = stream(self.seed, TAG_DAY, account as u64, day_key(day));
-        let mut out = Vec::with_capacity(self.commands_per_day as usize + 1);
+        let mut out = Vec::with_capacity(draws as usize + 1);
         let mut seq = 0;
-        for _ in 0..self.commands_per_day {
+        for _ in 0..draws {
             draw(&mut rng, day, plan.open_day, &mut seq, &mut out);
         }
         out
@@ -355,10 +404,15 @@ impl Generator {
     }
 
     /// An upper bound on any ordinary account's balance over the run: the opening cap, the
-    /// amount cap times every command it could receive, and the directed deposits.
+    /// amount cap times every command it could receive (each command day's largest
+    /// per-account draws), and the directed deposits.
     pub fn max_ordinary_balance(&self) -> Decimal {
-        let commands = self.command_days as i64 * self.commands_per_day as i64
-            + 3 * self.directed.values().map(|v| v.len() as i64).sum::<i64>();
+        let draws: u64 = day_range(self.first_day, self.last_day)
+            .filter(|d| self.has_commands(*d))
+            .map(|d| self.most_draws_on(d))
+            .sum();
+        let commands =
+            draws as i64 + 3 * self.directed.values().map(|v| v.len() as i64).sum::<i64>();
         OPENING_CAP
             + Decimal::new(AMOUNT_CAP_CENTS * commands, 2)
             + OPENING_CAP

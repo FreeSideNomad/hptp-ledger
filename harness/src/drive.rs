@@ -1271,7 +1271,7 @@ impl Driver {
                 Step::RollCohortB => self.roll_cohort_b(day).await?,
                 Step::ResendRepaired => self.resend_repaired(day).await?,
                 Step::Intake(kills) => {
-                    if self.profile.has_commands(day) {
+                    if self.profile.is_measured_day(day) {
                         wal_from = self.wal_mark(admin).await;
                     }
                     intake_from = Some(now_ms());
@@ -1283,9 +1283,10 @@ impl Driver {
                     if let Some(m) = self.measure() {
                         m.barrier(day, now_ms());
                     }
-                    // a full-volume day's intake, to its barrier: the headline's window
+                    // a measured day's intake, to its barrier: the headline's window (a
+                    // staircase's: its stair day only, plan 13)
                     if let (Some(from), Some(m)) = (intake_from, self.measure())
-                        && self.profile.has_commands(day)
+                        && self.profile.is_measured_day(day)
                     {
                         // `pg_stat_wal` at the same two edges (sync-posting spec, "What is
                         // measured"): the window is known only now

@@ -1,5 +1,7 @@
+use harness::control::{Overrides, WorkerShape};
 use harness::generate::{AMOUNT_CAP, Case, DEPOSIT_SHARE, Generator, Kind, Planned, Side};
-use harness::profile::Profile;
+use harness::profile::{Load, Profile};
+use harness::stair::StairPlan;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
@@ -217,8 +219,14 @@ fn back_valued_dates_are_truncated_at_opening() {
 #[test]
 fn no_ordinary_account_can_reach_the_poison_threshold() {
     let poison = Decimal::new(5_000_000_000 * 100, 2);
-    for name in ["ci", "smoke", "soak", "throughput", "baseline"] {
-        let p = load(name);
+    // plan 13: the staircase, with a history of 200 commands an account
+    let staircase = with_history(load("staircase"), 200);
+    assert_eq!(staircase.commands_per_day, 200);
+    let profiles = ["ci", "smoke", "soak", "throughput", "baseline"]
+        .into_iter()
+        .map(|n| (n, load(n)))
+        .chain([("staircase", staircase)]);
+    for (name, p) in profiles {
         let g = Generator::new(&p);
         let bound = g.max_ordinary_balance();
         assert!(
@@ -418,4 +426,114 @@ fn txn_ids_are_unique_uuid_v7_carrying_the_simulated_day() {
             assert_eq!(secs as i64, expect);
         }
     }
+}
+
+/// `profile` with `history_per_account` `h` applied, as `POST /runs` does.
+fn with_history(profile: Profile, h: u32) -> Profile {
+    let o = Overrides {
+        history_per_account: Some(h),
+        ..Overrides::default()
+    };
+    let shape = WorkerShape {
+        workers: 4,
+        containers: 8,
+    };
+    o.apply(profile, None, shape).0
+}
+
+/// `staircase.toml` with 300 accounts and a stair of 2 steps × 20 s at 100 and 200 TPS, no
+/// warm-up: 6,000 draws.
+fn small_stair() -> Profile {
+    let mut p = load("staircase");
+    p.accounts = 300;
+    p.load = Load::Staircase(StairPlan {
+        start: 100.0,
+        step: 100.0,
+        steps: 2,
+        step_secs: 20,
+        warmup_secs: 0,
+        history_c: 16,
+    });
+    p
+}
+
+/// Plan 13 spec, "What the stair day carries": exactly `total` draws on the stair day, spread
+/// over the eligible accounts, `total / n` each and one more for the first `total % n`.
+#[test]
+fn the_stair_day_has_exactly_total_draws() {
+    let p = small_stair();
+    let stair = p.stair_day().unwrap();
+    assert_eq!(stair, jiff::civil::date(2027, 1, 2));
+    let g = Generator::new(&p);
+    let n = g.stair_eligible();
+    assert!(
+        n > 0 && n < 300,
+        "{n}: the reserved accounts are not eligible"
+    );
+    let total = 6_000u64;
+    let mut sum = 0u64;
+    let mut counts = vec![];
+    for a in 0..p.accounts {
+        let k = g.draws_on(a, stair);
+        if g.is_reserved(a) {
+            assert_eq!(k, 0, "reserved {a}");
+            assert!(g.day(a, stair).is_empty());
+            continue;
+        }
+        sum += k as u64;
+        counts.push(k);
+        // a conflict's second command is the draw's extra
+        let planned = g.day(a, stair).len() as u32;
+        assert!(planned >= k, "{a}: {planned} < {k}");
+        assert!(planned <= k + k / 50 + 2, "{a}: {planned} for {k} draws");
+    }
+    assert_eq!(sum, total);
+    assert_eq!(counts.len() as u32, n);
+    // in account order: the first `total % n` carry one more
+    let (base, extra) = ((total / n as u64) as u32, (total % n as u64) as usize);
+    for (i, c) in counts.iter().enumerate() {
+        assert_eq!(*c, base + (i < extra) as u32, "eligible {i}");
+    }
+    // nothing after the stair day, nor on the openings' day (no commands there)
+    for d in [p.first_day, p.last_day] {
+        assert!((0..p.accounts).all(|a| g.draws_on(a, d) == 0), "{d}");
+    }
+}
+
+#[test]
+fn history_day_draws_are_commands_per_day() {
+    let p = with_history(small_stair(), 7);
+    assert_eq!(p.commands_per_day, 7);
+    let g = Generator::new(&p);
+    let history = jiff::civil::date(2027, 1, 1);
+    assert!(p.has_commands(history) && !p.is_measured_day(history));
+    for a in 0..p.accounts {
+        let want = if g.is_reserved(a) { 0 } else { 7 };
+        assert_eq!(g.draws_on(a, history), want, "{a}");
+        assert!(g.day(a, history).len() as u32 >= want);
+    }
+    // a closed profile: commands_per_day on every command day, as before
+    let ci = load("ci");
+    let g = Generator::new(&ci);
+    assert_eq!(g.stair_eligible(), 0);
+    let a = (0..ci.accounts).find(|a| !g.is_reserved(*a)).unwrap();
+    assert_eq!(g.draws_on(a, ci.last_day), ci.commands_per_day);
+}
+
+/// The balance bound counts each command day's largest per-account draws: a stair of 545,000
+/// draws over 1,000 accounts is 545 an account that day.
+#[test]
+fn the_balance_bound_counts_the_stair_days_draws() {
+    let mut p = load("staircase");
+    p.accounts = 1_000;
+    let g = Generator::new(&p);
+    let stair = p.stair_day().unwrap();
+    let most = (0..p.accounts).map(|a| g.draws_on(a, stair)).max().unwrap();
+    assert!(most >= 545, "{most}");
+    let openings = Decimal::new(2 * 100_000 * 100, 2);
+    assert!(
+        g.max_ordinary_balance() >= AMOUNT_CAP * Decimal::from(most) + openings,
+        "{}",
+        g.max_ordinary_balance()
+    );
 }

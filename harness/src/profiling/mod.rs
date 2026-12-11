@@ -104,8 +104,9 @@ impl Plan {
 
 /// Whether the profiled window is open, from the run's phase and day: the whole run with
 /// [`Window::Run`]; with [`Window::FullVolume`], plan 11's window (`Measure::intake`: a
-/// full-volume day's intake to its barrier), so the phases `intake` and `barrier` of a day
-/// that carries commands. A fault step (`fault`) is outside it.
+/// full-volume day's intake to its barrier), so the phases `intake` and `barrier` of a measured
+/// day ([`Profile::is_measured_day`]: a day that carries commands, or a staircase's stair day
+/// only). A fault step (`fault`) is outside it.
 pub fn in_window(
     window: Window,
     profile: &Profile,
@@ -116,7 +117,7 @@ pub fn in_window(
         Window::Run => true,
         Window::FullVolume => {
             matches!(phase, Some(Phase::Intake | Phase::Barrier))
-                && day.is_some_and(|d| profile.has_commands(d))
+                && day.is_some_and(|d| profile.is_measured_day(d))
         }
     }
 }
@@ -572,6 +573,20 @@ mod tests {
         // the whole run
         assert!(in_window(Window::Run, &p, Some(Phase::Drain), Some(roll)));
         assert!(in_window(Window::Run, &p, None, None));
+    }
+
+    /// Plan 13: under a staircase the full-volume window is the stair day's intake only, not
+    /// the history day's.
+    #[test]
+    fn a_staircases_full_volume_window_is_its_stair_day() {
+        let p = Profile::load(crate::stack::profiles_dir().join("staircase.toml")).unwrap();
+        let history: Date = "2027-01-01".parse().unwrap();
+        let stair: Date = "2027-01-02".parse().unwrap();
+        let w = Window::FullVolume;
+        assert!(p.has_commands(history));
+        assert!(in_window(w, &p, Some(Phase::Intake), Some(stair)));
+        assert!(!in_window(w, &p, Some(Phase::Intake), Some(history)));
+        assert!(!in_window(w, &p, Some(Phase::Barrier), Some(history)));
     }
 
     /// Final review B, I2: sources that never answer.
