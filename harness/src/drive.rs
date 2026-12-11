@@ -39,6 +39,7 @@ use crate::outputs::{self, Outputs};
 use crate::preflight;
 use crate::profile::{Load, Profile, StackKind};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
+use crate::stall;
 use crate::verify::{self, Allowed, Check, ExpectedAnswer, Finding, OutcomeKind, Reply, Rule};
 
 /// How long a command is sent again before it counts as unanswered (spec, M4's rule: longer
@@ -189,6 +190,8 @@ pub struct Answer {
     pub discarded: bool,
     /// The answer's body, when it was JSON.
     pub body: Option<Value>,
+    /// The address the attempt was sent to: which process answered it.
+    pub url: String,
 }
 
 /// What the driver saw of a command's last attempt: `None` when it got no answer (a transport
@@ -702,7 +705,7 @@ impl Driver {
             let at_ms = now_ms();
             let (status, answer) = match self
                 .http
-                .post(url)
+                .post(&url)
                 .json(body)
                 .timeout(REQUEST_TIMEOUT)
                 .send()
@@ -736,6 +739,7 @@ impl Driver {
                 at_ms,
                 discarded,
                 body: answer,
+                url,
             });
             self.answers.add(status, answers.len());
             if let Some(s) = status.filter(|s| !discarded && verify::is_final(*s, label.as_deref()))
@@ -1706,21 +1710,101 @@ impl Driver {
             .collect();
         let want_closed = self.opened_before(day);
         let before = day.yesterday().expect("a day after the first");
-        self.wait(day, "the barrier", || {
-            let r = self.observer.record();
-            let mut missing: Vec<String> = r
-                .missing_outcomes(day, &want_outcomes)
-                .into_iter()
-                .map(|t| format!("the outcome of {t}"))
-                .collect();
-            missing.extend(
-                r.missing_closed(before, &want_closed)
+        let result = self
+            .wait(day, "the barrier", || {
+                let r = self.observer.record();
+                let mut missing: Vec<String> = r
+                    .missing_outcomes(day, &want_outcomes)
                     .into_iter()
-                    .map(|a| format!("account {a}'s close of {before}")),
-            );
-            missing
-        })
-        .await
+                    .map(|t| format!("the outcome of {t}"))
+                    .collect();
+                missing.extend(
+                    r.missing_closed(before, &want_closed)
+                        .into_iter()
+                        .map(|a| format!("account {a}'s close of {before}")),
+                );
+                missing
+            })
+            .await;
+        match result {
+            Err(DriveError::Stalled { day, detail }) => {
+                let missing = self.observer.record().missing_outcomes(day, &want_outcomes);
+                let report = self.stall_report(day, &missing).await;
+                eprintln!("the barrier of {day} stalled: {detail}\n{report}");
+                Err(DriveError::Stalled {
+                    day,
+                    detail: format!("{detail}\n{report}"),
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// What is known of each command whose outcome the barrier of `day` still misses (the
+    /// first [`stall::DESCRIBED`]): the driver's attempts and the process each went to, the
+    /// days the observer read an outcome of it on, the ledger's rows, and the topic's messages
+    /// that name it.
+    async fn stall_report(&self, day: Date, missing: &[Uuid]) -> String {
+        let txns: Vec<Uuid> = missing.iter().take(stall::DESCRIBED).copied().collect();
+        let mut lines = vec![format!(
+            "{} commands miss their outcome on {day}; describing {}",
+            missing.len(),
+            txns.len()
+        )];
+        let (ledger, slots) = match self.admin().await {
+            Ok(db) => (
+                stall::ledger_view(&db, &txns).await,
+                stall::slots(&db).await,
+            ),
+            Err(e) => (BTreeMap::new(), format!("{e:?}")),
+        };
+        lines.push(slots);
+        let brokers = self.stack.brokers();
+        let scan = txns.clone();
+        let topic = tokio::task::spawn_blocking(move || stall::topic_view(&brokers, &scan))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        let commands = self.commands.lock().expect("the commands");
+        for t in &txns {
+            lines.push(format!("{t}:"));
+            for c in commands.values().flatten().filter(|c| c.sent.txn_id == *t) {
+                lines.push(format!(
+                    "  sent on {} account {:?} reply {:?} expected {}",
+                    c.sent.day, c.sent.account, c.sent.reply, c.sent.expected
+                ));
+                for a in &c.attempts {
+                    lines.push(format!(
+                        "  attempt at {} to {}: status {:?} discarded {} body {}",
+                        a.at_ms,
+                        a.url,
+                        a.status,
+                        a.discarded,
+                        a.body.as_ref().map_or("none".into(), Value::to_string)
+                    ));
+                }
+            }
+            lines.push(format!(
+                "  observer: outcomes read on {:?}",
+                self.observer.record().outcome_days(*t)
+            ));
+            for l in ledger.get(t).into_iter().flatten() {
+                lines.push(format!("  {l}"));
+            }
+            match &topic {
+                Ok(found) => {
+                    let found = found.get(t).map(Vec::as_slice).unwrap_or_default();
+                    if found.is_empty() {
+                        lines.push("  topic: no message names it".into());
+                    }
+                    for m in found {
+                        lines.push(format!("  topic: {m}"));
+                    }
+                }
+                Err(e) => lines.push(format!("  topic: {e}")),
+            }
+        }
+        lines.join("\n")
     }
 
     /// After the barrier: a copy of one of account X's posting events, with the same key and

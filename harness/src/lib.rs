@@ -15,4 +15,5 @@ pub mod preflight;
 pub mod profile;
 pub mod profiling;
 pub mod stack;
+pub mod stall;
 pub mod verify;

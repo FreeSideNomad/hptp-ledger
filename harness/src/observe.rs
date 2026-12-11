@@ -423,6 +423,14 @@ impl Record {
             .collect()
     }
 
+    /// The booking days `txn_id`'s outcome events were read on, with how many on each.
+    pub fn outcome_days(&self, txn_id: Uuid) -> Vec<(Date, u32)> {
+        self.outcomes
+            .iter()
+            .filter_map(|(d, m)| m.get(&txn_id).map(|o| (*d, o.count)))
+            .collect()
+    }
+
     /// Whether `txn_id` has an outcome event booked on `day`.
     pub fn has_outcome(&self, day: Date, txn_id: Uuid) -> bool {
         self.outcomes

@@ -401,3 +401,32 @@ fn each_outcomes_type_and_reason_are_kept() {
     );
     assert!(r.outcome(day, uuid::Uuid::nil()).is_none());
 }
+
+/// A stalled barrier says which booking days a missing command's outcome was read on: one read
+/// on another day is not missing from the topic.
+#[test]
+fn a_commands_outcome_days_are_listed() {
+    let t = uuid::Uuid::now_v7();
+    let first = json!({
+        "event_type": "deposited", "account_id": ACCOUNT, "transit_id": 1, "version": 1,
+        "booking_date": "2027-01-04", "prev_hash": null, "txn_id": t,
+    })
+    .to_string()
+    .into_bytes();
+    let again = json!({
+        "event_type": "deposited", "account_id": ACCOUNT, "transit_id": 1, "version": 2,
+        "booking_date": "2027-01-05", "prev_hash": hash(&first), "txn_id": t,
+    })
+    .to_string()
+    .into_bytes();
+    let mut r = Record::new();
+    ingest_all(&mut r, &[first, again]);
+    assert_eq!(
+        r.outcome_days(t),
+        vec![
+            ("2027-01-04".parse().unwrap(), 1),
+            ("2027-01-05".parse().unwrap(), 1)
+        ]
+    );
+    assert!(r.outcome_days(uuid::Uuid::nil()).is_empty());
+}
