@@ -3,8 +3,9 @@
 //! of the current pass, an error (another recon holding the lock, a lost lock) exits 1.
 //!
 //! `hptp-recon check --transit T --day D [--account N]` is the one-day check: read-only, its
-//! result as JSON on stdout. Exit 0 when clean, 3 with a finding or
-//! a pending account, 2 for bad arguments, 1 for an error.
+//! result as JSON on stdout. Exit 0 when clean; 3 with a finding, or while the day is pending:
+//! a counted account whose read-store document is not ready (`readstore_pending`), or the GL not
+//! having written the day yet (`gl` null); 2 for bad arguments; 1 for an error.
 use recon::config::RunConfig;
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};

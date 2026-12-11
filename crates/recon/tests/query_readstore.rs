@@ -214,6 +214,8 @@ async fn postings_are_summed_per_account_type_and_adjustment_in_decimal128() {
         // another day and another transit are not read
         posting(1, 1, 7, "2027-01-05", "deposit", false, dec!(99)),
         posting(3, 2, 1, day, "deposit", false, dec!(99)),
+        // account 1's posting stored under another transit is not transit 1's
+        posting(1, 2, 8, day, "deposit", false, dec!(77)),
     ] {
         env.store.put_posting(&p).await.unwrap();
     }
@@ -254,7 +256,7 @@ async fn postings_are_summed_per_account_type_and_adjustment_in_decimal128() {
         "{raw:?}"
     );
 
-    let one = env.reader.account_postings(1, d(day)).await.unwrap();
+    let one = env.reader.account_postings(1, 1, d(day)).await.unwrap();
     assert_eq!(
         one,
         sums(&[
@@ -265,7 +267,7 @@ async fn postings_are_summed_per_account_type_and_adjustment_in_decimal128() {
     );
     assert!(
         env.reader
-            .account_postings(9, d(day))
+            .account_postings(1, 9, d(day))
             .await
             .unwrap()
             .is_empty()
@@ -277,4 +279,89 @@ async fn postings_are_summed_per_account_type_and_adjustment_in_decimal128() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(
+        env.reader.account_postings(2, 1, d(day)).await.unwrap(),
+        sums(&[(1, "deposit", false, 1, dec!(77))])
+    );
+}
+
+/// MongoDB with authorization on, its users made by the stack's own
+/// `deploy/stack/mongodb/users.js` (the image's initdb step), as in `deploy/stack/compose.yaml`.
+#[tokio::test]
+async fn the_reads_run_as_the_recon_user_with_only_find() {
+    let users = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/stack/mongodb/users.js");
+    let mongo = Mongo::default()
+        .with_tag("7.0")
+        .with_env_var("MONGO_INITDB_ROOT_USERNAME", "root")
+        .with_env_var("MONGO_INITDB_ROOT_PASSWORD", "root-secret")
+        .with_env_var("READSTORE_MONGO_PASSWORD", "readstore-secret")
+        .with_env_var("RECON_MONGO_PASSWORD", "recon-secret")
+        .with_copy_to("/docker-entrypoint-initdb.d/users.js", users)
+        .start()
+        .await
+        .unwrap();
+    let port = mongo.get_host_port_ipv4(27017).await.unwrap();
+    let owner_uri = format!(
+        "mongodb://readstore:readstore-secret@127.0.0.1:{port}/?authSource=readstore&serverSelectionTimeoutMS=1000"
+    );
+    let recon_uri = format!("mongodb://recon:recon-secret@127.0.0.1:{port}/?authSource=readstore");
+    // the image's first "waiting for connections" is its init server, on the container's
+    // loopback only: wait for the server that runs with the users made
+    let mut owner = None;
+    for _ in 0..600 {
+        if let Ok(c) = mongodb::Client::with_uri_str(&owner_uri).await {
+            // a find, which needs the user to exist and be authorised
+            let found = c
+                .database("readstore")
+                .collection::<Document>("accounts")
+                .find_one(doc! {})
+                .await;
+            if found.is_ok() {
+                owner = Some(c);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let owner = owner.expect("the read store's user, in time");
+    let store = ReadStore::new(owner, "readstore").await.unwrap();
+    put(&store, 1, 1, "2027-01-04", dec!(10)).await;
+    put(&store, 2, 1, "2027-01-04", dec!(20)).await;
+    for p in [
+        posting(1, 1, 1, "2027-01-04", "deposit", false, dec!(10)),
+        posting(2, 1, 1, "2027-01-04", "deposit", false, dec!(20)),
+    ] {
+        store.put_posting(&p).await.unwrap();
+    }
+
+    let reader = StoreReader::connect(&recon_uri, "readstore").await.unwrap();
+    assert_eq!(ids(&reader.accounts_chunk(1, 0, 10).await.unwrap()), [1, 2]);
+    assert_eq!(
+        reader.accounts(&[2]).await.unwrap(),
+        [expected(2, "2027-01-04", dec!(20))]
+    );
+    // the $group aggregate needs only find
+    assert_eq!(
+        reader.day_postings(1, d("2027-01-04")).await.unwrap(),
+        sums(&[
+            (1, "deposit", false, 1, dec!(10)),
+            (2, "deposit", false, 1, dec!(20)),
+        ])
+    );
+    assert_eq!(
+        reader
+            .account_postings(1, 2, d("2027-01-04"))
+            .await
+            .unwrap(),
+        sums(&[(2, "deposit", false, 1, dec!(20))])
+    );
+    // and the user can do nothing else
+    let recon = mongodb::Client::with_uri_str(&recon_uri).await.unwrap();
+    let refused = recon
+        .database("readstore")
+        .collection::<Document>("accounts")
+        .insert_one(doc! { "_id": 99_i64 })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
 }

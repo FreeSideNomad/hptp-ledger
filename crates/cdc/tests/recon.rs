@@ -4,7 +4,9 @@
 //! `gl::state::State`), and recon's pass reading all three. Recon reads no Kafka, so Kafka and
 //! Debezium are not started: the tests decide which events each consumer has seen. The buckets
 //! are in memory.
+use async_trait::async_trait;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use gl::held::Held as GlHeld;
 use gl::rules::Rules;
 use gl::state::{LedgerClient, State};
@@ -17,9 +19,12 @@ use ledger::store::Stamps;
 use mongodb::bson::{Document, doc};
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+};
 use readstore::handler::{Handler, Outcome};
-use readstore::store::ReadStore;
+use readstore::store::{AccountDoc, PositionsAsOf, ReadStore};
 use recon::config::RunConfig;
 use recon::error::ReconError;
 use recon::ledger::Products;
@@ -32,8 +37,10 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
@@ -45,6 +52,8 @@ use transaction_rules::{AccountType, AccountTypeRuntime};
 use uuid::Uuid;
 
 const T: i32 = 1;
+/// A second transit, for an error confined to it.
+const T2: i32 = 2;
 const TIME_ZONE: &str = "America/Toronto";
 const D: Date = date(2027, 1, 4);
 const D1: Date = date(2027, 1, 5);
@@ -94,6 +103,95 @@ where
     panic!("not within 60 s: {what}");
 }
 
+/// An in-memory bucket that counts its puts: a put not made is an object not rewritten.
+#[derive(Debug, Default)]
+struct Counting {
+    inner: InMemory,
+    puts: AtomicUsize,
+}
+
+impl Counting {
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+}
+
+impl fmt::Display for Counting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Counting")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Counting {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
 /// The ledger, the read store and the GL, each consumer fed by hand.
 struct Env {
     /// The ledger, as its owner.
@@ -113,7 +211,7 @@ struct Env {
     /// The last `test.outbox` id handed to the GL.
     gl_fed: i64,
     gl_bucket: Arc<InMemory>,
-    recon_bucket: Arc<InMemory>,
+    recon_bucket: Arc<Counting>,
     clock: ManualClock,
     _pg: ContainerAsync<Postgres>,
     _mongo: ContainerAsync<Mongo>,
@@ -184,7 +282,7 @@ async fn start() -> Env {
         gl,
         gl_fed: 0,
         gl_bucket: Arc::new(InMemory::new()),
-        recon_bucket: Arc::new(InMemory::new()),
+        recon_bucket: Arc::new(Counting::default()),
         clock: ManualClock::default(),
         _pg: pg,
         _mongo: mongo,
@@ -202,9 +300,13 @@ impl Env {
     }
 
     async fn open(&mut self) -> i64 {
+        self.open_in(T).await
+    }
+
+    async fn open_in(&mut self, transit: i32) -> i64 {
         let cmd = OpenAccount {
             txn_id: Uuid::now_v7(),
-            transit_id: T,
+            transit_id: transit,
         };
         open::open_account(
             &mut self.client,
@@ -405,6 +507,22 @@ impl Env {
         self.db.clone()
     }
 
+    /// A read-store document of `transit` the ledger does not have: opened on and closed
+    /// through D, so ready.
+    async fn ghost(&self, id: i64, transit: i32) {
+        let mut a = AccountDoc::new(id);
+        a.progress.transit_id = Some(transit);
+        a.progress.opened_on = Some(D);
+        a.progress.closed_through = Some(D);
+        a.progress.last = 1;
+        a.positions_as_of = Some(PositionsAsOf {
+            version: 1,
+            day: Some(D.to_string()),
+            late: Some(false),
+        });
+        self.store.commit(&a, 0).await.unwrap();
+    }
+
     /// The ledger's postings of transit 1 booked on `day`: (posting_type, adjustment,
     /// value_date) → (count, sum).
     async fn ledger_lines(&self, day: Date) -> BTreeMap<(String, bool, String), (u64, Decimal)> {
@@ -503,6 +621,9 @@ async fn a_clean_day_writes_all_three_objects_with_the_ledgers_totals() {
     // opened on D+1: it has a read-store document, and is not counted on D
     env.at("2027-01-05T10:00").await;
     let next_day = env.open().await;
+    // a ready document of the transit, opened by D, that the ledger does not have
+    let ghost = 900_000_001;
+    env.ghost(ghost, T).await;
     // B's close of D held back from the read store: the first pass builds its cache and waits
     let held = env.feed_store_but(is_day_closed(b)).await;
     assert_eq!(held.len(), 1);
@@ -540,12 +661,15 @@ async fn a_clean_day_writes_all_three_objects_with_the_ledgers_totals() {
     let ledger_total: Decimal = env.ledger_lines(D).await.values().map(|v| v.1).sum();
     assert_eq!(totals, ledger_total);
     let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
-    clean_readstore(&rs);
+    assert_eq!(rs["positions"], json!([]), "{rs}");
+    assert_eq!(rs["postings"], json!([]), "{rs}");
+    assert_eq!(rs["unknown_accounts"], json!([ghost]), "{rs}");
     assert_eq!(rs["compared"], 3, "{rs}");
     assert_eq!(rs["not_comparable"], json!([]), "{rs}");
     let gl = env.object(Object::ChecksGl, D).await.unwrap();
     clean_gl(&gl);
-    // both later accounts have documents of transit 1, and neither is unknown nor counted
+    // both later accounts have documents of transit 1 opened on D+1, in the ledger: neither is
+    // unknown nor counted
     for id in [next_day, later] {
         let doc = env.store.account(id).await.unwrap().expect("a document");
         assert_eq!(doc.progress.opened_on, Some(D1));
@@ -553,6 +677,45 @@ async fn a_clean_day_writes_all_three_objects_with_the_ledgers_totals() {
     }
     // nothing more is due
     assert_eq!(pass.pass().await.unwrap(), PassOutcome::default());
+}
+
+// 1b
+#[tokio::test]
+async fn a_document_opened_by_the_day_that_the_ledger_opened_later_is_unknown() {
+    let mut env = start().await;
+    env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    let mut pass = env.pass();
+    pass.list().await.unwrap();
+    assert_eq!(pass.due_days(T).await.unwrap().due, [D]);
+    // the ledger of D is read and cached
+    assert!(matches!(
+        pass.day_end_step(T, D).await.unwrap(),
+        Step::Written(_)
+    ));
+    // then two accounts open on D+1; the store records the first as opened on D
+    env.at("2027-01-05T10:00").await;
+    let wrong = env.open().await;
+    let right = env.open().await;
+    env.feed_store().await;
+    env.mongo()
+        .collection::<Document>("accounts")
+        .update_one(
+            doc! { "_id": wrong },
+            doc! { "$set": {
+                "progress.opened_on": D.to_string(),
+                "progress.closed_through": D.to_string(),
+            } },
+        )
+        .await
+        .unwrap();
+    let ReadstoreStep::Compared(compared) = pass.readstore_step(T, D).await.unwrap() else {
+        panic!("compared")
+    };
+    // the ledger has it, opened after D: unknown on D; the other is not D's at all
+    assert_eq!(compared.check.unknown_accounts, vec![wrong]);
+    assert!(!compared.check.unknown_accounts.contains(&right));
 }
 
 // 2
@@ -691,6 +854,65 @@ async fn a_document_that_moves_before_confirmation_makes_the_object_wait() {
         "{out:?}"
     );
     clean_readstore(&env.object(Object::ChecksReadstore, D).await.unwrap());
+}
+
+// 4b
+#[tokio::test]
+async fn a_document_diverged_before_confirmation_makes_the_object_wait() {
+    let mut env = start().await;
+    let [a, ..] = env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    env.feed_gl().await;
+    env.mongo()
+        .collection::<Document>("postings")
+        .delete_one(
+            doc! { "account_id": a, "booking_date": D.to_string(), "posting_type": "deposit" },
+        )
+        .await
+        .unwrap();
+
+    let mut pass = env.pass();
+    pass.list().await.unwrap();
+    assert_eq!(pass.due_days(T).await.unwrap().due, [D]);
+    pass.day_end_step(T, D).await.unwrap();
+    let ReadstoreStep::Compared(compared) = pass.readstore_step(T, D).await.unwrap() else {
+        panic!("compared")
+    };
+    assert_eq!(compared.flagged, BTreeSet::from([a]));
+
+    // the document diverges, its rev unchanged: the finding is not confirmed
+    let accounts = env.mongo().collection::<Document>("accounts");
+    accounts
+        .update_one(
+            doc! { "_id": a },
+            doc! { "$set": { "progress.diverged": { "version": 4_i64 } } },
+        )
+        .await
+        .unwrap();
+    match pass.confirm(&compared).await.unwrap() {
+        Step::Held(h) => assert_eq!(
+            (h.cause, h.day, h.accounts),
+            (Cause::ReadstorePending, D, vec![a])
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.object(Object::ChecksReadstore, D).await, None);
+
+    // no longer diverged: the lost posting is confirmed and written
+    accounts
+        .update_one(
+            doc! { "_id": a },
+            doc! { "$unset": { "progress.diverged": "" } },
+        )
+        .await
+        .unwrap();
+    let out = pass.pass().await.unwrap();
+    assert!(
+        written(&out).contains(&path(Object::ChecksReadstore, D)),
+        "{out:?}"
+    );
+    let rs = env.object(Object::ChecksReadstore, D).await.unwrap();
+    assert_eq!(rs["postings"].as_array().unwrap().len(), 1, "{rs}");
 }
 
 // 5
@@ -859,7 +1081,7 @@ async fn one_recon_holds_the_lock_and_stops_when_it_is_lost() {
 }
 
 /// `recon::run` until the day's three objects are written, then stopped.
-async fn run_until(config: RunConfig, bucket: Arc<InMemory>, day: Date) {
+async fn run_until(config: RunConfig, bucket: Arc<Counting>, day: Date) {
     let (stop, stopped) = watch::channel(false);
     let task = tokio::spawn(recon::run(config, stopped));
     eventually("the day's three objects", || async {
@@ -888,6 +1110,7 @@ async fn a_restart_rewrites_nothing() {
     run_until(env.run_config(), env.recon_bucket.clone(), D).await;
     let first = env.objects().await;
     assert_eq!(first.keys().cloned().collect::<BTreeSet<_>>(), all_three(D));
+    assert_eq!(env.recon_bucket.puts(), 3);
 
     // the next day, after a restart: the ledger is read again, day D is not written again
     env.at("2027-01-06T00:10").await;
@@ -897,6 +1120,8 @@ async fn a_restart_rewrites_nothing() {
     run_until(env.run_config(), env.recon_bucket.clone(), D1).await;
     let second = env.objects().await;
     assert_eq!(second.len(), 6);
+    // three puts for D+1, none for D: not even a put that the bucket refuses
+    assert_eq!(env.recon_bucket.puts(), 6);
     for (k, v) in &first {
         assert_eq!(&second[k], v, "{k}");
     }
@@ -911,9 +1136,11 @@ async fn a_restart_rewrites_nothing() {
         .collect();
     assert!(store.write_once(&replay).await.unwrap().is_empty());
     assert_eq!(env.objects().await, second);
-    // and a fresh pass finds nothing to do
+    // and a fresh pass finds nothing to do, and puts nothing
+    let puts = env.recon_bucket.puts();
     let out = env.pass().pass().await.unwrap();
     assert!(out.written.is_empty(), "{out:?}");
+    assert_eq!(env.recon_bucket.puts(), puts);
 }
 
 // 10
@@ -952,4 +1179,133 @@ async fn a_rules_file_missing_a_kept_type_refuses_the_start() {
         Err(ReconError::Config(m)) => assert!(m.contains("fee"), "{m}"),
         other => panic!("{other:?}"),
     }
+}
+
+// 11
+#[tokio::test]
+async fn a_pass_works_on_one_due_day_per_transit_oldest_first() {
+    let mut env = start().await;
+    let ids = env.day_d(AMOUNTS, &v2()).await;
+    env.at("2027-01-06T00:10").await;
+    env.sweep(&v2(), &ids).await;
+    env.feed_store().await;
+    let gl_days: BTreeSet<(i32, Date)> = env.feed_gl().await.into_iter().collect();
+    assert_eq!(gl_days, BTreeSet::from([(T, D), (T, D1)]));
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), all_three(D));
+    assert!(out.held.is_empty(), "{out:?}");
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), all_three(D1));
+    assert_eq!(pass.pass().await.unwrap(), PassOutcome::default());
+}
+
+// 12
+#[tokio::test]
+async fn an_error_in_one_transit_holds_only_that_transit() {
+    let mut env = start().await;
+    open::create_transit(&env.client, T2, TIME_ZONE)
+        .await
+        .unwrap();
+    env.at("2027-01-04T10:00").await;
+    let other = env.open_in(T2).await;
+    env.post(other, Kind::Deposit, dec!(50), D).await;
+    env.day_d(AMOUNTS, &v2()).await;
+    env.sweep(&v2(), &[other]).await;
+    env.feed_store().await;
+    let gl_days = env.feed_gl().await;
+    assert!(
+        gl_days.contains(&(T, D)) && gl_days.contains(&(T2, D)),
+        "{gl_days:?}"
+    );
+    // a document of the second transit recon cannot read
+    let accounts = env.mongo().collection::<Document>("accounts");
+    accounts
+        .insert_one(doc! {
+            "_id": 900_000_002_i64,
+            "rev": 1_i64,
+            "progress": { "transit_id": T2, "opened_on": D.to_string() },
+            "positions": { "balance": "not a decimal" },
+        })
+        .await
+        .unwrap();
+
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    let mut expect = all_three(D);
+    expect.insert(Object::DayEnd.path(T2, D));
+    expect.insert(Object::ChecksGl.path(T2, D));
+    assert_eq!(written(&out), expect);
+    let errors = held_by(&out, Cause::Error);
+    assert_eq!(errors.len(), 1, "{out:?}");
+    assert_eq!((errors[0].transit, errors[0].day), (T2, D));
+    assert!(errors[0].detail.is_some());
+    assert_eq!(out.held.len(), 1, "{out:?}");
+
+    // the document is fixed: the next pass finishes the second transit's day
+    accounts
+        .delete_one(doc! { "_id": 900_000_002_i64 })
+        .await
+        .unwrap();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([Object::ChecksReadstore.path(T2, D)])
+    );
+    assert!(out.held.is_empty(), "{out:?}");
+}
+
+// 13
+#[tokio::test]
+async fn a_gl_day_recon_cannot_read_holds_only_its_check() {
+    let mut env = start().await;
+    env.day_d(AMOUNTS, &v2()).await;
+    env.feed_store().await;
+    assert_eq!(env.feed_gl().await, [(T, D)]);
+    let manifest = Path::from(format!(
+        "{}/{}",
+        gl::files::prefix(T, D),
+        gl::files::MANIFEST
+    ));
+    let good = env
+        .gl_bucket
+        .get(&manifest)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    env.gl_bucket
+        .put(&manifest, PutPayload::from("not a manifest"))
+        .await
+        .unwrap();
+
+    let mut pass = env.pass();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(
+        written(&out),
+        BTreeSet::from([path(Object::DayEnd, D), path(Object::ChecksReadstore, D)])
+    );
+    assert_eq!(out.held.len(), 1, "{out:?}");
+    assert_eq!(
+        (out.held[0].transit, out.held[0].day, out.held[0].cause),
+        (T, D, Cause::Error)
+    );
+    assert!(
+        out.held[0]
+            .detail
+            .as_deref()
+            .is_some_and(|m| m.contains("GL manifest")),
+        "{out:?}"
+    );
+    assert_eq!(env.object(Object::ChecksGl, D).await, None);
+
+    // the GL's manifest is put back: the next pass writes the check
+    env.gl_bucket
+        .put(&manifest, PutPayload::from(good))
+        .await
+        .unwrap();
+    let out = pass.pass().await.unwrap();
+    assert_eq!(written(&out), BTreeSet::from([path(Object::ChecksGl, D)]));
+    clean_gl(&env.object(Object::ChecksGl, D).await.unwrap());
 }

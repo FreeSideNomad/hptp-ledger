@@ -2,16 +2,22 @@
 //! one at a time: `due_days`, `day_end_step`, `gl_step`, `readstore_step` and `confirm`. Also
 //! the `check` command's one-day run, which reads and compares the same way and writes nothing.
 //!
+//! A pass works on at most one day per transit: its oldest due day. A backlog (a first start
+//! with `GL_FIRST_DAY` far back, a restart after an outage) is caught up one day per transit per
+//! pass, so the memory a pass holds is bounded by one day of each transit.
+//!
 //! What a pass holds in memory, all lost on restart: the settle and overdue timers (in process
 //! time, from an [`Elapsed`] clock), each transit's first opening, the objects already written,
-//! and per (transit, day) the ledger's chunks and the read store's documents while the day is
-//! the oldest one missing a check.
+//! and per transit the ledger's chunks and the read store's documents of the day it works on,
+//! while that day lacks an object.
 //!
-//! An error is confined to its transit: an unknown product or shape, a read-store document or a
-//! GL file recon cannot read, or a failed read stops that transit's work for the pass. It is
-//! logged and held under the cause `error`, so the overdue log names it; the other transits go
-//! on. A reader whose connection is gone is connected again on the next pass. Only the lock's
-//! loss ends the pass with an error.
+//! An error is confined to its transit: an unknown product or shape, a read-store document
+//! recon cannot read, or a failed read stops that transit's work for the pass. It is logged and
+//! held under the cause `error`, so the overdue log names it; the holds found before it are
+//! kept, and the other transits go on. A GL error holds only `checks-gl`: the day's `day-end`
+//! and `checks-readstore` go on. A reader whose connection is gone is connected again on the
+//! next pass. Only the lock's loss ends the pass with an error. No error writes an object or
+//! leaves state the next pass cannot start from.
 use crate::compare::{
     self, ReadstoreInputs, ReadstoreOutcome, gl_check, position_candidates, readstore_check,
 };
@@ -349,6 +355,21 @@ fn only(ledger: &LedgerChunk, account: i64) -> LedgerChunk {
     }
 }
 
+/// `RECON_CHUNK` as a slice length.
+fn chunk_len(chunk: i64) -> usize {
+    usize::try_from(chunk).unwrap_or(usize::MAX).max(1)
+}
+
+/// The unknown accounts among `candidates` (documents opened by `day` that are not among the
+/// transit's ledger accounts read): those the ledger does not have (`have`: id → its opening),
+/// or opened after `day`.
+fn unknown_accounts(day: Date, candidates: Vec<i64>, have: &BTreeMap<i64, Date>) -> Vec<i64> {
+    candidates
+        .into_iter()
+        .filter(|id| have.get(id).is_none_or(|opened| *opened > day))
+        .collect()
+}
+
 /// A transit's due days, and what holds its next one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DueDays {
@@ -414,7 +435,13 @@ pub struct DayCheck {
 }
 
 impl DayCheck {
-    /// Both stores compared, with no finding.
+    /// Something the day waits for: a counted account whose read-store document is not ready
+    /// (or did not confirm), or the GL not having written the day yet.
+    pub fn pending(&self) -> bool {
+        !self.readstore_pending.is_empty() || self.gl.is_none()
+    }
+
+    /// Both stores compared, with no finding, and nothing pending.
     pub fn clean(&self) -> bool {
         let rs = self.readstore.as_ref().is_some_and(|c| {
             c.positions.is_empty() && c.postings.is_empty() && c.unknown_accounts.is_empty()
@@ -426,7 +453,7 @@ impl DayCheck {
                 && c.damaged.is_empty()
                 && !c.rules_mismatch
         });
-        rs && gl && self.readstore_pending.is_empty()
+        rs && gl && !self.pending()
     }
 }
 
@@ -563,19 +590,6 @@ impl Pass {
         Ok(())
     }
 
-    /// The oldest day of `transit` in `missing` that lacks `object`.
-    fn oldest_missing(
-        &self,
-        transit: i32,
-        missing: &[(Date, Vec<Object>)],
-        o: Object,
-    ) -> Option<Date> {
-        missing
-            .iter()
-            .map(|(d, _)| *d)
-            .find(|d| !self.known.contains(&(transit, *d, o)))
-    }
-
     /// The due days of `transit`: closed in the ledger, from `GL_FIRST_DAY` and the transit's
     /// first opening, with an object missing, settled. Also what holds the next day in the
     /// ledger.
@@ -684,9 +698,7 @@ impl Pass {
         &mut self,
         ids_with_x: &[(i64, Date)],
     ) -> Result<BTreeMap<i64, LedgerAccount>, ReconError> {
-        let limit = usize::try_from(self.settings.chunk)
-            .unwrap_or(usize::MAX)
-            .max(1);
+        let limit = chunk_len(self.settings.chunk);
         let ledger = self.readers.ledger().await?;
         let mut out = BTreeMap::new();
         for part in ids_with_x.chunks(limit) {
@@ -706,7 +718,11 @@ impl Pass {
     ) -> Result<String, ReconError> {
         self.check_lock().await?;
         let text = String::from_utf8(bytes).expect("an object is JSON text");
-        self.store.write_once(&[(path.clone(), text)]).await?;
+        for p in self.store.write_once(&[(path.clone(), text)]).await? {
+            // not a verdict recon can repair: the object stays as written, and is known
+            tracing::error!(transit_id = key.0, day = %key.1, path = %p,
+                "an object recon would write is already there with other bytes");
+        }
         self.known.insert(key);
         Ok(path)
     }
@@ -801,8 +817,12 @@ impl Pass {
                 c.store = Some(docs);
             }
             (None, Some(docs)) if !c.pending.is_empty() => {
+                // read in full before the cache changes: a failed read leaves it as it was
                 let ids: Vec<i64> = c.pending.iter().copied().collect();
-                let fresh = timed("readstore", store.accounts(&ids)).await?;
+                let mut fresh = Vec::new();
+                for part in ids.chunks(chunk_len(limit)) {
+                    fresh.extend(timed("readstore", store.accounts(part)).await?);
+                }
                 for id in &ids {
                     docs.remove(id);
                 }
@@ -855,22 +875,18 @@ impl Pass {
             Vec::new()
         } else {
             let l = self.readers.ledger().await?;
-            let have: BTreeSet<i64> = timed("ledger", l.exists(&candidates))
-                .await?
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            candidates
-                .into_iter()
-                .filter(|id| !have.contains(id))
-                .collect()
+            let mut have = BTreeMap::new();
+            for part in candidates.chunks(chunk_len(limit)) {
+                have.extend(timed("ledger", l.exists(part)).await?);
+            }
+            unknown_accounts(day, candidates, &have)
         };
 
         let wanted = position_candidates(day, &counted, docs);
         let mut positions = self.read_positions(&wanted).await?;
         let store = self.readers.store().await?;
         let store_postings = match account {
-            Some(id) => timed("readstore", store.account_postings(id, day)).await?,
+            Some(id) => timed("readstore", store.account_postings(transit, id, day)).await?,
             None => timed("readstore", store.day_postings(transit, day)).await?,
         };
         let mut rereads = 0;
@@ -949,7 +965,8 @@ impl Pass {
         let store = self.readers.store().await?;
         for id in &c.flagged {
             let a = timed("readstore", store.accounts(&[*id])).await?.pop();
-            let postings = timed("readstore", store.account_postings(*id, c.day)).await?;
+            let postings =
+                timed("readstore", store.account_postings(c.transit, *id, c.day)).await?;
             let b = timed("readstore", store.accounts(&[*id])).await?.pop();
             let held = match (a, b, c.docs.get(id)) {
                 (Some(a), Some(b), Some(compared))
@@ -1044,7 +1061,8 @@ impl Pass {
         }
     }
 
-    /// One transit's work for the pass; on an error, the day it was working on (if any).
+    /// One transit's work for the pass, on its oldest due day only; on an error, the day it
+    /// was working on (if any). The holds found before an error are kept.
     async fn transit(
         &mut self,
         transit: i32,
@@ -1052,47 +1070,65 @@ impl Pass {
         pending: &mut [usize; 3],
     ) -> Result<(), (Option<Date>, ReconError)> {
         let due = self.due_days(transit).await.map_err(|e| (None, e))?;
-        for (_, lacking) in &due.missing {
-            for o in lacking {
-                pending[object_index(*o)] += 1;
-            }
+        for (o, n) in pending.iter_mut().zip(days_pending(&due)) {
+            *o += n;
         }
         let mut held: Vec<Held> = due.held.iter().cloned().collect();
-        for d in &due.due {
-            let d = *d;
-            let at = |e| (Some(d), e);
-            if let Step::Written(p) = self.day_end_step(transit, d).await.map_err(at)? {
-                out.written.push(p);
-            }
-            if self.oldest_missing(transit, &due.missing, Object::ChecksGl) == Some(d) {
-                match self.gl_step(transit, d).await.map_err(at)? {
-                    Step::Written(p) => out.written.push(p),
-                    Step::Held(h) => held.push(h),
-                    Step::Skipped => {}
-                }
-            }
-            if self.oldest_missing(transit, &due.missing, Object::ChecksReadstore) == Some(d) {
-                match self.readstore_step(transit, d).await.map_err(at)? {
-                    ReadstoreStep::Pending(ids) => {
-                        held.push(Held::of(transit, d, Cause::ReadstorePending, ids))
-                    }
-                    ReadstoreStep::Compared(c) => match self.confirm(&c).await.map_err(at)? {
-                        Step::Written(p) => out.written.push(p),
-                        Step::Held(h) => held.push(h),
-                        Step::Skipped => {}
-                    },
-                    ReadstoreStep::Skipped => {}
-                }
+        let day = due.due.first().copied();
+        let r = match day {
+            Some(d) => self
+                .day(transit, d, out, &mut held)
+                .await
+                .map_err(|e| (Some(d), e)),
+            None => Ok(()),
+        };
+        // the cache keeps only the day worked on, while it lacks an object
+        let keep = day.filter(|d| {
+            Object::ALL
+                .iter()
+                .any(|o| !self.known.contains(&(transit, *d, *o)))
+        });
+        keep_only(&mut self.cache, transit, keep);
+        out.held.extend(held);
+        r
+    }
+
+    /// The steps of (transit, day): `day-end.json`, `checks-gl.json` and
+    /// `checks-readstore.json`, each if missing. A GL error holds only `checks-gl`.
+    async fn day(
+        &mut self,
+        transit: i32,
+        d: Date,
+        out: &mut PassOutcome,
+        held: &mut Vec<Held>,
+    ) -> Result<(), ReconError> {
+        if let Step::Written(p) = self.day_end_step(transit, d).await? {
+            out.written.push(p);
+        }
+        match self.gl_step(transit, d).await {
+            Ok(Step::Written(p)) => out.written.push(p),
+            Ok(Step::Held(h)) => held.push(h),
+            Ok(Step::Skipped) => {}
+            Err(e @ ReconError::LockLost(_)) => return Err(e),
+            Err(e) => {
+                tracing::error!(transit_id = transit, day = %d, "checks-gl held by an error: {e}");
+                held.push(Held {
+                    detail: Some(e.to_string()),
+                    ..Held::of(transit, d, Cause::Error, Vec::new())
+                });
             }
         }
-        // the cache keeps only the oldest day missing each check
-        let keep = [
-            self.oldest_missing(transit, &due.missing, Object::ChecksGl),
-            self.oldest_missing(transit, &due.missing, Object::ChecksReadstore),
-        ];
-        self.cache
-            .retain(|(t, d), _| *t != transit || keep.contains(&Some(*d)));
-        out.held.extend(held);
+        match self.readstore_step(transit, d).await? {
+            ReadstoreStep::Pending(ids) => {
+                held.push(Held::of(transit, d, Cause::ReadstorePending, ids))
+            }
+            ReadstoreStep::Compared(c) => match self.confirm(&c).await? {
+                Step::Written(p) => out.written.push(p),
+                Step::Held(h) => held.push(h),
+                Step::Skipped => {}
+            },
+            ReadstoreStep::Skipped => {}
+        }
         Ok(())
     }
 
@@ -1241,6 +1277,23 @@ impl Pass {
             gl,
         })
     }
+}
+
+/// Per object, in [`Object::ALL`]'s order, the due days that lack it: settled days only, not
+/// those still inside the settle time.
+fn days_pending(due: &DueDays) -> [usize; 3] {
+    let mut n = [0; 3];
+    for (_, lacking) in due.missing.iter().filter(|(d, _)| due.due.contains(d)) {
+        for o in lacking {
+            n[object_index(*o)] += 1;
+        }
+    }
+    n
+}
+
+/// Keep in `cache` only `keep` of `transit`'s days (none if `None`); other transits' days stay.
+fn keep_only(cache: &mut HashMap<(i32, Date), DayCache>, transit: i32, keep: Option<Date>) {
+    cache.retain(|(t, d), _| *t != transit || Some(*d) == keep);
 }
 
 fn object_index(o: Object) -> usize {
@@ -1514,6 +1567,94 @@ mod tests {
         // released, then held again: the timer starts again
         assert_eq!(t.overdue(&held[1..], clock.elapsed(), after).0.len(), 1);
         assert_eq!(t.overdue(&held, clock.elapsed(), after).0.len(), 1);
+    }
+
+    #[test]
+    fn the_cache_keeps_only_the_day_a_transit_works_on() {
+        let days = ["2027-01-04", "2027-01-05", "2027-01-06"].map(d);
+        let mut cache: HashMap<(i32, Date), DayCache> = HashMap::new();
+        for day in days {
+            cache.insert((1, day), DayCache::default());
+            cache.insert((2, day), DayCache::default());
+        }
+        keep_only(&mut cache, 1, Some(days[1]));
+        let mut left: Vec<(i32, Date)> = cache.keys().copied().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [(1, days[1]), (2, days[0]), (2, days[1]), (2, days[2])]
+        );
+        // the day's objects are written: nothing of the transit is kept
+        keep_only(&mut cache, 2, None);
+        assert_eq!(cache.keys().copied().collect::<Vec<_>>(), [(1, days[1])]);
+    }
+
+    #[test]
+    fn days_pending_counts_due_days_not_those_still_settling() {
+        let (d4, d5, d6) = (d("2027-01-04"), d("2027-01-05"), d("2027-01-06"));
+        let due = DueDays {
+            through: Some(d6),
+            missing: vec![
+                (d4, vec![Object::ChecksGl]),
+                (d5, Object::ALL.to_vec()),
+                (d6, Object::ALL.to_vec()),
+            ],
+            due: vec![d4, d5],
+            held: None,
+        };
+        // in Object::ALL's order: day-end, checks-readstore, checks-gl
+        assert_eq!(days_pending(&due), [1, 1, 2]);
+        assert_eq!(days_pending(&DueDays::default()), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_document_the_ledger_has_not_opened_by_the_day_is_unknown() {
+        let day = d("2027-01-04");
+        let have = BTreeMap::from([(2, d("2027-01-04")), (3, d("2027-01-05"))]);
+        // 1 the ledger does not have, 3 it opened after the day: both unknown; 2 is known
+        assert_eq!(unknown_accounts(day, vec![1, 2, 3], &have), [1, 3]);
+        assert!(unknown_accounts(day, vec![], &have).is_empty());
+    }
+
+    #[test]
+    fn a_day_the_gl_has_not_written_is_pending_not_clean() {
+        let day = d("2027-01-04");
+        let readstore = ReadstoreCheck {
+            source: "readstore".into(),
+            transit_id: 1,
+            day,
+            compared: 1,
+            not_comparable: vec![],
+            positions: vec![],
+            postings: vec![],
+            unknown_accounts: vec![],
+        };
+        let gl = GlCheck {
+            source: "gl".into(),
+            transit_id: 1,
+            day,
+            rules: "r".into(),
+            differences: vec![],
+            missing_accounts: vec![],
+            unknown_accounts: vec![],
+            rules_mismatch: false,
+            damaged: vec![],
+        };
+        let mut c = DayCheck {
+            transit_id: 1,
+            day,
+            account: None,
+            day_end: compare::day_end(1, day, 1, &[]),
+            readstore: Some(readstore),
+            readstore_pending: vec![],
+            gl: Some(gl),
+        };
+        assert!(c.clean() && !c.pending());
+        c.gl = None;
+        assert!(c.pending() && !c.clean());
+        c.readstore = None;
+        c.readstore_pending = vec![7];
+        assert!(c.pending() && !c.clean());
     }
 
     #[test]

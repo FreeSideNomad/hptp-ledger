@@ -219,13 +219,19 @@ impl StoreReader {
             .await
     }
 
-    /// The account's postings booked on `day` (index `account_booked`).
+    /// The account's postings of the transit booked on `day` (index `account_booked`). A
+    /// posting stored under another transit is not the transit's, as in [`Self::day_postings`].
     pub async fn account_postings(
         &self,
+        transit: i32,
         account: i64,
         day: Date,
     ) -> Result<StorePostings, ReconError> {
-        self.summed(doc! { "account_id": account, "booking_date": day.to_string() })
-            .await
+        self.summed(doc! {
+            "account_id": account,
+            "booking_date": day.to_string(),
+            "transit_id": transit,
+        })
+        .await
     }
 }

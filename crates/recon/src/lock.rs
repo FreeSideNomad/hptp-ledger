@@ -45,21 +45,51 @@ pub async fn acquire(url: &str) -> Result<Lock, ReconError> {
     }
 }
 
+/// How long the lock's check waits for its answer: a half-open socket would otherwise hold a
+/// pass for the OS's TCP retransmission time.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Lock {
-    /// Whether the lock's session is still alive (`SELECT 1`); `LockLost` if not. Run before
-    /// each write.
+    /// Whether the lock's session is still alive (`SELECT 1`, answered within
+    /// [`CHECK_TIMEOUT`]); `LockLost` if not. Run before each write.
     pub async fn check(&self) -> Result<(), ReconError> {
-        self.client
-            .simple_query("SELECT 1")
-            .await
-            .map(|_| ())
-            .map_err(|e| ReconError::LockLost(e.to_string()))
+        answered(CHECK_TIMEOUT, self.client.simple_query("SELECT 1")).await
+    }
+}
+
+/// `query`'s result within `limit`: an error or no answer in time is `LockLost`.
+async fn answered<T, E: std::fmt::Display>(
+    limit: Duration,
+    query: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<(), ReconError> {
+    match tokio::time::timeout(limit, query).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(ReconError::LockLost(e.to_string())),
+        Err(_) => Err(ReconError::LockLost(format!(
+            "the lock's session did not answer within {limit:?}"
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_check_with_no_answer_in_time_is_a_lost_lock() {
+        let limit = Duration::from_millis(20);
+        let silent = std::future::pending::<Result<(), String>>();
+        assert!(matches!(
+            answered(limit, silent).await,
+            Err(ReconError::LockLost(m)) if m.contains("did not answer")
+        ));
+        let failed = async { Err::<(), _>("connection closed") };
+        assert_eq!(
+            answered(limit, failed).await,
+            Err(ReconError::LockLost("connection closed".into()))
+        );
+        assert_eq!(answered(limit, async { Ok::<_, String>(()) }).await, Ok(()));
+    }
 
     #[test]
     fn the_lock_is_not_the_ledgers_migration_lock() {
