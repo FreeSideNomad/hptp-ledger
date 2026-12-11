@@ -50,6 +50,20 @@ make down        # docker compose --profile load down -v
 
 `make preflight`, `smoke` and `soak` run `hptp-load` from the image, in a one-off container of the `load` service (`docker compose --profile load run --rm --no-deps -T --entrypoint hptp-load load ...`). With `HOST_LOAD=1` they, and the control API of `make up`, run `hptp-load` on the host instead (built with cargo; the stack's 127.0.0.1 ports).
 
+**The staircase (plan 13).** `harness/profiles/staircase.toml` is the UI's default profile. It has 10,000 accounts and one history day, followed by the stair day. The stair day offers rising, open-loop rates: 500 to 4,000 TPS in 8 steps of 30 s each, after a 10 s warm-up. Commands are spread round-robin over the accounts, and each command's latency counts from its due time.
+
+For each step, `results.json`'s `staircase` records:
+- the offered rate;
+- the decided/s and published/s medians;
+- the answer latency (p50, p90, p99);
+- rejects and errors;
+- the late shares, by cause;
+- the CPU probe.
+
+It also records the knee, `max_sustained_per_s` and `assessed_steps`. The run also records `ledger_rows_start`, the ledger's rows when the stair begins.
+
+Start a run from the UI, or `POST /runs` with `overrides.shape = {"staircase": {...}}` and `overrides.history_per_account`. A staircase needs `faults = "none"`, at least 200 commands a step, at most 3,000,000 commands a day, and at most 10,000 stair commands per account.
+
 Always stop the stack with `make down`: a plain `docker compose down` (no `--profile load`) leaves `load` running. `make preflight`, `smoke` and `soak` refuse to start unless the stack is up (`make up` first).
 
 Each run records, in `results.json`'s `commits`, the image's commit (`image`: `HPTP_IMAGE_COMMIT`, baked in from the build argument `GIT_SHA`, which CI sets to the commit and `make up`/`make build` to the clone's HEAD), the clone's (`clone`: `HPTP_CLONE_COMMIT`, passed by make and `scripts/run-local.sh`) and the `api` container's image ID (`ledger_image_id`; the four ledger roles run the one image). When the image and the clone differ, the run says so at its start and in `results.json`'s `notes`; it is not failed.
