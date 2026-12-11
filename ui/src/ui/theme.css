@@ -174,3 +174,14 @@ a { color: var(--cyan); }
 .report .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; font-family: var(--font-mono); font-size: 12px; margin: 12px 0; }
 .report .facts dt { color: var(--text-muted); }
 .report .facts dd { margin: 0; }
+.dependency-charts { display: flex; flex-wrap: wrap; gap: 16px; }
+.xy-chart { flex: 1 1 420px; margin: 0; min-width: 0; }
+.xy-chart svg { width: 100%; height: auto; display: block; }
+.xy-chart .xy-empty { padding: 40px 0; text-align: center; }
+.xy-chart .legend-row { display: flex; gap: 14px; font-size: 11px; }
+.step-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 11px; margin-top: 12px; }
+.step-table th, .step-table td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--line); }
+.step-table th:last-child, .step-table td:last-child { text-align: left; }
+.step-table tr.knee td { color: var(--text-amber); background: #2a2000; }
+.step-table tr.tail td { color: var(--text-muted); }
+.stair-card { margin-bottom: 16px; }

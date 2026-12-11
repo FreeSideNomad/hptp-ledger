@@ -3,6 +3,8 @@ import { useRun } from "../../store/run";
 import { harness, type Harness } from "../../api/harness";
 import { isEnded, type Criterion, type RunState } from "../../api/types";
 import { RunReport } from "../picker/RunReport";
+import { DependencyCharts } from "../stair/DependencyCharts";
+import { StepTable } from "../stair/StepTable";
 import { Diagram } from "./Diagram";
 import { Findings } from "./Findings";
 import { Kpis } from "./Kpis";
@@ -67,6 +69,7 @@ export function Header({ api = harness }: { api?: Pick<Harness, "stop"> }) {
 export function LiveRun({ panel, api }: { panel?: ReactNode; api?: Pick<Harness, "stop"> }) {
   const runId = useRun((s) => s.runId);
   const ended = useRun((s) => s.status !== null && isEnded(s.status.state));
+  const stair = useRun((s) => s.snapshots.at(-1)?.staircase ?? null);
   if (runId !== null && ended) {
     return (
       <>
@@ -85,6 +88,12 @@ export function LiveRun({ panel, api }: { panel?: ReactNode; api?: Pick<Harness,
       <div className="live-body">
         <div className="panel-slot" data-slot="control-panel">{panel}</div>
         <main className="live-main">
+          {stair && (
+            <section className="card stair-card" aria-label="Staircase">
+              <DependencyCharts runs={[{ id: runId ?? "live", label: "this run", color: "#00e5ff", stair, live: true }]} />
+              <StepTable stair={stair} />
+            </section>
+          )}
           <Diagram />
           <div className="cards">
             <RecentChart />
