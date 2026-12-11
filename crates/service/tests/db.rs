@@ -115,14 +115,18 @@ async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
         ids.push(id);
     }
     let url = pg.url.clone();
-    let cases = [("worker", ids[0]), ("sweep", ids[1]), ("operator", ids[2])];
+    let cases = [
+        ("batch_worker", ids[0]),
+        ("sweep", ids[1]),
+        ("operator", ids[2]),
+    ];
     let runs: Vec<_> = cases
         .into_iter()
         .map(|(role, id)| {
             let url = url.clone();
             tokio::spawn(async move {
                 let c = match role {
-                    "worker" => db::batch_worker(&url, 1).await.unwrap(),
+                    "batch_worker" => db::batch_worker(&url, 1).await.unwrap(),
                     "sweep" => db::sweep(&url).await.unwrap(),
                     _ => db::operator(&url).await.unwrap(),
                 };
@@ -131,7 +135,7 @@ async fn an_idle_in_transaction_session_is_ended_and_its_lock_released() {
                     .await
                     .unwrap();
                 let name = match role {
-                    "worker" => db::batch_worker_name(1),
+                    "batch_worker" => db::batch_worker_name(1),
                     "sweep" => db::SWEEP_NAME.to_string(),
                     _ => db::OPERATOR_NAME.to_string(),
                 };

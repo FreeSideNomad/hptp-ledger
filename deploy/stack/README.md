@@ -165,6 +165,12 @@ Report from each run's `results.json` and Prometheus:
 
 The default is to be the fastest setting that keeps online p99 within 20% of online alone; until the mixed intake exists, the batch-alone runs give the candidates.
 
+## Parked and stalled partitions
+
+A partition whose passes keep ending abnormally (`BATCH_MAX_FAILED_PASSES` in a row) is parked: its message waits in reliable-command's TSQ, no line is failed, and its batch stays `queued`. `hptp_batch_partitions_parked` above 0 is the alert. `GET /batches/{batch_id}` lists them in `parked` (partition numbers, ascending; `parked_partitions` is their count); the operator fixes the cause and resumes each one with `POST /batches/{batch_id}/partitions/{p}/resume` on the operator listener (with the operator token). A resume that answers `503` found the partition's lease held for 15 s: try again.
+
+`hptp_batch_partition_stalled_seconds` rising while `hptp_batch_partitions_parked` is 0 means a partition is open but no pass moves it. The usual cause is a resume cut short after it reopened the partition and before it released the TSQ entry: re-run the resume (it answers `resumed` once the entry is retried). Otherwise read the batch workers' logs.
+
 ## As built
 
 **Plan 11, Task 7 step 1: smoke on the split roles (2026-12-09).** The image was built from f9070e3. In it, `migrate`, `topics` and `init` exited 0, and `api`, `worker` and `sweep` were healthy. Both runs used `workers` 4 and `worker_containers` 1, and both passed: correctness and liveness passed, performance is not set yet. Each sent 9891 commands, accepted 9878 and published 9832, with 0 findings and no failed checks.

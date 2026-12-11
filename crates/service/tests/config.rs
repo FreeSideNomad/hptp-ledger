@@ -221,8 +221,9 @@ fn the_lease_keeps_the_statement_timeout_below_the_visibility() {
 fn the_settings_of_another_role_are_ignored() {
     BatchWorkerConfig::from_env(env(&[("COMMAND_ADDR", "garbage")])).unwrap();
     BatchWorkerConfig::from_env(env(&[("SWEEP_INTERVAL_SECS", "garbage")])).unwrap();
-    SweepConfig::from_env(env(&[("WORKERS", "garbage")])).unwrap();
-    ApiConfig::from_env(env(&[("WORKERS", "garbage"), ("HEALTH_ADDR", "x")])).unwrap();
+    // the sweep reads the batch settings (for retention), so it takes the api's pool size
+    SweepConfig::from_env(env(&[("API_DB_CONNECTIONS", "garbage")])).unwrap();
+    ApiConfig::from_env(env(&[("BATCH_WORKERS", "garbage"), ("HEALTH_ADDR", "x")])).unwrap();
     MigrateConfig::from_env(env(&[("CLOCK", "lunar"), ("PRODUCT_PATH", "")])).unwrap();
 }
 

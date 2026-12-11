@@ -144,24 +144,23 @@ async fn show(c: &tokio_postgres::Client, what: &str) -> String {
         .get(0)
 }
 
-/// Every connection a batch worker opens (its pass's, and the one that counts a failed pass)
-/// comes from `service::batch`'s connector, which applies the worker session; the upload and
-/// read connections carry the api's statement timeout.
+/// The connectors' session settings: a connection from `service::batch::connect_worker` (the
+/// connector the batch-worker role hands its workers, for each pass and for counting a failed
+/// pass) carries the worker session (timeouts, keepalive, its name); one from the api's upload
+/// and read connectors carries the api's statement timeout, and a read connection its name.
+/// That each worker connection comes from this connector is the role's wiring, not tested here.
 #[tokio::test]
 async fn the_batch_connections_carry_their_session_settings() {
     let db = support::start().await;
-    let connect = service::batch::connect_worker(&db.url);
-    for _ in 0..2 {
-        let c = connect(3).await.unwrap();
-        assert_eq!(show(&c, "statement_timeout").await, "20s");
-        assert_eq!(show(&c, "idle_in_transaction_session_timeout").await, "20s");
-        assert_eq!(show(&c, "idle_session_timeout").await, "1min");
-        assert_eq!(show(&c, "tcp_user_timeout").await, "30000");
-        assert_eq!(
-            show(&c, "application_name").await,
-            service::db::batch_worker_name(3)
-        );
-    }
+    let c = service::batch::connect_worker(&db.url)(3).await.unwrap();
+    assert_eq!(show(&c, "statement_timeout").await, "20s");
+    assert_eq!(show(&c, "idle_in_transaction_session_timeout").await, "20s");
+    assert_eq!(show(&c, "idle_session_timeout").await, "1min");
+    assert_eq!(show(&c, "tcp_user_timeout").await, "30000");
+    assert_eq!(
+        show(&c, "application_name").await,
+        service::db::batch_worker_name(3)
+    );
     for connect in [
         service::app::upload_connect(&db.url, 7),
         service::app::read_connect(&db.url, 7),

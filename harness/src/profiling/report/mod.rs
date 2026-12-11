@@ -139,8 +139,9 @@ pub fn same_statement(query: &str, text: &str) -> bool {
     query.split_whitespace().eq(text.split_whitespace())
 }
 
-/// The posting transaction's statements that only the workers run (`ledger::store`), by a
-/// part of their text.
+/// The posting transaction's statements that only the posting processes run (`ledger::store`),
+/// by a part of their text: the batch workers, and the api replicas on the direct path (an
+/// api-only run's postings are all the api's). The sweep's catch-up does not run them.
 pub const WORKER_ONLY_STATEMENTS: [(&str, &str); 4] = [
     ("lock_command", "pg_advisory_xact_lock(hashtextextended"),
     (
