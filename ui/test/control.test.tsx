@@ -361,6 +361,18 @@ describe("StartForm staircase (plan 13)", () => {
     await waitFor(() => expect(api.start).toHaveBeenCalled());
     expect(api.start.mock.calls[0]![2]).toEqual({ shape: { staircase: DEFAULT_PLAN }, history_per_account: 50 });
   });
+  test("no history pill picked: the profile's commands per day drive each history day, and the form says so", async () => {
+    profiles = [...profiles, stairProfile({ accounts: 1000, commands_per_day: 3, history_days: 33 })];
+    const r = await mount("staircase");
+    expect(within(r.getByRole("group", { name: "history commands per account" })).getByText("profile: 99")).toBeTruthy();
+    expect(r.getByLabelText("planned history").textContent).toBe("99.0k history commands over 33 days");
+  });
+  test("a history day over 3,000,000 commands from the profile's own commands per day disables Start", async () => {
+    profiles = [...profiles, stairProfile({ accounts: 1_000_000, commands_per_day: 5, history_days: 1 })];
+    const r = await mount("staircase");
+    expect(r.getByText(/history commands in a day is more than/)).toBeTruthy();
+    expect((r.getByRole("button", { name: /start run/i }) as HTMLButtonElement).disabled).toBe(true);
+  });
   test("no history day: the history pills are disabled and say so", async () => {
     profiles = [...profiles, stairProfile({ history_days: 0 })];
     const r = await mount("staircase");

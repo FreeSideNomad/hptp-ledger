@@ -176,7 +176,8 @@ export const CAPACITY: ReadonlyArray<{ key: CapacityKey; label: string; format: 
 /**
  * A staircase run's capacity figure, or null:
  * - max_sustained: the highest offered rate sustained;
- * - p99_at_max: the p99 of the step before the knee, the last step's when there is no knee, null when the knee is the first step;
+ * - p99_at_max: the p99 of the step before the knee, the last step's when there is no knee and every step was
+ *   assessed, null when the knee is the first step or max sustained is unknown;
  * - p50_first: the first step's p50.
  */
 export function capacityMetric(r: Results | undefined, key: CapacityKey): number | null {
@@ -185,7 +186,8 @@ export function capacityMetric(r: Results | undefined, key: CapacityKey): number
   const lat = (i: number, k: "p50" | "p99") => { const s = st.steps[i]; return s && s.latency_ms.count > 0 ? s.latency_ms[k] : null; };
   if (key === "max_sustained") return st.max_sustained_per_s;
   if (key === "p50_first") return lat(0, "p50");
-  if (!st.knee) return lat(st.steps.length - 1, "p99");
+  // no knee: the last step's p99 when every step was assessed; unknown when the search stopped early
+  if (!st.knee) return st.max_sustained_per_s === null ? null : lat(st.steps.length - 1, "p99");
   return st.knee.step === 0 ? null : lat(st.knee.step - 1, "p99");
 }
 

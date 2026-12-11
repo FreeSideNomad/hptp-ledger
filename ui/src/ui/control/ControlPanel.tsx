@@ -156,7 +156,10 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
   const stair = shape?.kind === "staircase" ? shape.plan : null;
   const accountsNow = accounts ?? prof?.accounts ?? 0;
   const historyDays = prof?.history_days ?? 0;
-  const stairBad = stair ? [...planErrors(stair, accountsNow || undefined), ...historyErrors(accountsNow, history ?? 0, historyDays)] : [];
+  // no pill picked: the harness keeps the profile's commands per day on each history day
+  const profileHistory = (prof?.commands_per_day ?? 0) * historyDays;
+  const historyNow = history ?? profileHistory;
+  const stairBad = stair ? [...planErrors(stair, accountsNow || undefined), ...historyErrors(accountsNow, historyNow, historyDays)] : [];
   // worker containers exist on the deployed stack only: not shown, and so never sent, otherwise
   const deployed = stack?.stack === "deployed";
   const pickedContainers = deployed ? containers : null;
@@ -253,9 +256,9 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
           {stair && <StairInputs plan={stair} disabled={lock} errors={planErrors(stair, accountsNow || undefined)} onChange={(plan) => setShape({ kind: "staircase", plan })} />}
           {stair && (
             <>
-              <Pills label="history commands per account" options={plain(HISTORY)} value={history} onPick={setHistory} disabled={lock || historyDays === 0} hint={historyDays === 0 ? "no history day" : "profile: 0"} />
-              {historyDays > 0 && <div className="hint" aria-label="planned history">{fmt(historyCommands(accountsNow, history ?? 0, historyDays))} history commands over {historyDays} day{historyDays === 1 ? "" : "s"}</div>}
-              {historyErrors(accountsNow, history ?? 0, historyDays).map((e) => <div key={e} className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{e}</div>)}
+              <Pills label="history commands per account" options={plain(HISTORY)} value={history} onPick={setHistory} disabled={lock || historyDays === 0} hint={historyDays === 0 ? "no history day" : `profile: ${fmt(profileHistory)}`} />
+              {historyDays > 0 && <div className="hint" aria-label="planned history">{fmt(historyCommands(accountsNow, historyNow, historyDays))} history commands over {historyDays} day{historyDays === 1 ? "" : "s"}</div>}
+              {historyErrors(accountsNow, historyNow, historyDays).map((e) => <div key={e} className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{e}</div>)}
             </>
           )}
           {!stair && <Pills label="commands per account per day" options={plain(COMMANDS)} value={cmds} onPick={setCmds} disabled={lock} hint="profile" />}

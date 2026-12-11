@@ -97,6 +97,21 @@ describe("RunPicker", () => {
     await mount();
     expect(runStore.getState().runId).toBe("old-1");
   });
+  test("a run started after the followed run ended is followed; a run opened here is kept", async () => {
+    const ended = { ...status, run_id: "old-1", state: "passed" as const, ended_at: "2026-12-11T08:00:00Z" };
+    runStore.getState().follow("old-1");
+    runStore.getState().ended(ended);
+    await mount();
+    await waitFor(() => expect(runStore.getState().runId).toBe("live-b"));
+    // opened from Recent: stays, though live-b started after it ended
+    cleanup();
+    const r = render(<RunPicker runs={mkRuns()} run={runStore} history={historyStore} pollMs={60_000} form={<div />} />);
+    await waitFor(() => expect(within(r.getAllByRole("group", { name: "recent" }).at(-1)!).getAllByLabelText(/^run /).length).toBe(2));
+    fireEvent.click(within(within(r.getAllByRole("group", { name: "recent" }).at(-1)!).getByLabelText("run old-1")).getByRole("button", { name: "Open" }));
+    act(() => runStore.getState().ended(ended));
+    await new Promise((res) => setTimeout(res, 30));
+    expect(runStore.getState().runId).toBe("old-1");
+  });
   test("+ New run toggles the start form", async () => {
     const r = await mount();
     expect(r.queryByLabelText("the form")).toBeNull();

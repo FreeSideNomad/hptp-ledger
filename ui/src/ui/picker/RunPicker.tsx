@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useStore, type StoreApi } from "zustand";
 import type { RunListItem } from "../../api/types";
 import { runStore, type RunState } from "../../store/run";
@@ -31,13 +31,22 @@ export function RunPicker({ runs = runsStore, run = runStore, history = historyS
   const error = useStore(runs, (s) => s.error);
   const results = useStore(history, (s) => s.results);
   const runId = useStore(run, (s) => s.runId);
+  const endedAt = useStore(run, (s) => s.status?.ended_at ?? null);
+  // the run picked here (Attach or Open): never replaced automatically
+  const picked = useRef<string | null>(null);
+  const pick = (id: string) => { picked.current = id; run.getState().follow(id); };
   const [showForm, setShowForm] = useState(false);
 
   useEffect(() => { runs.getState().start(pollMs); return () => runs.getState().stop(); }, [runs, pollMs]);
   const live = running(list), ended = recent(list);
+  // follow the newest running run when none is followed, or when the followed one (not picked
+  // here) ended before that run started: a run started elsewhere after this one's end
+  const newest = live[0];
   useEffect(() => {
-    if (runId === null && live[0]) run.getState().follow(live[0].run_id);
-  }, [runId, live[0]?.run_id, run]);
+    if (!newest || newest.run_id === runId) return;
+    const after = endedAt !== null && Date.parse(newest.started_at) > Date.parse(endedAt);
+    if (runId === null || (after && picked.current !== runId)) run.getState().follow(newest.run_id);
+  }, [runId, endedAt, newest?.run_id, newest?.started_at, run]);
 
   const followed = (r: RunListItem) => r.run_id === runId;
   return (
@@ -54,7 +63,7 @@ export function RunPicker({ runs = runsStore, run = runStore, history = historyS
             <div key={r.run_id} className="run-row" aria-label={`run ${r.run_id}`}>
               <span style={{ color: m.color }}>{m.mark}</span> <b>{r.profile}</b> {st?.state ?? r.state}{st?.phase ? ` · ${st.phase}` : ""} · {fmtAge(r.started_at)}
               {followed(r) ? <span className="hint"> · attached</span>
-                : <button type="button" className="pill" onClick={() => run.getState().follow(r.run_id)}>Attach</button>}
+                : <button type="button" className="pill" onClick={() => pick(r.run_id)}>Attach</button>}
             </div>
           );
         })}
@@ -70,7 +79,7 @@ export function RunPicker({ runs = runsStore, run = runStore, history = historyS
               <span style={{ color: m.color }} title={r.state}>{m.mark}</span> <b>{r.profile}</b> {when(r.started_at)}
               {max != null && <span className="hint"> · max {fmt(max)}/s</span>}
               {followed(r) ? <span className="hint"> · open</span>
-                : <button type="button" className="pill" onClick={() => run.getState().follow(r.run_id)}>Open</button>}
+                : <button type="button" className="pill" onClick={() => pick(r.run_id)}>Open</button>}
             </div>
           );
         })}

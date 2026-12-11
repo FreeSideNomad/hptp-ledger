@@ -54,6 +54,8 @@ describe("groups (plan 13)", () => {
     expect(capacityMetric(r, "p50_first")).toBe(r.staircase!.steps[0]!.latency_ms.p50);
     expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: { step: 0, reason: "latency" } } }, "p99_at_max")).toBeNull();
     expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: null } }, "p99_at_max")).toBe(120);
+    // no knee because the search stopped early (an unassessed step): max sustained and its p99 are unknown
+    expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: null, max_sustained_per_s: null, assessed_steps: 2 } }, "p99_at_max")).toBeNull();
   });
   test("slowStair compares the step-0 probe among runs with the same start rate", () => {
     const slow = slowStair({ a: mk({ probe: 100 }), b: mk({ probe: 120 }), c: mk({ probe: 110 }) });
