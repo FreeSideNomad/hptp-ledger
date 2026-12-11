@@ -213,7 +213,7 @@ struct CancelBody {
 /// An amount as digits, with at most 2 decimals after a point: `"10"`, `"10.5"`, `"10.50"`.
 /// Not what `Decimal` would also take and round (`"1e2"`, `"1_000"`, `".5"`, 30 decimals,
 /// more than 28 significant digits).
-fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+pub(crate) fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
     let s = String::deserialize(d)?;
     let (int, frac) = match s.split_once('.') {
         Some((i, f)) => (i, Some(f)),
