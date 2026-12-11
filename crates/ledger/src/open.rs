@@ -78,6 +78,9 @@ pub async fn open_account_with(
                 cmd.txn_id
             )));
         }
+        // ended before returning, so the caller's next statement finds no transaction and
+        // the command's lock is released when this returns
+        tx.rollback().await?;
         return Ok(serde_json::from_value(outcome)?);
     }
     let time_zone = store::transit_time_zone(&tx, p, cmd.transit_id)

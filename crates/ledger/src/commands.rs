@@ -235,6 +235,9 @@ pub async fn post_with(
                 cmd.txn_id
             )));
         }
+        // ended before returning, so the caller's next statement finds no transaction and
+        // the command's lock is released when this returns
+        tx.rollback().await?;
         return Ok(serde_json::from_value(outcome)?);
     }
     let row = store::lock_account(&tx, p, cmd.account_id)
