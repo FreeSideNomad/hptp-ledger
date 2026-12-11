@@ -17,6 +17,9 @@
 //! api_db_connections = 8              # optional: 1–64, each api's database connections
 //!                                     #   (default: deployed 8, local 1)
 //! prepared_statements = true          # optional: the statement cache (deployed on, local off)
+//! intake = "online"                   # optional: "online" (default) or "batch": the postings go
+//!                                     #   in as files (`PUT /batches`), the openings stay online
+//! batch_lines = 1000000               # optional: 1–1,000,000, the most lines per file
 //! [[transits]]
 //! id = 1
 //! zone = "America/Toronto"
@@ -304,6 +307,21 @@ impl Profiling {
     }
 }
 
+/// How a run's postings go in (`intake`): one request each, or as batch files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Intake {
+    /// `POST /accounts/{id}/deposits` and `/withdrawals`, one command each.
+    #[default]
+    Online,
+    /// `PUT /batches/{batch_id}`: the day's postings in files of at most `batch_lines` lines
+    /// (docs/design/batch-intake.md, "Testing and measurement"); the openings stay online.
+    Batch,
+}
+
+/// A batch file's most lines (`BATCH_MAX_LINES`), and `batch_lines`' default.
+pub const MAX_BATCH_LINES: u32 = 1_000_000;
+
 /// The api's replicas, 1 to this (`api_replicas`).
 pub const MAX_API_REPLICAS: u32 = 8;
 /// Each api's database connections, 1 to this (`api_db_connections`; the service's own limit).
@@ -355,6 +373,10 @@ pub struct Profile {
     /// default ([`api_defaults`]: deployed on, local off).
     pub prepared_statements: bool,
     pub profiling: Profiling,
+    /// How the postings go in.
+    pub intake: Intake,
+    /// The most lines per batch file, 1 to [`MAX_BATCH_LINES`] (`intake = "batch"`).
+    pub batch_lines: u32,
 }
 
 #[derive(Debug)]
@@ -446,6 +468,14 @@ struct Raw {
     prepared_statements: Option<bool>,
     #[serde(default)]
     profiling: Profiling,
+    #[serde(default)]
+    intake: Intake,
+    #[serde(default = "max_batch_lines")]
+    batch_lines: u32,
+}
+
+fn max_batch_lines() -> u32 {
+    MAX_BATCH_LINES
 }
 
 fn one() -> u32 {
@@ -522,6 +552,8 @@ impl Profile {
             api_db_connections: raw.api_db_connections.unwrap_or(api_defaults(raw.stack).0),
             prepared_statements: raw.prepared_statements.unwrap_or(api_defaults(raw.stack).1),
             profiling: raw.profiling,
+            intake: raw.intake,
+            batch_lines: raw.batch_lines,
         };
         profile.validate()?;
         Ok(profile)
@@ -556,6 +588,7 @@ impl Profile {
         check_api(self.api_replicas, self.api_db_connections).map_err(ProfileError::Invalid)?;
         self.profiling.validate().map_err(ProfileError::Invalid)?;
         self.check_staircase().map_err(ProfileError::Invalid)?;
+        self.check_batch().map_err(ProfileError::Invalid)?;
         self.check_zones()
     }
 
@@ -599,6 +632,26 @@ impl Profile {
         plan.validate()?;
         if self.faults != FaultSet::none() {
             return Err("a staircase runs with faults \"none\" only".into());
+        }
+        Ok(())
+    }
+
+    /// `batch_lines` within its range; a batch run has no faults (its postings are not sent one
+    /// by one, so a kill or a failure cohort has nothing to act on) and no staircase.
+    pub fn check_batch(&self) -> Result<(), String> {
+        if !(1..=MAX_BATCH_LINES).contains(&self.batch_lines) {
+            return Err(format!(
+                "batch_lines {} is out of range 1–{MAX_BATCH_LINES}",
+                self.batch_lines
+            ));
+        }
+        if self.intake == Intake::Batch {
+            if self.faults != FaultSet::none() {
+                return Err("a batch run runs with faults \"none\" only".into());
+            }
+            if matches!(self.load, Load::Staircase(_)) {
+                return Err("a batch run has no staircase".into());
+            }
         }
         Ok(())
     }

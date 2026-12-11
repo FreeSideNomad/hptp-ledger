@@ -1,5 +1,5 @@
 use harness::profile::{
-    FaultSet, Load, Profile, ProfileError, Profiling, StackKind, Window, api_defaults,
+    FaultSet, Intake, Load, Profile, ProfileError, Profiling, StackKind, Window, api_defaults,
 };
 use harness::stair::StairPlan;
 use jiff::civil::date;
@@ -357,4 +357,31 @@ fn a_closed_profile_has_no_stair_day() {
     let b = Profile::load(profile_path("baseline")).unwrap();
     assert!(b.is_measured_day(date(2027, 1, 1)));
     assert!(!b.is_measured_day(date(2027, 1, 2)));
+}
+
+#[test]
+fn the_batch_profile_loads_and_intake_and_batch_lines_are_checked() {
+    let b = Profile::load(profile_path("batch")).unwrap();
+    assert_eq!(b.intake, Intake::Batch);
+    assert_eq!(b.batch_lines, 1_000_000);
+    assert_eq!(b.faults, FaultSet::none());
+    for bad in [0, 1_000_001] {
+        let t = format!(
+            "intake = \"batch\"\nbatch_lines = {bad}\n{}",
+            text("America/Toronto", "2027-01-01", "2027-01-02")
+        );
+        let e = Profile::parse(&t).unwrap_err();
+        assert!(e.to_string().contains("batch_lines"), "{e}");
+    }
+    let online = Profile::parse(&text("America/Toronto", "2027-01-01", "2027-01-02")).unwrap();
+    assert_eq!(online.intake, Intake::Online);
+    assert_eq!(online.batch_lines, 1_000_000);
+    // a batch run takes no faults: its postings are not sent one by one
+    let t = format!(
+        "intake = \"batch\"\n{}",
+        text("America/Toronto", "2027-01-01", "2027-01-02")
+    )
+    .replacen("faults = \"none\"", "faults = \"all\"", 1);
+    let e = Profile::parse(&t).unwrap_err();
+    assert!(e.to_string().contains("faults"), "{e}");
 }

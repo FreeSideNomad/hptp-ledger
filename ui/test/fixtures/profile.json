@@ -1008,7 +1008,7 @@
         ]
       },
       {
-        "name": "ledger backends (api-* and batch-worker-*)",
+        "name": "ledger backends (api-*, batch-worker-* and batch-upload-*)",
         "instances": [],
         "samples": 30,
         "rows": [

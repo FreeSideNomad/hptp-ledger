@@ -30,6 +30,7 @@ use jiff::civil::Date;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::batch;
 use crate::control::Phase;
 pub use crate::control::{Run, RunState};
 use crate::faults::{self, Failure, Kill, Member, Product, Schedule, Step, When};
@@ -38,7 +39,7 @@ use crate::measure::{Measure, now_ms};
 use crate::observe::{Observer, Seen};
 use crate::outputs::{self, Outputs};
 use crate::preflight;
-use crate::profile::{Load, Profile, StackKind};
+use crate::profile::{Intake, Load, Profile, StackKind};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
 use crate::stair::{self, STAIR_MAX_IN_FLIGHT, StairPlan, late_cause};
 use crate::stall;
@@ -327,7 +328,8 @@ pub struct RunOutcome {
     pub answered_decided: u64,
     /// Decided answers the hook discarded.
     pub discarded: u64,
-    /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included.
+    /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included; and in a
+    /// batch run `"batch_lines"`, the lines whose results V3 checked.
     pub answers: BTreeMap<String, u64>,
     /// Attempts after a command's first (a `5xx`, a `429`, a timeout, a transport error).
     pub resends: u64,
@@ -556,6 +558,8 @@ pub struct Driver {
     topic_checked: AtomicBool,
     /// The stair's requests in flight, at most [`STAIR_MAX_IN_FLIGHT`].
     stair_permits: tokio::sync::Semaphore,
+    /// Batch lines whose results were checked (`intake = "batch"`).
+    batch_lines: AtomicU64,
 }
 
 impl Driver {
@@ -608,6 +612,7 @@ impl Driver {
             measure: Mutex::new(None),
             topic_checked: AtomicBool::new(false),
             stair_permits: tokio::sync::Semaphore::new(STAIR_MAX_IN_FLIGHT),
+            batch_lines: AtomicU64::new(0),
         }
     }
 
@@ -1215,7 +1220,14 @@ impl Driver {
             queued,
             answered_decided: self.answered_decided.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
-            answers: self.answers.counts().0,
+            answers: {
+                let mut a = self.answers.counts().0;
+                let lines = self.batch_lines.load(Ordering::SeqCst);
+                if lines > 0 {
+                    a.insert("batch_lines".into(), lines);
+                }
+                a
+            },
             resends: self.answers.counts().1,
             outputs: kept,
             faults: std::mem::take(&mut *self.applied.lock().expect("the faults")),
@@ -1284,22 +1296,30 @@ impl Driver {
         found
     }
 
-    /// V3's last part: the batch queue is empty at the end.
+    /// V3's last part: the batch queue is empty at the end, and no batch is still `queued` (a
+    /// parked partition's message stays in the queue, hidden: bounded at 30 s, then a finding).
     async fn queue_empty(&self, admin: &tokio_postgres::Client) -> Vec<Finding> {
-        let sql = format!("SELECT count(*) FROM pgmq.q_{}", intake::db::BATCH_QUEUE);
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM pgmq.q_{}),
+                    (SELECT count(*) FROM batches WHERE state = 'queued')",
+            intake::db::BATCH_QUEUE
+        );
         let start = Instant::now();
         loop {
-            let n: i64 = match admin.query_one(&sql, &[]).await {
-                Ok(r) => r.get(0),
+            let (n, queued): (i64, i64) = match admin.query_one(&sql, &[]).await {
+                Ok(r) => (r.get(0), r.get(1)),
                 Err(e) => return vec![Finding::new(Check::V3, format!("the queue: {e}"))],
             };
-            if n == 0 {
+            if n == 0 && queued == 0 {
                 return vec![];
             }
             if start.elapsed() > Duration::from_secs(30) {
                 return vec![Finding::new(
                     Check::V3,
-                    format!("{n} messages are still in the queue at the end"),
+                    format!(
+                        "{n} messages are still in the queue and {queued} batches still queued \
+                         at the end"
+                    ),
                 )];
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1725,6 +1745,14 @@ impl Driver {
             })
             .filter(|(_, cmds)| !cmds.is_empty())
             .collect();
+        if self.profile.intake == Intake::Batch {
+            if !kills.is_empty() {
+                return Err(DriveError::Setup(
+                    "a batch run takes no faults (profile::check_batch)".into(),
+                ));
+            }
+            return self.intake_batch(control, day, accounts).await;
+        }
         let total: u64 = accounts.iter().map(|(_, c)| c.len() as u64).sum();
         let flagged: HashMap<u32, Uuid> = self
             .schedule
@@ -1889,6 +1917,202 @@ impl Driver {
             });
         }
         Ok(())
+    }
+
+    /// A batch day's postings (`intake = "batch"`): the per-account lists [`Driver::intake_steps`]
+    /// built, as files ([`batch::files`]), uploaded one after another (so their commit order is
+    /// file order), each waited for until finished (within the profile's `drain_timeout`), and
+    /// every line's result checked in file order (so per account in its order); then the later
+    /// file of copies that need an earlier decision. An account whose opening was not decided
+    /// sends nothing (a V3 finding, as online). A file not finished (a parked partition, the
+    /// time) stops the run: the model cannot go on without its decisions.
+    async fn intake_batch(
+        &self,
+        control: &Run,
+        day: Date,
+        accounts: Vec<(&AccountPlan, Vec<Planned>)>,
+    ) -> Result<(), DriveError> {
+        let mut day_cmds = Vec::new();
+        for (p, cmds) in accounts {
+            match self.id(p.opening_txn).filter(|_| self.holds(p.opening_txn)) {
+                Some(id) => day_cmds.push((p.opening_txn, id, cmds)),
+                None => self.skip(
+                    Finding::new(
+                        Check::V3,
+                        format!(
+                            "{} commands for account number {} not sent: its opening {} was not \
+                             decided",
+                            cmds.len(),
+                            p.number,
+                            p.opening_txn
+                        ),
+                    )
+                    .day(day),
+                ),
+            }
+        }
+        let ids: HashMap<Uuid, i64> = day_cmds.iter().map(|(k, id, _)| (*k, *id)).collect();
+        let (files, later) = batch::files(day_cmds, self.profile.batch_lines);
+        // each first copy's expected answer and result status, by txn_id
+        let mut first: HashMap<Uuid, (ExpectedAnswer, Option<String>)> = HashMap::new();
+        self.batch_files(control, day, &files, &mut first).await?;
+        let mut lines = Vec::new();
+        for (key, c) in later {
+            let id = ids[&key];
+            let decided = first
+                .get(&c.txn_id)
+                .and_then(|(_, s)| s.as_deref())
+                .is_some_and(|s| matches!(s, "accepted" | "rejected"));
+            if c.kind == Kind::ConflictAfterOutcome && !decided {
+                // the first copy was not decided, so the txn_id may still be free
+                self.skip(
+                    Finding::new(
+                        Check::V3,
+                        format!(
+                            "the conflicting copy of {} not sent: its first copy was not decided",
+                            c.txn_id
+                        ),
+                    )
+                    .day(day)
+                    .account(id),
+                );
+                continue;
+            }
+            lines.push(batch::line(key, id, &c));
+        }
+        let later = batch::pack(lines, self.profile.batch_lines);
+        self.batch_files(control, day, &later, &mut first).await
+    }
+
+    /// Uploads `files` in order, then waits for each, reads its results and checks them.
+    async fn batch_files(
+        &self,
+        control: &Run,
+        day: Date,
+        files: &[batch::File],
+        first: &mut HashMap<Uuid, (ExpectedAnswer, Option<String>)>,
+    ) -> Result<(), DriveError> {
+        let base = self.stack.intake_url();
+        let stalled = |detail: String| DriveError::Stalled { day, detail };
+        for f in files {
+            if control.stopped() {
+                return Ok(());
+            }
+            let started = Instant::now();
+            batch::upload(&self.http, &base, f).await.map_err(stalled)?;
+            let put = started.elapsed();
+            tracing::info!(
+                "{day}: batch {} of {} lines uploaded in {put:?}",
+                f.batch_id,
+                f.lines.len()
+            );
+            if let Some(m) = self.measure() {
+                m.add_note(format!(
+                    "{day}: batch {} of {} lines: PUT {} ms",
+                    f.batch_id,
+                    f.lines.len(),
+                    put.as_millis()
+                ));
+            }
+        }
+        for f in files {
+            let status =
+                batch::wait_finished(&self.http, &base, f.batch_id, self.profile.drain_timeout)
+                    .await
+                    .map_err(stalled)?;
+            tracing::info!("{day}: batch {} finished: {status}", f.batch_id);
+            if let Some(m) = self.measure() {
+                m.add_note(format!(
+                    "{day}: batch {} uploaded at {}, finished at {}",
+                    f.batch_id, status["uploaded_at"], status["finished_at"]
+                ));
+            }
+            let results = batch::results(&self.http, &base, f.batch_id)
+                .await
+                .map_err(stalled)?;
+            if results.len() != f.lines.len() {
+                return Err(stalled(format!(
+                    "batch {}: {} results for {} lines",
+                    f.batch_id,
+                    results.len(),
+                    f.lines.len()
+                )));
+            }
+            for (l, r) in f.lines.iter().zip(&results) {
+                if r["line"].as_i64() != Some(l.line) || r["txn_id"] != json!(l.txn_id) {
+                    return Err(stalled(format!(
+                        "batch {}: line {} ({}) has the result {r}",
+                        f.batch_id, l.line, l.txn_id
+                    )));
+                }
+                self.batch_line(day, l, r, first);
+            }
+        }
+        Ok(())
+    }
+
+    /// One line's result, held to what it must be (sync-posting spec, V3), and recorded as a
+    /// command answered as the online contract would ([`batch::reply`]) so V3's event checks
+    /// run unchanged. A line the model predicts feeds it when decided (`accepted`, `rejected`);
+    /// a failed one does not, and its account's later answers are not held to the model.
+    fn batch_line(
+        &self,
+        day: Date,
+        l: &batch::Line,
+        result: &Value,
+        first: &mut HashMap<Uuid, (ExpectedAnswer, Option<String>)>,
+    ) {
+        let reply = batch::reply(result);
+        let status = result["status"].as_str().map(str::to_string);
+        let unpredictable = self.is_unpredictable(l.key);
+        let expected = match (l.expect, l.kind) {
+            (batch::Expect::NotFound, _) => ExpectedAnswer::NotFound,
+            (_, Kind::ConflictAfterOutcome) => ExpectedAnswer::Conflict,
+            // a duplicate's second copy: the first copy's answer
+            (_, Kind::Duplicate) if first.contains_key(&l.txn_id) => first[&l.txn_id].0.clone(),
+            _ => {
+                let cmd = Cmd {
+                    txn_id: l.txn_id,
+                    kind: match l.side {
+                        Side::Deposit => ModelKind::Deposit,
+                        Side::Withdrawal => ModelKind::Withdrawal,
+                    },
+                    amount: l.amount,
+                    value_date: l.value_date,
+                };
+                let expected = if self.model().state(l.key).failed_day.is_some() {
+                    ExpectedAnswer::UnderRepair
+                } else if reply.as_ref().is_some_and(Reply::decided) {
+                    self.feed_post(l.key, cmd, day)
+                } else {
+                    // not decided (a failure V3 names, or a refusal the model never predicts
+                    // for a posting): the model is not fed, and the account's later answers are
+                    // not held to it
+                    if reply.as_ref().is_none_or(|r| !r.is_final()) {
+                        self.unpredictable
+                            .lock()
+                            .expect("the unpredictable")
+                            .insert(l.key);
+                    }
+                    ExpectedAnswer::Accepted
+                };
+                first.entry(l.txn_id).or_insert((expected.clone(), status));
+                expected
+            }
+        };
+        self.batch_lines.fetch_add(1, Ordering::SeqCst);
+        self.record(
+            verify::Sent {
+                txn_id: l.txn_id,
+                body_key: verify::json_key(&l.json()),
+                day,
+                account: l.account,
+                reply,
+                expected,
+                unpredictable,
+            },
+            Vec::new(),
+        );
     }
 
     /// The barrier: every decided command's outcome event, and every account's previous day

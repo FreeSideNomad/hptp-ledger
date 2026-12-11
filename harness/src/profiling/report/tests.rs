@@ -967,6 +967,9 @@ fn the_ledger_backends_aggregate_counts_api_and_workers() {
             c("api-h-1", None, 10),
             c("batch-worker-h-1", walwrite, 20),
             c("batch-worker-h-1", None, 20),
+            // the upload's COPY is a ledger backend too
+            c("batch-upload-h-1", walwrite, 10),
+            c("batch-upload-h-1", None, 10),
             // 40 samples of the sweep, none of them WALWrite: it must not dilute the share
             c("sweep", Some(("Client", "ClientRead")), 40),
         ],
@@ -977,7 +980,7 @@ fn the_ledger_backends_aggregate_counts_api_and_workers() {
         .iter()
         .find(|g| g.name == LEDGER_BACKENDS)
         .expect("the aggregate row");
-    assert_eq!(g.samples, 60);
+    assert_eq!(g.samples, 80);
     let wal = g
         .rows
         .iter()

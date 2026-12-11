@@ -536,16 +536,21 @@ fn ms_of(v: &Value) -> Option<i64> {
         .map(|t| t.as_millisecond())
 }
 
-/// The aggregate wait row over the ledger's backends: A's pool (`api-*`) and the batch workers
-/// (`batch-worker-*`) together. The `LWLock:WALWrite` share of this row is the spec's.
-pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and batch-worker-*)";
+/// The aggregate wait row over the ledger's backends: A's pool (`api-*`), the batch workers
+/// (`batch-worker-*`) and the api's batch uploads (`batch-upload-*`, whose COPY is a large WAL
+/// writer in a batch run) together. The `LWLock:WALWrite` share of this row is the spec's.
+pub const LEDGER_BACKENDS: &str = "ledger backends (api-*, batch-worker-* and batch-upload-*)";
 
 /// The batch workers' connections: `batch-worker-<host>-<n>` (`service::db::batch_worker`).
 const BATCH_WORKER_PREFIX: &str = "batch-worker-";
+/// The api's upload connections: `batch-upload-<host>-<i>` (`service::db::batch_upload_name`).
+const BATCH_UPLOAD_PREFIX: &str = "batch-upload-";
 
 /// Whether `name` is one of the ledger's backends for [`LEDGER_BACKENDS`].
 fn is_ledger_backend(name: &str) -> bool {
-    name.starts_with("api-") || name.starts_with(BATCH_WORKER_PREFIX)
+    name.starts_with("api-")
+        || name.starts_with(BATCH_WORKER_PREFIX)
+        || name.starts_with(BATCH_UPLOAD_PREFIX)
 }
 
 /// The database waits by `application_name`, and each batch-worker container's workers

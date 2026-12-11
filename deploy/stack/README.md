@@ -114,6 +114,47 @@ On this stack `topics` creates `events` before `init` registers the connector, s
 
 The harness applies the profile's faults with `docker compose kill <service>` (or `stop` for a graceful restart) and `docker compose up -d --no-deps <service>`. A ledger restart stops (or kills) `api`, `api-extra`, `batch-worker` and `sweep` together and starts them again with the new `PRODUCT_PATH`, so no two products run at once; each `stop` waits for its service's own stop grace period. A consumer that exits is restarted by Docker (`restart: on-failure`); one that Docker restarts five times during a run counts as stopped.
 
+## Batch measurement
+
+`harness/profiles/batch.toml` (`intake = "batch"`) sends 1 January's postings, about 1,000,000, as batch files (`PUT /batches/{batch_id}`, at most `batch_lines` lines a file); the openings stay online. The harness uploads the files one after another, waits until each is `finished` (within `drain_timeout`; a parked partition stops the run at once), reads its results and checks every line against the model, in file order per account (V3; the ledger is the truth: each line's outcome event, and V4–V9 after the drain, as for an online run). Duplicates' second copies and the conflicting copies go in one later file, after their first copies are decided. A batch run takes no faults and no staircase.
+
+Run these on a quiet machine, one run per fresh stack, and compare each run's `decide` µs before blaming the code (a busy host skews them).
+
+```bash
+# 1. Batch alone: BATCH_WORKERS 4, 8, 16 × BATCH_GROUP 5, 10, 20, 50 (12 runs)
+make down && make metrics
+for w in 4 8 16; do for g in 5 10 20 50; do
+  curl -s -X POST http://127.0.0.1:8090/stack/reset    # a fresh stack for each run
+  curl -s -X POST http://127.0.0.1:8090/runs -H 'content-type: application/json' \
+    -d "{\"profile\":\"batch\",\"overrides\":{\"workers\":$w,\"worker_containers\":1,\"batch_group\":$g}}"
+  # wait for the run to end (GET /runs/<id>: its state passed, failed or stopped), then the next
+done; done
+# 2. Online and batch together: the online open loop at a fixed rate while the file loads and runs
+curl -s -X POST http://127.0.0.1:8090/stack/reset
+curl -s -X POST http://127.0.0.1:8090/runs -H 'content-type: application/json' \
+  -d '{"profile":"batch","overrides":{"workers":8,"worker_containers":1,"batch_group":10,"shape":{"open":{"rate":5000}}}}'
+# and the same rate online alone, for the comparison
+curl -s -X POST http://127.0.0.1:8090/stack/reset
+curl -s -X POST http://127.0.0.1:8090/runs -H 'content-type: application/json' \
+  -d '{"profile":"sync-ab","overrides":{"shape":{"open":{"rate":5000}}}}'
+```
+
+The `shape` override is `{"open": {"rate": …}}` (`harness::control::Shape`), not a `kind` field.
+
+**Caveat for run 2.** In a batch run every posting goes in a file, so the `shape` override shapes only the online openings, and nearly all of those are on 31 December, before the file. The run as written therefore puts no online postings beside the batch. To measure online under batch load, the harness needs a mixed intake (a share of each day's postings online at the open-loop rate while the files run). That mode is not built.
+
+Report from each run's `results.json` and Prometheus:
+- lines per second: `rate(hptp_batch_lines_total[1m])`, and its total against the file's lines;
+- WAL bytes and syncs per line: the `pg_stat_wal` deltas of `results.json`'s `wal` window for 1 January (intake to barrier, so the upload's COPY is included), divided by the lines;
+- the time to finish: each batch's `uploaded_at` to `finished_at` (`GET /batches/{batch_id}`; also in `results.json`'s `notes`);
+- the upload's own time: the `PUT`'s latency (`notes`: `PUT … ms`);
+- online p50/p99 against online alone (run 2 and its comparison, once a mixed intake exists);
+- online lock waits (the profile report's waits, `ledger backends` row, which includes `batch-upload-*`);
+- `hptp_batch_lock_retries_total`;
+- slot lag and retained WAL during the load (`pg_replication_slots`: `pg_current_wal_lsn() - confirmed_flush_lsn`, and `pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)`).
+
+The default is the fastest setting that keeps online p99 within 20% of online alone.
+
 ## As built
 
 **Plan 11, Task 7 step 1: smoke on the split roles (2026-12-09).** The image was built from f9070e3. In it, `migrate`, `topics` and `init` exited 0, and `api`, `worker` and `sweep` were healthy. Both runs used `workers` 4 and `worker_containers` 1, and both passed: correctness and liveness passed, performance is not set yet. Each sent 9891 commands, accepted 9878 and published 9832, with 0 findings and no failed checks.

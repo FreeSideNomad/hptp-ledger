@@ -1,0 +1,45 @@
+# Batch intake (docs/design/batch-intake.md, "Testing and measurement"): the full-volume day's
+# postings go in as files (openings stay online); the batch workers decide them; V3 checks
+# every line's result against the model, line by line, in file order per account. Shape it
+# with POST /runs overrides: "workers" (BATCH_WORKERS), "batch_group" (BATCH_GROUP).
+name = "batch"
+stack = "deployed"
+intake = "batch"
+batch_lines = 1000000
+seed = 20261233
+accounts = 5000
+later_share = 0.05
+commands_per_day = 200
+first_day = "2026-12-31"
+last_day = "2027-01-02"
+faults = "none"
+drain_timeout_secs = 3600
+postings_sample = 0.01
+
+# about 1,000,000 postings, all on 1 January
+full_volume_days = [
+    { from = "2027-01-01", to = "2027-01-01" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+[load]
+kind = "closed"
+c = 256
+
+[profiling]
+enabled = true

@@ -2,6 +2,7 @@
 //! observer and the checks, the faults, the measurements and the control API.
 
 pub mod api;
+pub mod batch;
 pub mod control;
 pub mod cpu_probe;
 pub mod db;
