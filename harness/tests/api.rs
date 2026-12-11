@@ -1593,3 +1593,24 @@ async fn a_staircase_that_cannot_run_is_refused() {
         );
     }
 }
+
+/// Batch intake: the batch profile's own rules hold on the effective profile, so a staircase
+/// override (which a batch run would never send) is refused with `bad_override`.
+#[tokio::test]
+async fn a_batch_run_with_a_staircase_override_is_refused() {
+    let a = api(StackKind::Deployed);
+    let stair = json!({ "staircase": { "start": 100.0, "step": 100.0, "steps": 2,
+                                       "step_secs": 20 } });
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "batch", "overrides": { "shape": stair } }),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::BAD_REQUEST, "bad_override"),
+        "{v}"
+    );
+    assert!(v.to_string().contains("batch run"), "{v}");
+}

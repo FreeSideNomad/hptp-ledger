@@ -1264,6 +1264,8 @@ impl RunControl {
             // the staircase's rules on the effective profile (building the generator is CPU
             // work: off the runtime's threads)
             let (p, _) = overrides.apply(profile.clone(), seed, backend.default_shape());
+            // the batch profile's rules too: an override must not give it a staircase
+            p.check_batch().map_err(ControlError::BadOverride)?;
             let history = overrides.history_per_account;
             tokio::task::spawn_blocking(move || staircase_checks(&p, history))
                 .await

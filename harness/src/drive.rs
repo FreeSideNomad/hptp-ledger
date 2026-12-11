@@ -2016,10 +2016,14 @@ impl Driver {
             }
         }
         for f in files {
-            let status =
-                batch::wait_finished(&self.http, &base, f.batch_id, self.profile.drain_timeout)
-                    .await
-                    .map_err(stalled)?;
+            // a stop ends the wait at once (the run ends after its current step)
+            let status = tokio::select! {
+                biased;
+                () = control.until_stopped() => return Ok(()),
+                r = batch::wait_finished(&self.http, &base, f.batch_id, self.profile.drain_timeout) => {
+                    r.map_err(stalled)?
+                }
+            };
             tracing::info!("{day}: batch {} finished: {status}", f.batch_id);
             if let Some(m) = self.measure() {
                 m.add_note(format!(
