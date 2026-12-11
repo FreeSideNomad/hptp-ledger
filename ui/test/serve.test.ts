@@ -8,7 +8,8 @@ const stops: Array<() => void> = [];
 afterEach(() => { while (stops.length) stops.pop()!(); });
 const serve = (opts: Parameters<typeof Bun.serve>[0]) => { const s = Bun.serve(opts); stops.push(() => s.stop(true)); return s; };
 const ui = (opts: Partial<Parameters<typeof startServer>[0]> = {}) => {
-  const s = startServer({ port: 0, harnessUrl: "http://127.0.0.1:1", promUrl: "http://127.0.0.1:1", ...opts });
+  const s = startServer({ port: 0, harnessUrl: "http://127.0.0.1:1", promUrl: "http://127.0.0.1:1",
+    ledgerUrl: "http://127.0.0.1:1", ledgerCommandsUrl: "http://127.0.0.1:1", ...opts });
   stops.push(() => s.stop(true)); return s;
 };
 
@@ -45,6 +46,37 @@ describe("UI server proxy", () => {
     const s = ui({ promUrl: `http://127.0.0.1:${prom.port}` });
     const res = await fetch(`http://127.0.0.1:${s.port}/prom/api/v1/query?query=up`);
     expect(await res.json()).toEqual({ path: "/api/v1/query?query=up" });
+  });
+
+  test("/ledger/* reaches the query API and /ledger-commands/* posts reach the command API, with their bodies", async () => {
+    const stub = (name: string) => serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+      const u = new URL(req.url);
+      return Response.json({ name, method: req.method, path: u.pathname + u.search, body: await req.text(), ct: req.headers.get("content-type") },
+        { status: name === "commands" ? 422 : 200 });
+    } });
+    const ledger = stub("query"), commands = stub("commands");
+    const s = ui({ ledgerUrl: `http://127.0.0.1:${ledger.port}`, ledgerCommandsUrl: `http://127.0.0.1:${commands.port}` });
+    const base = `http://127.0.0.1:${s.port}`;
+    expect(await (await fetch(`${base}/ledger/accounts?limit=20`)).json()).toEqual(
+      { name: "query", method: "GET", path: "/accounts?limit=20", body: "", ct: null });
+    const post = (path: string) => fetch(`${base}${path}`, {
+      method: "POST", headers: { "content-type": "application/json", origin: base }, body: '{"amount":"1.00"}' });
+    expect(await (await post("/ledger/accounts/3/withdrawals/preview")).json()).toEqual(
+      { name: "query", method: "POST", path: "/accounts/3/withdrawals/preview", body: '{"amount":"1.00"}', ct: "application/json" });
+    // a rejection's 422 and its body pass through
+    const r = await post("/ledger-commands/accounts/3/withdrawals");
+    expect(r.status).toBe(422);
+    expect(await r.json()).toEqual(
+      { name: "commands", method: "POST", path: "/accounts/3/withdrawals", body: '{"amount":"1.00"}', ct: "application/json" });
+    // the command API takes only posts from the UI
+    expect((await fetch(`${base}/ledger-commands/accounts/3`)).status).toBe(405);
+    // another origin's post is refused before it is forwarded
+    const foreign = await fetch(`${base}/ledger-commands/accounts/3/deposits`, {
+      method: "POST", headers: { "content-type": "application/json", origin: "http://evil.example" }, body: "{}" });
+    expect(foreign.status).toBe(403);
+    // the ledger off: 502
+    const off = ui();
+    expect((await fetch(`http://127.0.0.1:${off.port}/ledger/product`)).status).toBe(502);
   });
 
   test("an upstream error status and body pass through; an unreachable upstream is 502", async () => {
@@ -126,6 +158,12 @@ describe("--replay", () => {
     for (const [name, rows] of Object.entries(files)) await writeFile(join(dir, name), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
     return dir;
   };
+
+  test("a replay has no ledger: the account pages get 502", async () => {
+    const dir = await recording({});
+    const s = ui({ replayDir: dir });
+    expect((await fetch(`http://127.0.0.1:${s.port}/ledger/accounts`)).status).toBe(502);
+  });
 
   test("serves the recording's stream events with their recorded spacing", async () => {
     const dir = await recording({ "stream.jsonl": [

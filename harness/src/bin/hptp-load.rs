@@ -18,7 +18,10 @@
 //! With `--ui-dir` (or `HPTP_UI_DIR`; the image sets `/app/ui`) `serve` also serves the web UI
 //! built from `ui/` on the same address, with the API under `/harness` too and `/prom/*`
 //! proxied to Prometheus at `PROM_URL` (default `http://127.0.0.1:9090`), which is also where
-//! `GET /stack` asks whether metrics are on.
+//! `GET /stack` asks whether metrics are on; and, for the account pages, `/ledger/*` proxied
+//! to the ledger's query API at `LEDGER_URL` (default `http://127.0.0.1:8082`) and
+//! `/ledger-commands/*` to its command API at `LEDGER_COMMANDS_URL` (default
+//! `http://127.0.0.1:8080`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -243,7 +246,16 @@ async fn serve(mut args: Args) -> Result<ExitCode, String> {
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let ui = ui_dir.map(|dir| api::Ui { dir, prom_url });
+    // the account pages: the ledger's query API and its command API
+    let ledger_url = std::env::var("LEDGER_URL").unwrap_or_else(|_| api::LEDGER_URL.into());
+    let ledger_commands_url =
+        std::env::var("LEDGER_COMMANDS_URL").unwrap_or_else(|_| api::LEDGER_COMMANDS_URL.into());
+    let ui = ui_dir.map(|dir| api::Ui {
+        dir,
+        prom_url,
+        ledger_url,
+        ledger_commands_url,
+    });
     let serves_ui = ui.is_some();
     let app = api::app(control, Access { port, ui_origin }, ui);
     // the Host check admits only 127.0.0.1 and localhost on this port: on 0.0.0.0 (in the

@@ -841,8 +841,14 @@ impl Drop for UiDir {
     }
 }
 
-/// The API with the UI over `dir`, and `/prom` proxied to `prom`.
+/// The API with the UI over `dir`, and `/prom` proxied to `prom` (the ledger nowhere).
 fn ui_app(a: &Api, dir: Option<&UiDir>, prom: &str) -> Router {
+    ledger_app(a, dir, prom, "http://127.0.0.1:9", "http://127.0.0.1:9")
+}
+
+/// The API with the UI over `dir`, `/prom` proxied to `prom`, `/ledger` to `ledger` and
+/// `/ledger-commands` to `commands`.
+fn ledger_app(a: &Api, dir: Option<&UiDir>, prom: &str, ledger: &str, commands: &str) -> Router {
     api::app(
         a.control.clone(),
         Access {
@@ -852,6 +858,8 @@ fn ui_app(a: &Api, dir: Option<&UiDir>, prom: &str) -> Router {
         dir.map(|d| api::Ui {
             dir: d.0.clone(),
             prom_url: prom.into(),
+            ledger_url: ledger.into(),
+            ledger_commands_url: commands.into(),
         }),
     )
 }
@@ -961,13 +969,18 @@ async fn the_api_is_also_served_under_harness() {
     assert_eq!(got.last().unwrap().1["run_id"], id.as_str());
 }
 
-/// A stub Prometheus: answers with what it was asked (path, query, Host, Origin).
+/// A stub upstream (Prometheus, the ledger): answers with what it was asked (method, path,
+/// query, Host, Origin, body).
 async fn stub_prometheus() -> String {
     use axum::extract::OriginalUri;
-    use axum::http::HeaderMap;
-    let app = Router::new().fallback(|uri: OriginalUri, headers: HeaderMap| async move {
+    use axum::http::{HeaderMap, Method};
+    let app = Router::new().fallback(
+        |method: Method, uri: OriginalUri, headers: HeaderMap, body: String| async move {
         let h = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
         axum::Json(json!({
+            "method": method.as_str(),
+            "body": body,
+            "content-type": h("content-type"),
             "path": uri.path(),
             "query": uri.query(),
             "host": h("host"),
@@ -977,7 +990,8 @@ async fn stub_prometheus() -> String {
             "x-kept": h("x-kept"),
             "expect": h("expect"),
         }))
-    });
+    },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1034,6 +1048,62 @@ async fn prom_is_proxied_with_its_prefix_stripped() {
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
 }
 
+/// The account pages (account UI spec, D8): `/ledger/*` to the query API, `/ledger-commands/*`
+/// to the command API, with the body and its type; `502` when the ledger does not answer.
+#[tokio::test]
+async fn the_ledger_is_proxied_with_its_prefix_stripped_and_the_body_forwarded() {
+    let a = api(StackKind::Local);
+    let dir = UiDir::new();
+    let (ledger, commands) = (stub_prometheus().await, stub_prometheus().await);
+    let app = ledger_app(&a, Some(&dir), "http://127.0.0.1:9", &ledger, &commands);
+    let (s, _, body) = send(&app, get_own("/ledger/accounts?limit=20&after=7")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["method"], "GET");
+    assert_eq!(v["path"], "/accounts");
+    assert_eq!(v["query"], "limit=20&after=7");
+    assert_eq!(v["host"], ledger.trim_start_matches("http://"));
+
+    let post = |path: &str| {
+        Request::post(path)
+            .header(header::HOST, format!("127.0.0.1:{PORT}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"amount":"10.00"}"#))
+            .unwrap()
+    };
+    for (path, upstream, expected) in [
+        ("/ledger/accounts/3/deposits/preview", &ledger, "/accounts/3/deposits/preview"),
+        ("/ledger-commands/accounts/3/deposits", &commands, "/accounts/3/deposits"),
+    ] {
+        let (s, _, body) = send(&app, post(path)).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["method"], "POST", "{path}");
+        assert_eq!(v["path"], expected, "{path}");
+        assert_eq!(v["body"], r#"{"amount":"10.00"}"#, "{path}");
+        assert_eq!(v["content-type"], "application/json", "{path}");
+        assert_eq!(v["host"], upstream.trim_start_matches("http://"), "{path}");
+    }
+    // a form post is refused before it is forwarded (the guard's 415)
+    let r = Request::post("/ledger-commands/accounts/3/deposits")
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("amount=10"))
+        .unwrap();
+    assert_eq!(send(&app, r).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // the command API's reads are not the UI's: only its posts are proxied
+    let (s, _, _) = send(&app, get_own("/ledger-commands/accounts/3")).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+
+    // the ledger off: 502
+    let off = ui_app(&a, Some(&dir), "http://127.0.0.1:9");
+    let (s, _, body) = send(&off, get_own("/ledger/product")).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("the ledger"), "{body}");
+    let (s, _, _) = send(&off, post("/ledger-commands/accounts/3/deposits")).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+}
+
 #[tokio::test]
 async fn the_ui_refuses_a_foreign_host_or_origin() {
     let a = api(StackKind::Local);
@@ -1045,6 +1115,7 @@ async fn the_ui_refuses_a_foreign_host_or_origin() {
         "/assets/app-1.js",
         "/harness/profiles",
         "/prom/api/v1/query?query=up",
+        "/ledger/accounts",
     ] {
         let r = Request::get(path)
             .header(header::HOST, "evil.example:8090")

@@ -10,8 +10,10 @@
 //!
 //! With a [`Ui`] ([`app`]) the same server also serves the web UI (`ui/dist`, plan 10b): its
 //! files, with `index.html` for any other path that names no file; the API again under
-//! `/harness` (the path the UI calls); and `/prom/*` proxied to Prometheus. The same Host and
-//! Origin checks cover all of it, so the page's own origin passes and no other does.
+//! `/harness` (the path the UI calls); `/prom/*` proxied to Prometheus; and, for the account
+//! pages, `/ledger/*` proxied to the ledger's query API and `/ledger-commands/*` to its command
+//! API. The same Host and Origin checks cover all of it, so the page's own origin passes and no
+//! other does.
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -57,14 +59,24 @@ impl Access {
     }
 }
 
-/// The web UI: its built files, and where Prometheus answers.
+/// The web UI: its built files, and where Prometheus and the ledger answer.
 #[derive(Clone, Debug)]
 pub struct Ui {
     /// `ui/dist`: `index.html` and its assets.
     pub dir: PathBuf,
     /// Prometheus's base URL, e.g. `http://prometheus:9090`; `/prom/*` is proxied to it.
     pub prom_url: String,
+    /// The ledger's query API (`QUERY_ADDR`), e.g. `http://api:8082`; `/ledger/*` is proxied
+    /// to it.
+    pub ledger_url: String,
+    /// The ledger's command API, e.g. `http://api:8080`; `/ledger-commands/*` is proxied to it
+    /// (the account pages' postings).
+    pub ledger_commands_url: String,
 }
+
+/// Where `LEDGER_URL` and `LEDGER_COMMANDS_URL` point when unset: the root compose's ports.
+pub const LEDGER_URL: &str = "http://127.0.0.1:8082";
+pub const LEDGER_COMMANDS_URL: &str = "http://127.0.0.1:8080";
 
 /// The routes of "The control API" over `control`, guarded by `access`.
 pub fn router(control: RunControl, access: Access) -> Router {
@@ -79,22 +91,33 @@ pub fn app(control: RunControl, access: Access, ui: Option<Ui>) -> Router {
         return router(control, access);
     };
     let api = routes(control);
-    let prom = Arc::new(Prom {
-        url: ui.prom_url.trim_end_matches('/').to_string(),
-        http: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            // the UI's queries are instant ones (the run's stream is the API's, not here)
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("an HTTP client"),
-    });
+    // the UI's queries are instant ones (the run's stream is the API's, not here)
+    let prom = Upstream::new("Prometheus", "/prom", &ui.prom_url, Duration::from_secs(10));
+    // a dry-run waits up to 5 s for a permit and runs up to the statement timeout
+    let ledger = Upstream::new("the ledger", "/ledger", &ui.ledger_url, LEDGER_TIMEOUT);
+    let commands = Upstream::new(
+        "the ledger's command API",
+        "/ledger-commands",
+        &ui.ledger_commands_url,
+        LEDGER_TIMEOUT,
+    );
     Router::new()
         .merge(api.clone())
         .nest("/harness", api.fallback(no_route))
         .merge(
             Router::new()
-                .route("/prom/{*path}", get(prometheus))
+                .route("/prom/{*path}", get(proxy))
                 .with_state(prom),
+        )
+        .merge(
+            Router::new()
+                .route("/ledger/{*path}", get(proxy).post(proxy))
+                .with_state(ledger),
+        )
+        .merge(
+            Router::new()
+                .route("/ledger-commands/{*path}", post(proxy))
+                .with_state(commands),
         )
         .fallback({
             let dir = Arc::new(ui.dir);
@@ -173,12 +196,36 @@ async fn files(dir: Arc<PathBuf>, req: Request) -> Response {
     r.into_response()
 }
 
-struct Prom {
+/// How long the ledger's proxies wait for an answer.
+const LEDGER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest request body the proxies forward (a posting is a few hundred bytes).
+const MAX_FORWARDED_BODY: usize = 64 * 1024;
+
+/// A service the UI reaches through this server: requests under `prefix` go to `url`.
+struct Upstream {
+    name: &'static str,
+    prefix: &'static str,
     url: String,
     http: reqwest::Client,
 }
 
-/// Request headers not sent on to Prometheus: hop-by-hop ones (and any `Connection` names),
+impl Upstream {
+    fn new(name: &'static str, prefix: &'static str, url: &str, timeout: Duration) -> Arc<Self> {
+        Arc::new(Upstream {
+            name,
+            prefix,
+            url: url.trim_end_matches('/').to_string(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(timeout)
+                .build()
+                .expect("an HTTP client"),
+        })
+    }
+}
+
+/// Request headers not sent on upstream: hop-by-hop ones (and any `Connection` names),
 /// the length (reqwest sets its own), `Expect`, the browser's Host and Origin, its credentials,
 /// and compression (the answer is passed through as it comes).
 const NOT_FORWARDED: [header::HeaderName; 16] = [
@@ -210,21 +257,34 @@ const NOT_RETURNED: [header::HeaderName; 6] = [
     header::UPGRADE,
 ];
 
-/// `/prom/<path>?<query>` to Prometheus's `/<path>?<query>`, the answer streamed back; `502`
-/// when Prometheus does not answer (the UI shows its metrics as off).
-async fn prometheus(State(prom): State<Arc<Prom>>, req: Request) -> Response {
+/// `<prefix>/<path>?<query>` to the upstream's `/<path>?<query>`, with the request's body, the
+/// answer streamed back; `502` when the upstream does not answer (the UI shows Prometheus's
+/// metrics as off, and the ledger as unreachable).
+async fn proxy(State(up): State<Arc<Upstream>>, req: Request) -> Response {
     // the path as sent (still percent-encoded), less the prefix
     let path = req.uri().path();
-    let mut url = format!("{}{}", prom.url, path.strip_prefix("/prom").unwrap_or(path));
+    let mut url = format!("{}{}", up.url, path.strip_prefix(up.prefix).unwrap_or(path));
     if let Some(q) = req.uri().query() {
         url.push('?');
         url.push_str(q);
     }
     let headers = without_hop_by_hop(req.headers(), &NOT_FORWARDED);
-    let answer = match prom
+    let method = req.method().clone();
+    let body = match axum::body::to_bytes(req.into_body(), MAX_FORWARDED_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                format!("a request body is at most {MAX_FORWARDED_BODY} bytes"),
+            );
+        }
+    };
+    let answer = match up
         .http
-        .request(req.method().clone(), &url)
+        .request(method, &url)
         .headers(headers)
+        .body(body)
         .send()
         .await
     {
@@ -233,7 +293,7 @@ async fn prometheus(State(prom): State<Arc<Prom>>, req: Request) -> Response {
             return error(
                 StatusCode::BAD_GATEWAY,
                 "upstream_unavailable",
-                format!("Prometheus at {} did not answer: {e}", prom.url),
+                format!("{} at {} did not answer: {e}", up.name, up.url),
             );
         }
     };

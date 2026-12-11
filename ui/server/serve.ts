@@ -5,6 +5,11 @@ import { loadReplay } from "./replay";
 export const DEFAULT_PORT = 5173;
 export const DEFAULT_HARNESS = "http://127.0.0.1:8090";
 export const DEFAULT_PROM = "http://127.0.0.1:9090";
+/** The account pages: the ledger's query API (`QUERY_ADDR`) and its command API. */
+export const DEFAULT_LEDGER = "http://127.0.0.1:8082";
+export const DEFAULT_LEDGER_COMMANDS = "http://127.0.0.1:8080";
+/** How long the ledger's proxies wait: a dry-run waits up to 5 s for a permit, then runs. */
+const LEDGER_TIMEOUT_MS = 30_000;
 
 /** Hooks the recorder (server/record.ts) uses to see what passes through the proxies. */
 export interface Recorder {
@@ -17,6 +22,8 @@ export interface ServeOptions {
   port?: number;
   harnessUrl?: string;
   promUrl?: string;
+  ledgerUrl?: string;
+  ledgerCommandsUrl?: string;
   /** Serve a recording in place of both proxies. */
   replayDir?: string;
   /** Serve the app through Bun's HTML import with hot reload, instead of `dist/`. */
@@ -50,11 +57,13 @@ async function parseSseTee(body: ReadableStream<Uint8Array>, rec: Recorder, run:
 export function startServer(opts: ServeOptions = {}) {
   const harnessUrl = (opts.harnessUrl ?? process.env.HARNESS_URL ?? DEFAULT_HARNESS).replace(/\/$/, "");
   const promUrl = (opts.promUrl ?? process.env.PROM_URL ?? DEFAULT_PROM).replace(/\/$/, "");
+  const ledgerUrl = (opts.ledgerUrl ?? process.env.LEDGER_URL ?? DEFAULT_LEDGER).replace(/\/$/, "");
+  const ledgerCommandsUrl = (opts.ledgerCommandsUrl ?? process.env.LEDGER_COMMANDS_URL ?? DEFAULT_LEDGER_COMMANDS).replace(/\/$/, "");
   const dist = resolve(opts.distDir ?? join(import.meta.dir, "..", "dist"));
   const replayP = opts.replayDir ? loadReplay(opts.replayDir) : null;
   const rec = opts.recorder;
 
-  async function proxy(req: Request, upstream: string, path: string, kind: "harness" | "prom"): Promise<Response> {
+  async function proxy(req: Request, upstream: string, path: string, kind: "harness" | "prom" | "ledger"): Promise<Response> {
     const url = new URL(req.url);
     const target = upstream + path + url.search;
     let res: Response;
@@ -63,7 +72,7 @@ export function startServer(opts: ServeOptions = {}) {
         method: req.method,
         headers: strip(req.headers, DROP_REQUEST),
         body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(),
-        signal: req.signal,
+        signal: kind === "ledger" ? AbortSignal.any([req.signal, AbortSignal.timeout(LEDGER_TIMEOUT_MS)]) : req.signal,
         redirect: "manual",
       });
     } catch (e) {
@@ -79,7 +88,7 @@ export function startServer(opts: ServeOptions = {}) {
       return new Response(body, { status: res.status, headers }); // streamed, never buffered
     }
     const bytes = await res.arrayBuffer();
-    if (rec) {
+    if (rec && kind !== "ledger") {
       const text = new TextDecoder().decode(bytes);
       let body: unknown = text;
       try { body = JSON.parse(text); } catch { /* keep text */ }
@@ -114,6 +123,8 @@ export function startServer(opts: ServeOptions = {}) {
     const under = (prefix: string) => (p === prefix || p.startsWith(prefix + "/") ? p.slice(prefix.length) || "/" : null);
     const h = under("/harness");
     const pr = under("/prom");
+    const lc = under("/ledger-commands");
+    const l = lc === null ? under("/ledger") : null;
 
     if (replayP) {
       const replay = await replayP;
@@ -122,9 +133,17 @@ export function startServer(opts: ServeOptions = {}) {
         return replay.harness(req.method, h + url.search);
       }
       if (pr !== null) return replay.prom(url.searchParams.get("query") ?? "");
+      // a recording holds no ledger: the account pages show it as unreachable
+      if (l !== null || lc !== null) return refuse(502, "upstream_unavailable", "a replay has no ledger");
     } else {
       if (h !== null) return proxy(req, harnessUrl, h, "harness");
       if (pr !== null) return proxy(req, promUrl, pr, "prom");
+      if (l !== null) return proxy(req, ledgerUrl, l, "ledger");
+      // only the command API's posts: the account pages read through the query API
+      if (lc !== null) {
+        if (req.method !== "POST") return refuse(405, "method_not_allowed", "only posts go to the command API");
+        return proxy(req, ledgerCommandsUrl, lc, "ledger");
+      }
     }
     if (req.method !== "GET" && req.method !== "HEAD") return refuse(405, "method_not_allowed", "read only");
     return staticFile(p);
@@ -163,6 +182,6 @@ export function parseArgs(argv: string[]): ServeOptions & { out?: string } {
 if (import.meta.main) {
   const o = parseArgs(process.argv.slice(2));
   const s = startServer(o);
-  const mode = o.replayDir ? `replaying ${o.replayDir}` : `proxying ${process.env.HARNESS_URL ?? DEFAULT_HARNESS} and ${process.env.PROM_URL ?? DEFAULT_PROM}`;
+  const mode = o.replayDir ? `replaying ${o.replayDir}` : `proxying ${process.env.HARNESS_URL ?? DEFAULT_HARNESS}, ${process.env.PROM_URL ?? DEFAULT_PROM} and the ledger at ${process.env.LEDGER_URL ?? DEFAULT_LEDGER} (commands ${process.env.LEDGER_COMMANDS_URL ?? DEFAULT_LEDGER_COMMANDS})`;
   console.log(`hptp-load-ui on http://127.0.0.1:${s.port} (${mode})`);
 }
