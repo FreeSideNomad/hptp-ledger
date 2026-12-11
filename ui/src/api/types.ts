@@ -58,7 +58,9 @@ export interface Staircase {
   plan: StairPlan; start_ms: number; steps: StairStep[];
   tail: { count: number; latency_ms: StepLatency };
   assessed_steps: number;
-  knee: { step: number; reason: KneeReason } | null;
+  /** `host_cpu`: the knee step's driver lagged too; the system and the driver share the host's CPU (absent before it). */
+  knee: { step: number; reason: KneeReason; host_cpu?: boolean } | null;
+  /** The highest step that tracked cleanly: a lower bound on what the system sustains. */
   max_sustained_per_s: number | null;
   current_step: number | null;
 }
@@ -285,7 +287,7 @@ export const isStaircase = (v: unknown): v is Staircase => shapeOf({
   })),
   tail: shapeOf({ count: num, latency_ms: isStepLatency }),
   assessed_steps: num,
-  knee: nullable(shapeOf({ step: num, reason: oneOf(["throughput", "latency", "order"] as const) })),
+  knee: nullable(shapeOf({ step: num, reason: oneOf(["throughput", "latency", "order"] as const), host_cpu: opt(bool) })),
   max_sustained_per_s: nullable(num), current_step: nullable(num),
 })(v);
 const isStateName = oneOf(RUN_STATES);

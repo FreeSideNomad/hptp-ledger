@@ -1,10 +1,9 @@
-import type { KneeReason, Staircase, StairStep } from "../../api/types";
+import type { Staircase, StairStep } from "../../api/types";
 import { XYChart, type XYPoint, type XYSeries } from "../chart/XYChart";
 import { fmt, fmtMs } from "../live/format";
+import { kneeLabel } from "./knee";
 
 export interface StairRun { id: string; label: string; color: string; stair: Staircase; live?: boolean }
-
-const KNEE: Record<KneeReason, string> = { throughput: "throughput", latency: "latency", order: "order" };
 
 /** One step as a point at its offered rate; null `y` is no point. Order-bound steps are hollow, the step under way faded,
  * and a step the harness does not assess (driver lag, or ended incomplete) a grey cross (spec 3.4). */
@@ -12,9 +11,12 @@ function pts(r: StairRun, y: (s: StairStep) => number | null, label: string): XY
   return r.stair.steps.flatMap((s) => {
     const v = y(s);
     if (v === null || !Number.isFinite(v)) return [];
-    const flags = [s.order_bound ? "order-bound" : "", s.driver_lag ? "driver lag" : "", !s.complete ? "incomplete" : ""].filter(Boolean).join(", ");
+    const atKnee = r.stair.knee?.step === s.index ? `knee: ${kneeLabel(r.stair.knee)}` : "";
+    const flags = [atKnee, s.order_bound ? "order-bound" : "", s.driver_lag ? "driver lag" : "", !s.complete ? "incomplete" : ""].filter(Boolean).join(", ");
     const underWay = !!r.live && r.stair.current_step === s.index;
-    return [{ x: s.offered_per_s, y: v, hollow: s.order_bound, faded: underWay, cross: s.driver_lag || (!s.complete && !underWay),
+    // driver lag at the knee is the host's CPU (judged, not crossed); driver lag alone is not assessed
+    const unassessed = (s.driver_lag && !atKnee) || (!s.complete && !underWay);
+    return [{ x: s.offered_per_s, y: v, hollow: s.order_bound, faded: underWay, cross: unassessed,
       title: `${r.label} step ${s.index + 1}: ${label} ${fmt(v)} at ${fmt(s.offered_per_s)}/s offered${flags ? ` (${flags})` : ""}` }];
   });
 }
@@ -23,7 +25,7 @@ function pts(r: StairRun, y: (s: StairStep) => number | null, label: string): XY
 export function DependencyCharts({ runs }: { runs: StairRun[] }) {
   const one = runs.length === 1;
   const emptyText = runs.some((r) => r.live) ? "waiting for the second step" : "one step only";
-  const knees = runs.flatMap((r) => r.stair.knee ? [{ x: r.stair.steps[r.stair.knee.step]?.offered_per_s ?? 0, label: `${one ? "" : `${r.label} `}knee: ${KNEE[r.stair.knee.reason]}`, color: one ? "#ffc400" : r.color }] : []);
+  const knees = runs.flatMap((r) => r.stair.knee ? [{ x: r.stair.steps[r.stair.knee.step]?.offered_per_s ?? 0, label: `${one ? "" : `${r.label} `}knee: ${kneeLabel(r.stair.knee)}`, color: one ? "#ffc400" : r.color }] : []);
   const thr: XYSeries[] = one
     ? [{ id: "decided", label: "decided/s", color: "#00e5ff", points: pts(runs[0]!, (s) => s.decided_per_s_median, "decided/s") },
        { id: "published", label: "published/s", color: "#ff3df2", points: pts(runs[0]!, (s) => s.published_per_s_median, "published/s") }]

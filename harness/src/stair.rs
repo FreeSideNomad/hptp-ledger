@@ -252,6 +252,54 @@ pub enum KneeReason {
 pub struct Knee {
     pub step: u32,
     pub reason: KneeReason,
+    /// The knee step's client fell behind too: the system and the driver share the host's CPU,
+    /// and the host saturated (the true knee on this host, labelled as such).
+    #[serde(default)]
+    pub host_cpu: bool,
+}
+
+/// How one step is judged (plan 13, the knee after the live check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judged {
+    /// It tracks: throughput, latency and the driver all held.
+    Clean,
+    /// It fails on throughput, latency or order; `host_cpu`: its driver lagged too (only on
+    /// throughput or latency: an order-bound step with driver lag is [`Judged::Driver`]).
+    Fails(KneeReason, bool),
+    /// Only its driver lagged: the client failed, not the system. Not assessed.
+    Driver,
+    /// Its window had not ended (cut short, or under way). Not assessed.
+    Incomplete,
+}
+
+/// Step `s`, against the base step's p99 `base_p99`.
+pub fn judge(s: &StepFigures, base_p99: f64) -> Judged {
+    if !s.complete {
+        return Judged::Incomplete;
+    }
+    match fails(s, base_p99) {
+        Some(r @ (KneeReason::Throughput | KneeReason::Latency)) => Judged::Fails(r, s.driver_lag),
+        _ if s.driver_lag => Judged::Driver,
+        Some(r) => Judged::Fails(r, false),
+        None => Judged::Clean,
+    }
+}
+
+/// Every step judged; the base is the first step that is complete and not driver-lag alone.
+pub fn judged(steps: &[StepFigures]) -> Vec<Judged> {
+    let base = steps
+        .iter()
+        .filter(|s| s.complete)
+        .find(|s| !s.driver_lag || fails(s, f64::INFINITY).is_some())
+        .map(|s| s.latency_ms.p99);
+    steps
+        .iter()
+        .map(|s| match base {
+            Some(b) => judge(s, b),
+            None if !s.complete => Judged::Incomplete,
+            None => Judged::Driver,
+        })
+        .collect()
 }
 
 /// Why step `s` fails, against step 0's p99 `base_p99`, in the spec's order; `None` if it holds.
@@ -292,43 +340,41 @@ pub fn late_cause(due_ms: i64, at_ms: i64, prev_answered_ms: Option<i64>) -> Lat
     }
 }
 
-/// The steps the knee may be judged on: from step 0 up to the first that is incomplete or whose
-/// client fell behind.
+/// The steps the knee is judged on: every complete step but those whose driver alone lagged.
 pub fn assessed(steps: &[StepFigures]) -> u32 {
-    steps
+    judged(steps)
         .iter()
-        .take_while(|s| s.complete && !s.driver_lag)
+        .filter(|j| matches!(j, Judged::Clean | Judged::Fails(..)))
         .count() as u32
 }
 
-/// The knee (spec, "The knee") over the assessable steps, and the highest rate sustained: the
-/// first failing step followed by a failing step, or the plan's last step; `max_sustained_per_s`
-/// the step before it's rate (`None` at step 0). Not reached: no knee, and the last rate once
-/// every step of the plan was assessed.
+/// The knee (spec, "The knee"): the first failing step confirmed by the next step failing too, or
+/// failing as the plan's last step; steps whose driver alone lagged are not judged. With it, the
+/// highest rate that tracked cleanly below it (or over all the steps, with no knee): a lower
+/// bound on what the system sustains, `None` with no clean step.
 pub fn knee(plan: &StairPlan, steps: &[StepFigures]) -> (Option<Knee>, Option<f64>) {
-    let steps = &steps[..assessed(steps) as usize];
-    let Some(base) = steps.first().map(|s| s.latency_ms.p99) else {
-        return (None, None);
-    };
-    for (k, s) in steps.iter().enumerate() {
-        let Some(reason) = fails(s, base) else {
+    let j = judged(steps);
+    let mut knee = None;
+    for (k, judged) in j.iter().enumerate() {
+        let Judged::Fails(reason, host_cpu) = *judged else {
             continue;
         };
         let last = k + 1 == plan.steps as usize;
-        let confirmed = last || steps.get(k + 1).is_some_and(|n| fails(n, base).is_some());
-        if confirmed {
-            let max = (k > 0).then(|| steps[k - 1].offered_per_s);
-            return (
-                Some(Knee {
-                    step: k as u32,
-                    reason,
-                }),
-                max,
-            );
+        if last || matches!(j.get(k + 1), Some(Judged::Fails(..))) {
+            knee = Some(Knee {
+                step: k as u32,
+                reason,
+                host_cpu,
+            });
+            break;
         }
     }
-    let all = steps.len() == plan.steps as usize;
-    (None, all.then(|| plan.rate(plan.steps - 1)))
+    let below = knee.map_or(steps.len(), |n| n.step as usize);
+    let max = (0..below)
+        .rev()
+        .find(|&k| j[k] == Judged::Clean)
+        .map(|k| steps[k].offered_per_s);
+    (knee, max)
 }
 
 /// The leading seconds of a step left out of its medians: the move from the step before.
@@ -537,7 +583,8 @@ mod tests {
             (
                 Some(Knee {
                     step: 3,
-                    reason: KneeReason::Throughput
+                    reason: KneeReason::Throughput,
+                    host_cpu: false
                 }),
                 Some(300.0)
             )
@@ -551,7 +598,8 @@ mod tests {
             knee(&p, &s).0,
             Some(Knee {
                 step: 0,
-                reason: KneeReason::Throughput
+                reason: KneeReason::Throughput,
+                host_cpu: false
             })
         );
         assert_eq!(knee(&p, &s).1, None);
@@ -568,43 +616,162 @@ mod tests {
             (
                 Some(Knee {
                     step: 4,
-                    reason: KneeReason::Latency
+                    reason: KneeReason::Latency,
+                    host_cpu: false
                 }),
                 Some(400.0)
             )
         );
-        // live: steps so far fine, or a failing step not yet confirmed: nothing to say
-        assert_eq!(knee(&p, &[ok(0), ok(1)]), (None, None));
+        // live: steps so far fine, or a failing step not yet confirmed: no knee, and what
+        // tracked so far as the lower bound
+        assert_eq!(knee(&p, &[ok(0), ok(1)]), (None, Some(200.0)));
         assert_eq!(
             knee(&p, &[ok(0), step(1, 200.0, 100.0, 10.0, false)]),
-            (None, None)
+            (None, Some(100.0))
         );
         assert_eq!(knee(&p, &[]), (None, None));
     }
 
+    fn lagging(mut s: StepFigures) -> StepFigures {
+        s.driver_lag = true;
+        s.driver_late_share = Some(0.05);
+        s
+    }
+
     #[test]
-    fn incomplete_or_driver_lag_steps_are_not_assessed() {
+    fn each_step_is_judged_clean_failing_host_cpu_driver_or_incomplete() {
+        let base = 10.0;
+        assert_eq!(
+            judge(&step(1, 200.0, 200.0, 10.0, false), base),
+            Judged::Clean
+        );
+        assert_eq!(
+            judge(&step(1, 200.0, 100.0, 10.0, false), base),
+            Judged::Fails(KneeReason::Throughput, false)
+        );
+        assert_eq!(
+            judge(&step(1, 200.0, 200.0, 100.0, false), base),
+            Judged::Fails(KneeReason::Latency, false)
+        );
+        assert_eq!(
+            judge(&step(1, 200.0, 200.0, 10.0, true), base),
+            Judged::Fails(KneeReason::Order, false)
+        );
+        // the system fails and the driver lags at the same step: the host's CPU saturated
+        assert_eq!(
+            judge(&lagging(step(1, 200.0, 100.0, 10.0, false)), base),
+            Judged::Fails(KneeReason::Throughput, true)
+        );
+        assert_eq!(
+            judge(&lagging(step(1, 200.0, 200.0, 100.0, false)), base),
+            Judged::Fails(KneeReason::Latency, true)
+        );
+        // the driver lags while throughput and latency hold (order-bound or not): the client
+        // failed, not the system
+        assert_eq!(
+            judge(&lagging(step(1, 200.0, 200.0, 10.0, false)), base),
+            Judged::Driver
+        );
+        assert_eq!(
+            judge(&lagging(step(1, 200.0, 200.0, 10.0, true)), base),
+            Judged::Driver
+        );
+        let mut cut = step(1, 200.0, 0.0, 10.0, false);
+        cut.complete = false;
+        assert_eq!(judge(&cut, base), Judged::Incomplete);
+    }
+
+    #[test]
+    fn a_knee_where_the_driver_lags_too_is_the_hosts_cpu() {
         let p = stair(4);
         let ok = |i: u32| step(i, p.rate(i), p.rate(i), 10.0, false);
-        // a stopped run: step 2 cut short (its buckets 0), step 3 never reached
+        // the live check's shape: steps 2 and 3 fall behind, both with driver lag
+        let s = vec![
+            ok(0),
+            ok(1),
+            lagging(step(2, 300.0, 200.0, 10.0, false)),
+            lagging(step(3, 400.0, 200.0, 10.0, false)),
+        ];
+        assert_eq!(assessed(&s), 4);
+        assert_eq!(
+            knee(&p, &s),
+            (
+                Some(Knee {
+                    step: 2,
+                    reason: KneeReason::Throughput,
+                    host_cpu: true
+                }),
+                Some(200.0)
+            )
+        );
+        // a knee without driver lag is the system's alone
+        let s = vec![
+            ok(0),
+            ok(1),
+            step(2, 300.0, 200.0, 10.0, false),
+            lagging(step(3, 400.0, 200.0, 10.0, false)),
+        ];
+        let k = knee(&p, &s).0.unwrap();
+        assert_eq!((k.step, k.host_cpu), (2, false));
+        // the plan's last step alone fails, with driver lag
+        let s = vec![
+            ok(0),
+            ok(1),
+            ok(2),
+            lagging(step(3, 400.0, 300.0, 10.0, false)),
+        ];
+        assert_eq!(
+            knee(&p, &s),
+            (
+                Some(Knee {
+                    step: 3,
+                    reason: KneeReason::Throughput,
+                    host_cpu: true
+                }),
+                Some(300.0)
+            )
+        );
+    }
+
+    #[test]
+    fn driver_lag_alone_is_not_assessed_and_confirms_nothing() {
+        let p = stair(5);
+        let ok = |i: u32| step(i, p.rate(i), p.rate(i), 10.0, false);
+        // step 2: only the driver lagged; steps 3 and 4 track: no knee, the lower bound 500
+        let s = vec![ok(0), ok(1), lagging(ok(2)), ok(3), ok(4)];
+        assert_eq!(assessed(&s), 4);
+        assert_eq!(knee(&p, &s), (None, Some(500.0)));
+        // a failing step followed by driver lag alone: not confirmed
+        let s = vec![
+            ok(0),
+            ok(1),
+            step(2, 300.0, 200.0, 10.0, false),
+            lagging(ok(3)),
+            ok(4),
+        ];
+        assert_eq!(knee(&p, &s), (None, Some(500.0)));
+        // step 0's driver lagged: the base is step 1's p99
+        let s = vec![lagging(ok(0)), ok(1), step(2, 300.0, 300.0, 15.0, false)];
+        assert_eq!(judged(&s)[2], Judged::Clean);
+    }
+
+    #[test]
+    fn a_stopped_stair_judges_only_its_complete_steps() {
+        let p = stair(4);
+        let ok = |i: u32| step(i, p.rate(i), p.rate(i), 10.0, false);
         let mut cut = step(2, 300.0, 0.0, 10.0, false);
         cut.complete = false;
         let mut never = step(3, 400.0, 0.0, 10.0, false);
         never.complete = false;
         let s = vec![ok(0), ok(1), cut, never];
         assert_eq!(assessed(&s), 2);
-        assert_eq!(knee(&p, &s), (None, None));
-        // a step whose client fell behind ends the assessment too
-        let mut lag = step(2, 300.0, 100.0, 10.0, false);
-        lag.driver_lag = true;
-        let s = vec![ok(0), ok(1), lag, step(3, 400.0, 100.0, 10.0, false)];
-        assert_eq!(assessed(&s), 2);
-        assert_eq!(knee(&p, &s), (None, None));
-        // a failing step confirmed only by an assessable one
-        let mut lag3 = step(3, 400.0, 100.0, 10.0, false);
-        lag3.driver_lag = true;
-        let s = vec![ok(0), ok(1), step(2, 300.0, 100.0, 10.0, false), lag3];
-        assert_eq!(knee(&p, &s), (None, None));
+        // no knee from the empty steps; what tracked is the lower bound
+        assert_eq!(knee(&p, &s), (None, Some(200.0)));
+        // a failing step whose next step was cut short: not confirmed
+        let mut cut3 = step(3, 400.0, 0.0, 10.0, false);
+        cut3.complete = false;
+        let s = vec![ok(0), ok(1), step(2, 300.0, 100.0, 10.0, false), cut3];
+        assert_eq!(knee(&p, &s), (None, Some(200.0)));
     }
 
     #[test]

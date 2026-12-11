@@ -45,6 +45,19 @@ describe("DependencyCharts", () => {
     expect([...d2.querySelectorAll(".cross")].map((c) => Number(c.getAttribute("data-x")))).toEqual([400]);
     expect(d2.querySelector("circle.faded")!.getAttribute("data-x")).toBe("800");
   });
+  test("a knee where the driver lagged too says host CPU saturated, and its point is judged, not crossed", () => {
+    const steps = st.steps.map((s, i) => ({ ...s, driver_lag: i >= 2 }));
+    const stair = { ...st, steps, knee: { step: 2, reason: "throughput" as const, host_cpu: true } };
+    const { container, getByLabelText } = render(<><DependencyCharts runs={[{ id: "r", label: "r", color: "#0ff", stair }]} /><StepTable stair={stair} /></>);
+    const thr = chart(container, "Throughput vs offered load");
+    expect(thr.querySelector(".vline")!.getAttribute("data-label")).toBe("knee: throughput · host CPU saturated");
+    const dec = thr.querySelector('[data-series="decided"]')!;
+    // step 3 (the knee) is a point with the label; step 4, driver lag past the knee, is not assessed
+    expect([...dec.querySelectorAll("circle")].map((c) => c.getAttribute("data-x"))).toEqual(["200", "400", "600"]);
+    expect(dec.querySelector('circle[data-x="600"] title')!.textContent).toContain("knee: throughput · host CPU saturated");
+    expect([...dec.querySelectorAll(".cross")].map((c) => c.getAttribute("data-x"))).toEqual(["800"]);
+    expect(getByLabelText("step 3").textContent).toContain("knee (throughput · host CPU saturated)");
+  });
   test("the throughput chart has the y = x line; latency does not", () => {
     const { container } = render(<DependencyCharts runs={[{ id: "r", label: "r", color: "#0ff", stair: st }]} />);
     expect(chart(container, "Throughput vs offered load").querySelector(".ideal")).toBeTruthy();

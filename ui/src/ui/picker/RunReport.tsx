@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { atLeast } from "../stair/knee";
 import { useStore, type StoreApi } from "zustand";
 import { shapeText, type Results } from "../../api/types";
 import { historyStore, type HistoryState } from "../../store/history";
@@ -37,8 +38,8 @@ export function RunReport({ id, history = historyStore, children }: { id: string
         {p.history_days !== undefined && p.history_days > 0 && <><dt>history</dt><dd>{fmt(p.history_commands_per_account ?? 0)} per account over {p.history_days} day{p.history_days === 1 ? "" : "s"}</dd></>}
         {r.ledger_rows_start != null && <><dt>ledger rows at the stair</dt><dd>{fmt(r.ledger_rows_start)}</dd></>}
         <dt>ledger rows at the end</dt><dd>{fmt(r.ledger_rows_end)}</dd>
-        {st && <><dt>max sustained</dt><dd aria-label="max sustained">{st.max_sustained_per_s == null ? DASH : `${fmt(st.max_sustained_per_s)}/s`}</dd></>}
-        {st && <><dt>knee</dt><dd aria-label="knee">{st.knee ? `step ${st.knee.step + 1} (${fmt(st.steps[st.knee.step]?.offered_per_s)}/s): ${KNEE_TEXT[st.knee.reason]}` : st.assessed_steps === st.steps.length ? "not reached" : DASH}</dd></>}
+        {st && <><dt>max sustained</dt><dd aria-label="max sustained">{st.max_sustained_per_s == null ? DASH : atLeast(st.max_sustained_per_s)}</dd></>}
+        {st && <><dt>knee</dt><dd aria-label="knee">{st.knee ? `step ${st.knee.step + 1} (${fmt(st.steps[st.knee.step]?.offered_per_s)}/s): ${KNEE_TEXT[st.knee.reason]}${st.knee.host_cpu ? "; the driver lagged too: host CPU saturated" : ""}` : st.assessed_steps === st.steps.length ? "not reached" : DASH}</dd></>}
         {st && <><dt>steps assessed</dt><dd>{st.assessed_steps} of {st.steps.length}</dd></>}
         {!st && <><dt>decided/s (median)</dt><dd>{fmt(decided)}</dd></>}
         {!st && <><dt>p99 answer</dt><dd>{fmtMs(h.answered_p99_ms ?? h.accept_p99_ms)}</dd></>}

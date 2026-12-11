@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { atLeast } from "../stair/knee";
 import { useStore, type StoreApi } from "zustand";
 import type { RunListItem } from "../../api/types";
 import { runStore, type RunState } from "../../store/run";
@@ -78,7 +79,7 @@ export function RunPicker({ runs = runsStore, run = runStore, history = historyS
           return (
             <div key={r.run_id} className="run-row" aria-label={`run ${r.run_id}`}>
               <span style={{ color: m.color }} title={r.state}>{m.mark}</span> <b>{r.profile}</b> {when(r.started_at)}
-              {max != null && <span className="hint"> · max {fmt(max)}/s</span>}
+              {max != null && <span className="hint"> · max {atLeast(max)}</span>}
               {followed(r) ? <span className="hint"> · open</span>
                 : <button type="button" className="pill" onClick={() => pick(r.run_id)}>Open</button>}
             </div>

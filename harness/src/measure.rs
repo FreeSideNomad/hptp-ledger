@@ -1748,9 +1748,18 @@ mod tests {
         assert!(a.order_bound && a.driver_lag);
         assert_eq!(b.order_late_share, Some(0.0));
         assert!(!b.order_bound && !b.driver_lag);
-        // step 0 lagged: nothing is assessed, so no knee and no max
-        assert_eq!(s.assessed_steps, 0);
-        assert_eq!((s.knee, s.max_sustained_per_s), (None, None));
+        // step 0 lagged while nothing was decided in its buckets: it fails on throughput with the
+        // driver behind (the host's CPU), confirmed by step 1; nothing tracked below it
+        assert_eq!(s.assessed_steps, 2);
+        assert_eq!(
+            s.knee,
+            Some(Knee {
+                step: 0,
+                reason: crate::stair::KneeReason::Throughput,
+                host_cpu: true
+            })
+        );
+        assert_eq!(s.max_sustained_per_s, None);
     }
 
     #[test]
@@ -1935,7 +1944,7 @@ mod tests {
         // two steps with nothing decided fail on throughput: the knee at step 0
         assert_eq!(
             v["knee"],
-            serde_json::json!({"step": 0, "reason": "throughput"})
+            serde_json::json!({"step": 0, "reason": "throughput", "host_cpu": false})
         );
         assert!(v["max_sustained_per_s"].is_null() && v["current_step"].is_null());
     }

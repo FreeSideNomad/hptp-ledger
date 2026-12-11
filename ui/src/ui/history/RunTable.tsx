@@ -1,4 +1,5 @@
 import { DASH, fmt, fmtMs, fmtRate, fmtSeconds } from "../live/format";
+import { atLeast, kneeLabel } from "../stair/knee";
 import { MAX_SELECTED } from "../../store/history";
 import { useHistory } from "../../store/history";
 import { fastestProbe, hasCompareFields, probeUs, selColor, slowMachines, stepZeroProbe, volumeGroup, volumeLabel } from "./groups";
@@ -66,8 +67,8 @@ export function RunTable({ slow: slowStep0 = new Set<string>() }: { slow?: Set<s
                 <td>{ok ? fmtMs(ok.headline.publish_p99_ms) : DASH}</td>
                 <td>{ok ? fmtSeconds(ok.headline.ordinary_roll_s) : DASH}</td>
                 <ProbeCell us={probeUs(res)} fastest={fastest} slow={slow.has(r.run_id)} />
-                <td className="hi">{res?.staircase ? fmtRate(res.staircase.max_sustained_per_s) : DASH}</td>
-                <td>{res?.staircase?.knee ? `${fmt(res.staircase.steps[res.staircase.knee.step]?.offered_per_s)}/s ${res.staircase.knee.reason}` : DASH}</td>
+                <td className="hi">{res?.staircase?.max_sustained_per_s != null ? atLeast(res.staircase.max_sustained_per_s) : DASH}</td>
+                <td>{res?.staircase?.knee ? `${fmt(res.staircase.steps[res.staircase.knee.step]?.offered_per_s)}/s ${kneeLabel(res.staircase.knee)}` : DASH}</td>
                 <td>{stepZeroProbe(res) === null ? DASH : <>{fmt(stepZeroProbe(res))} µs{slowStep0.has(r.run_id) ? <> <span className="res-failed">slow</span></> : null}</>}</td>
                 <td>{ok ? (ok.metrics.on ? "on" : "off") : DASH}</td>
                 <td><a href={`?run=${encodeURIComponent(r.run_id)}`} className={`res-${r.state}`}>{r.state}</a>{res?.staircase && r.state !== "passed" ? <span className="hint"> not passed: not charted</span> : null}</td>

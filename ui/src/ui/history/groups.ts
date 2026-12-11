@@ -169,15 +169,14 @@ export const volumeLabel = (r: Comparable): string => `${fmt(r.params.accounts)}
 
 export type CapacityKey = "max_sustained" | "p99_at_max" | "p50_first";
 export const CAPACITY: ReadonlyArray<{ key: CapacityKey; label: string; format: (n: number) => string }> = [
-  { key: "max_sustained", label: "max sustained decided/s", format: (n) => `${fmt(n)}/s` },
+  { key: "max_sustained", label: "max sustained decided/s (lower bound)", format: (n) => `≥ ${fmt(n)}/s` },
   { key: "p99_at_max", label: "p99 at max sustained (ms)", format: fmtMs },
   { key: "p50_first", label: "p50 at the first step (ms)", format: fmtMs },
 ];
 /**
  * A staircase run's capacity figure, or null:
- * - max_sustained: the highest offered rate sustained;
- * - p99_at_max: the p99 of the step before the knee, the last step's when there is no knee and every step was
- *   assessed, null when the knee is the first step or max sustained is unknown;
+ * - max_sustained: the highest step that tracked cleanly (a lower bound);
+ * - p99_at_max: that step's p99, null when max sustained is unknown;
  * - p50_first: the first step's p50.
  */
 export function capacityMetric(r: Results | undefined, key: CapacityKey): number | null {
@@ -186,9 +185,8 @@ export function capacityMetric(r: Results | undefined, key: CapacityKey): number
   const lat = (i: number, k: "p50" | "p99") => { const s = st.steps[i]; return s && s.latency_ms.count > 0 ? s.latency_ms[k] : null; };
   if (key === "max_sustained") return st.max_sustained_per_s;
   if (key === "p50_first") return lat(0, "p50");
-  // no knee: the last step's p99 when every step was assessed; unknown when the search stopped early
-  if (!st.knee) return st.max_sustained_per_s === null ? null : lat(st.steps.length - 1, "p99");
-  return st.knee.step === 0 ? null : lat(st.knee.step - 1, "p99");
+  const at = st.steps.findIndex((s) => s.offered_per_s === st.max_sustained_per_s);
+  return st.max_sustained_per_s === null || at < 0 ? null : lat(at, "p99");
 }
 
 /** The CPU probe of a staircase run's first step, µs, or null. */

@@ -75,7 +75,7 @@ describe("RunPicker", () => {
     const run = within(r.getByRole("group", { name: "running" }));
     expect(run.getByLabelText("run live-b").textContent).toContain("running · intake");
     const rec = within(r.getByRole("group", { name: "recent" }));
-    await waitFor(() => expect(rec.getByLabelText("run old-1").textContent).toContain("max 400/s"));
+    await waitFor(() => expect(rec.getByLabelText("run old-1").textContent).toContain("max ≥ 400/s"));
     expect(rec.getByLabelText("run old-2").textContent).not.toContain("max");
   });
   test("with nothing followed, the newest running run is followed and the URL names it", async () => {
@@ -158,8 +158,9 @@ describe("Header (plan 13)", () => {
 describe("RunReport", () => {
   test("an ended staircase run shows its accounts, history, max sustained and knee", async () => {
     const r = render(<RunReport id="old-1" history={historyStore} />);
-    expect((await r.findByLabelText("max sustained")).textContent).toBe("400/s");
+    expect((await r.findByLabelText("max sustained")).textContent).toBe("≥ 400/s");
     expect(r.getByLabelText("knee").textContent).toMatch(/^step 3 \(600\/s\): decided\/s fell below 95% of offered/);
+    expect(r.getByLabelText("knee").textContent).not.toContain("host CPU");
     expect(r.getByText("1,000")).toBeTruthy();
   });
   test("results that fail to load say so", async () => {

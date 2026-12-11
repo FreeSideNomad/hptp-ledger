@@ -1,4 +1,5 @@
 import type { Staircase } from "../../api/types";
+import { kneeLabel } from "./knee";
 import { DASH, fmt, fmtMs } from "../live/format";
 
 const pct = (n: number | null) => (n === null ? DASH : `${(n * 100).toFixed(1)}%`);
@@ -13,7 +14,7 @@ export function StepTable({ stair }: { stair: Staircase }) {
       </thead>
       <tbody>
         {stair.steps.map((s) => {
-          const flags = [s.index === knee ? `knee (${stair.knee!.reason})` : "", s.order_bound ? "order-bound" : "", s.driver_lag ? "driver lag" : "",
+          const flags = [s.index === knee ? `knee (${kneeLabel(stair.knee!)})` : "", s.order_bound ? "order-bound" : "", s.driver_lag ? "driver lag" : "",
             !s.complete ? "incomplete" : "", stair.current_step === s.index ? "under way" : ""].filter(Boolean).join(", ");
           const none = s.latency_ms.count === 0;
           return (

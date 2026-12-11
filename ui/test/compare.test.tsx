@@ -47,13 +47,13 @@ describe("groups (plan 13)", () => {
     expect(volumeGroup(mk({ accounts: 10_000, history: 50 }))).toBe("10000|50");
     expect(volumeLabel(mk({ accounts: 10_000, history: 50 }))).toBe("10.0k acc · history 50/acc");
   });
-  test("capacity metrics: max sustained, p99 before the knee (null at the first step), p50 of the first step", () => {
+  test("capacity metrics: max sustained (a lower bound), its step's p99, p50 of the first step", () => {
     const r = mk();
     expect(capacityMetric(r, "max_sustained")).toBe(400);
-    expect(capacityMetric(r, "p99_at_max")).toBe(9.5); // knee at step 2: step 1's p99
+    expect(capacityMetric(r, "p99_at_max")).toBe(9.5); // max sustained 400/s is step 1: its p99
     expect(capacityMetric(r, "p50_first")).toBe(r.staircase!.steps[0]!.latency_ms.p50);
-    expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: { step: 0, reason: "latency" } } }, "p99_at_max")).toBeNull();
-    expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: null } }, "p99_at_max")).toBe(120);
+    // no knee, every step clean: the last step is the lower bound
+    expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: null, max_sustained_per_s: 800 } }, "p99_at_max")).toBe(120);
     // no knee because the search stopped early (an unassessed step): max sustained and its p99 are unknown
     expect(capacityMetric({ ...r, staircase: { ...r.staircase!, knee: null, max_sustained_per_s: null, assessed_steps: 2 } }, "p99_at_max")).toBeNull();
   });
@@ -98,7 +98,7 @@ describe("Compare", () => {
   test("an empty chart says why: no run, none passed, or none with the metric", () => {
     const unknown = mk(); unknown.staircase = { ...unknown.staircase!, knee: null, max_sustained_per_s: null, assessed_steps: 1 };
     const r = show({ a: unknown });
-    expect(r.getAllByText(/no passed staircase run has a max sustained decided\/s yet/).length).toBe(2);
+    expect(r.getAllByText(/no passed staircase run has a max sustained decided\/s \(lower bound\) yet: no step of theirs tracked cleanly/).length).toBe(2);
     cleanup();
     show({ a: mk() }, { a: "failed" });
     expect(screen.getAllByText(/no passed staircase run on a comparable machine yet/).length).toBe(2);

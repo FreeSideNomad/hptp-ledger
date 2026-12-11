@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { kneeLabel } from "../stair/knee";
 import { historyStore, useHistory } from "../../store/history";
 import { CAPACITY, capacityMetric, selColor, slowStair, stairKey, stairLabel, type CapacityKey } from "./groups";
 import { RunTable } from "./RunTable";
@@ -19,7 +20,10 @@ function seriesOf(caps: Cap[], group: (r: Results) => string, label: (r: Results
   return [...groups.entries()].map(([key, cs], i) => ({
     id: key, color: LINE_COLORS[i % LINE_COLORS.length]!,
     label: plans > 1 ? `${stairLabel(cs[0]!.res)} · ${label(cs[0]!.res)}` : label(cs[0]!.res),
-    points: cs.flatMap((c) => { const xv = x(c.res); return xv === null ? [] : [{ x: xv, y: c.y, title: c.id, onClick: () => select(c.id) }]; }),
+    points: cs.flatMap((c) => {
+      const xv = x(c.res), k = c.res.staircase?.knee;
+      return xv === null ? [] : [{ x: xv, y: c.y, title: `${c.id}${k ? ` · knee: ${kneeLabel(k)}` : ""}`, onClick: () => select(c.id) }];
+    }),
   }));
 }
 
@@ -61,7 +65,7 @@ export function Compare() {
   const passed = stair.filter(({ item }) => item.state === "passed" && (showSlow || !slow.has(item.run_id)));
   const none = stair.length === 0 ? "no staircase runs yet"
     : passed.length === 0 ? "no passed staircase run on a comparable machine yet (see show slow runs)"
-    : `no passed staircase run has a ${def.label} yet: each stopped assessing before its knee (see the step table)`;
+    : `no passed staircase run has a ${def.label} yet: no step of theirs tracked cleanly (see the step table)`;
   const vsAccounts = seriesOf(caps, (r) => `${stairKey(r)}|${r.params.history_commands_per_account ?? 0}`,
     (r) => `history ${fmt(r.params.history_commands_per_account ?? 0)}/acc`, (r) => r.params.accounts, select);
   const vsHistory = seriesOf(caps, (r) => `${stairKey(r)}|${r.params.accounts}`, (r) => `${fmt(r.params.accounts)} acc`, (r) => r.ledger_rows_start ?? null, select);
