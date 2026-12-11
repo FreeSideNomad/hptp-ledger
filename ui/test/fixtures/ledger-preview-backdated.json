@@ -1,0 +1,572 @@
+{
+    "outcome": {
+        "status": "accepted",
+        "booking_date": "2027-01-08",
+        "value_date": "2027-01-05"
+    },
+    "as_of": 14,
+    "business_date": "2027-01-08",
+    "rolled": [],
+    "postings": [
+        {
+            "sequence": 9,
+            "transaction_type": "withdrawal",
+            "value_date": "2027-01-05",
+            "amount": "300",
+            "system_generated": false,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [
+                {
+                    "name": "balance",
+                    "amount": "700"
+                }
+            ]
+        },
+        {
+            "sequence": 10,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-05",
+            "amount": "-0.0123287671",
+            "system_generated": true,
+            "parent": 9,
+            "adjustment": true,
+            "positions_after": [
+                {
+                    "name": "accrued",
+                    "amount": "0.1684931507"
+                }
+            ]
+        },
+        {
+            "sequence": 11,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-06",
+            "amount": "-0.0123287671",
+            "system_generated": true,
+            "parent": 9,
+            "adjustment": true,
+            "positions_after": [
+                {
+                    "name": "accrued",
+                    "amount": "0.1684931507"
+                }
+            ]
+        },
+        {
+            "sequence": 12,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-07",
+            "amount": "-0.0123287671",
+            "system_generated": true,
+            "parent": 9,
+            "adjustment": true,
+            "positions_after": [
+                {
+                    "name": "accrued",
+                    "amount": "0.1684931507"
+                }
+            ]
+        }
+    ],
+    "before": {
+        "open_day": "2027-01-08",
+        "positions": [
+            {
+                "name": "balance",
+                "amount": "1750"
+            },
+            {
+                "name": "accrued",
+                "amount": "0.205479452"
+            },
+            {
+                "name": "interest_paid",
+                "amount": "0"
+            },
+            {
+                "name": "tax_withheld",
+                "amount": "0"
+            },
+            {
+                "name": "fees_charged",
+                "amount": "0"
+            },
+            {
+                "name": "fees_waived",
+                "amount": "0"
+            },
+            {
+                "name": "min_monthly_balance",
+                "amount": "0"
+            }
+        ],
+        "days": [
+            {
+                "day": "2027-01-04",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-05",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1000"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.0410958904"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-06",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1000"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.0821917808"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-07",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1500"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.1438356164"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-08",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1500"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.205479452"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            }
+        ],
+        "pending": {
+            "day": "2027-01-08",
+            "postings": [
+                {
+                    "sequence": 9,
+                    "transaction_type": "accrual",
+                    "value_date": "2027-01-08",
+                    "amount": "0.0719178082",
+                    "system_generated": true,
+                    "parent": null,
+                    "adjustment": false,
+                    "positions_after": [
+                        {
+                            "name": "accrued",
+                            "amount": "0.2773972602"
+                        }
+                    ]
+                }
+            ],
+            "positions": [
+                {
+                    "name": "balance",
+                    "amount": "1750"
+                },
+                {
+                    "name": "accrued",
+                    "amount": "0.2773972602"
+                },
+                {
+                    "name": "interest_paid",
+                    "amount": "0"
+                },
+                {
+                    "name": "tax_withheld",
+                    "amount": "0"
+                },
+                {
+                    "name": "fees_charged",
+                    "amount": "0"
+                },
+                {
+                    "name": "fees_waived",
+                    "amount": "0"
+                },
+                {
+                    "name": "min_monthly_balance",
+                    "amount": "0"
+                }
+            ]
+        }
+    },
+    "after": {
+        "open_day": "2027-01-08",
+        "positions": [
+            {
+                "name": "balance",
+                "amount": "1450"
+            },
+            {
+                "name": "accrued",
+                "amount": "0.1684931507"
+            },
+            {
+                "name": "interest_paid",
+                "amount": "0"
+            },
+            {
+                "name": "tax_withheld",
+                "amount": "0"
+            },
+            {
+                "name": "fees_charged",
+                "amount": "0"
+            },
+            {
+                "name": "fees_waived",
+                "amount": "0"
+            },
+            {
+                "name": "min_monthly_balance",
+                "amount": "0"
+            }
+        ],
+        "days": [
+            {
+                "day": "2027-01-04",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-05",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1000"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.0410958904"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-06",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "700"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.0698630137"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-07",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1200"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.1191780822"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            },
+            {
+                "day": "2027-01-08",
+                "positions": [
+                    {
+                        "name": "balance",
+                        "amount": "1200"
+                    },
+                    {
+                        "name": "accrued",
+                        "amount": "0.1684931507"
+                    },
+                    {
+                        "name": "interest_paid",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "tax_withheld",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_charged",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "fees_waived",
+                        "amount": "0"
+                    },
+                    {
+                        "name": "min_monthly_balance",
+                        "amount": "0"
+                    }
+                ]
+            }
+        ],
+        "pending": {
+            "day": "2027-01-08",
+            "postings": [
+                {
+                    "sequence": 13,
+                    "transaction_type": "accrual",
+                    "value_date": "2027-01-08",
+                    "amount": "0.0595890411",
+                    "system_generated": true,
+                    "parent": null,
+                    "adjustment": false,
+                    "positions_after": [
+                        {
+                            "name": "accrued",
+                            "amount": "0.2280821918"
+                        }
+                    ]
+                }
+            ],
+            "positions": [
+                {
+                    "name": "balance",
+                    "amount": "1450"
+                },
+                {
+                    "name": "accrued",
+                    "amount": "0.2280821918"
+                },
+                {
+                    "name": "interest_paid",
+                    "amount": "0"
+                },
+                {
+                    "name": "tax_withheld",
+                    "amount": "0"
+                },
+                {
+                    "name": "fees_charged",
+                    "amount": "0"
+                },
+                {
+                    "name": "fees_waived",
+                    "amount": "0"
+                },
+                {
+                    "name": "min_monthly_balance",
+                    "amount": "0"
+                }
+            ]
+        }
+    }
+}

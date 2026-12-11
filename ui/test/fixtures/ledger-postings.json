@@ -1,0 +1,113 @@
+{
+    "postings": [
+        {
+            "sequence": 8,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-07",
+            "amount": "0.0205479452",
+            "system_generated": true,
+            "parent": 6,
+            "adjustment": true,
+            "positions_after": [],
+            "booking_date": "2027-01-08",
+            "txn_id": "0b255556-e546-4b08-a48b-f48546089243"
+        },
+        {
+            "sequence": 7,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-06",
+            "amount": "0.0205479452",
+            "system_generated": true,
+            "parent": 6,
+            "adjustment": true,
+            "positions_after": [],
+            "booking_date": "2027-01-08",
+            "txn_id": "0b255556-e546-4b08-a48b-f48546089243"
+        },
+        {
+            "sequence": 6,
+            "transaction_type": "deposit",
+            "value_date": "2027-01-06",
+            "amount": "500",
+            "system_generated": false,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-08",
+            "txn_id": "0b255556-e546-4b08-a48b-f48546089243"
+        },
+        {
+            "sequence": 5,
+            "transaction_type": "deposit",
+            "value_date": "2027-01-08",
+            "amount": "250",
+            "system_generated": false,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-08",
+            "txn_id": "cef4c0a6-9b5f-4bf5-8e93-f7936f897dbe"
+        },
+        {
+            "sequence": 4,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-07",
+            "amount": "0.0410958904",
+            "system_generated": true,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-07",
+            "txn_id": null
+        },
+        {
+            "sequence": 3,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-06",
+            "amount": "0.0410958904",
+            "system_generated": true,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-06",
+            "txn_id": null
+        },
+        {
+            "sequence": 2,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-05",
+            "amount": "0.0410958904",
+            "system_generated": true,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-05",
+            "txn_id": null
+        },
+        {
+            "sequence": 1,
+            "transaction_type": "accrual",
+            "value_date": "2027-01-04",
+            "amount": "0.0410958904",
+            "system_generated": true,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-04",
+            "txn_id": null
+        },
+        {
+            "sequence": 0,
+            "transaction_type": "deposit",
+            "value_date": "2027-01-04",
+            "amount": "1000",
+            "system_generated": false,
+            "parent": null,
+            "adjustment": false,
+            "positions_after": [],
+            "booking_date": "2027-01-04",
+            "txn_id": "887d6927-b2c2-4916-ac96-2b38f69b409e"
+        }
+    ],
+    "next": null
+}

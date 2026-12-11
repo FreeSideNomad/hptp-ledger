@@ -12,18 +12,25 @@ import { RunPicker } from "./ui/picker/RunPicker";
 import { runStore } from "./store/run";
 import { Compare } from "./ui/history/History";
 import { ProfileScreen } from "./ui/profile/ProfileScreen";
+import { createLedger } from "./api/ledger";
+import { Accounts, accountInUrl } from "./ui/accounts/Accounts";
+import { ProductView } from "./ui/accounts/ProductView";
 
-type Screen = "live" | "history" | "profile";
+type Screen = "live" | "history" | "profile" | "accounts" | "product";
+
+const ledger = createLedger();
 
 function App() {
-  const [screen, setScreen] = useState<Screen>("live");
+  // `?account=<n>` opens that account
+  const [screen, setScreen] = useState<Screen>(accountInUrl() === null ? "live" : "accounts");
   const nav = (s: Screen, label: string) => (
     <button type="button" aria-current={screen === s ? "page" : undefined} onClick={() => setScreen(s)}>{label}</button>
   );
   return (
     <div className="app">
-      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "Compare")}{nav("profile", "Profile")}</nav>
-      {screen === "live" ? <LiveRun panel={<RunPicker pinned={followed} />} /> : screen === "history" ? <Compare /> : <ProfileScreen />}
+      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "Compare")}{nav("profile", "Profile")}{nav("accounts", "Accounts")}{nav("product", "Account type")}</nav>
+      {screen === "live" ? <LiveRun panel={<RunPicker pinned={followed} />} /> : screen === "history" ? <Compare /> : screen === "profile" ? <ProfileScreen />
+        : screen === "accounts" ? <Accounts ledger={ledger} /> : <ProductView ledger={ledger} />}
     </div>
   );
 }

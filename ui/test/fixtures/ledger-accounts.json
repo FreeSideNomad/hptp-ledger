@@ -1,0 +1,287 @@
+{
+    "accounts": [
+        {
+            "id": 1,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-08",
+            "day_end_failed": null,
+            "version": 14,
+            "balance": {
+                "name": "balance",
+                "amount": "1750"
+            }
+        },
+        {
+            "id": 2,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 3,
+            "balance": {
+                "name": "balance",
+                "amount": "1849.75"
+            }
+        },
+        {
+            "id": 3,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-08",
+            "day_end_failed": null,
+            "version": 12,
+            "balance": {
+                "name": "balance",
+                "amount": "3250"
+            }
+        },
+        {
+            "id": 4,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 3,
+            "balance": {
+                "name": "balance",
+                "amount": "3849.75"
+            }
+        },
+        {
+            "id": 5,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-08",
+            "day_end_failed": null,
+            "version": 11,
+            "balance": {
+                "name": "balance",
+                "amount": "5250"
+            }
+        },
+        {
+            "id": 6,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 3,
+            "balance": {
+                "name": "balance",
+                "amount": "5849.75"
+            }
+        },
+        {
+            "id": 7,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "7000"
+            }
+        },
+        {
+            "id": 8,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "8000"
+            }
+        },
+        {
+            "id": 9,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "9000"
+            }
+        },
+        {
+            "id": 10,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "10000"
+            }
+        },
+        {
+            "id": 11,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "11000"
+            }
+        },
+        {
+            "id": 12,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "12000"
+            }
+        },
+        {
+            "id": 13,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "13000"
+            }
+        },
+        {
+            "id": 14,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "14000"
+            }
+        },
+        {
+            "id": 15,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "15000"
+            }
+        },
+        {
+            "id": 16,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "16000"
+            }
+        },
+        {
+            "id": 17,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "17000"
+            }
+        },
+        {
+            "id": 18,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "18000"
+            }
+        },
+        {
+            "id": 19,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "19000"
+            }
+        },
+        {
+            "id": 20,
+            "transit_id": 1,
+            "product": "everyday_savings",
+            "product_version": 2,
+            "opened_on": "2027-01-04",
+            "open_day": "2027-01-04",
+            "day_end_failed": null,
+            "version": 2,
+            "balance": {
+                "name": "balance",
+                "amount": "20000"
+            }
+        }
+    ],
+    "next": null,
+    "scanned_to": 20,
+    "estimate": null
+}
