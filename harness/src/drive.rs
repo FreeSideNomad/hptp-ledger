@@ -16,6 +16,7 @@
 //! or no answer. A command never answered finally, or answered otherwise than the model
 //! predicts, is a V3 finding and the run goes on: the barrier waits only for what was decided.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +40,7 @@ use crate::outputs::{self, Outputs};
 use crate::preflight;
 use crate::profile::{Load, Profile, StackKind};
 use crate::stack::{ARCHIVE_BUCKET, Stack};
+use crate::stair::{self, STAIR_MAX_IN_FLIGHT, StairPlan, late_cause};
 use crate::stall;
 use crate::verify::{self, Allowed, Check, ExpectedAnswer, Finding, OutcomeKind, Reply, Rule};
 
@@ -438,6 +440,54 @@ impl Spread {
     }
 }
 
+/// A stair command's slot (plan 13 spec, "The schedule"): when it is due, the account's previous
+/// command's final answer (Unix ms), and what of it was fed to the stair's figures, each once.
+/// A duplicate's second copy runs in the same slot.
+struct Slot {
+    due: Instant,
+    due_ms: i64,
+    prev_answered_ms: Option<i64>,
+    sent: Cell<bool>,
+    decided: Cell<bool>,
+    errored: Cell<bool>,
+}
+
+tokio::task_local! {
+    /// The slot of the stair command being sent; unset outside the stair.
+    static SLOT: Slot;
+}
+
+/// The stair day's schedule for one account: its commands' slot numbers ([`stair::round_robin`])
+/// on the plan's times from the commands phase's start.
+struct StairSlots<'a> {
+    plan: &'a StairPlan,
+    start: Instant,
+    start_ms: i64,
+    seqs: &'a [u64],
+}
+
+impl StairSlots<'_> {
+    /// Command `j`'s slot, the account's previous command answered at `prev_answered_ms`.
+    fn slot(&self, j: usize, prev_answered_ms: Option<i64>) -> Slot {
+        let off_us = self.plan.slot_offset_us(self.seqs[j]);
+        Slot {
+            due: self.start + Duration::from_micros(off_us),
+            due_ms: self.start_ms + (off_us / 1000) as i64,
+            prev_answered_ms,
+            sent: Cell::new(false),
+            decided: Cell::new(false),
+            errored: Cell::new(false),
+        }
+    }
+}
+
+/// Whether a stair send that returned with `last` (the last attempt's status), `final_` or not,
+/// is an error: no final answer (the resend limit, after no answer, a `5xx` or a `429`). A final
+/// `400`, `404` or `409` is what the generator meant.
+fn stair_error_of(last: Option<u16>, final_: bool) -> bool {
+    !final_ || last.is_none()
+}
+
 pub struct Driver {
     profile: Profile,
     generator: Generator,
@@ -492,6 +542,8 @@ pub struct Driver {
     measure: Mutex<Option<Arc<Measure>>>,
     /// Whether preflight's topic part has run (once `events` exists).
     topic_checked: AtomicBool,
+    /// The stair's requests in flight, at most [`STAIR_MAX_IN_FLIGHT`].
+    stair_permits: tokio::sync::Semaphore,
 }
 
 impl Driver {
@@ -543,6 +595,7 @@ impl Driver {
             applied: Mutex::new(Vec::new()),
             measure: Mutex::new(None),
             topic_checked: AtomicBool::new(false),
+            stair_permits: tokio::sync::Semaphore::new(STAIR_MAX_IN_FLIGHT),
         }
     }
 
@@ -680,14 +733,17 @@ impl Driver {
         body: &Value,
         txn_id: Uuid,
     ) -> (Option<Reply>, Vec<Answer>) {
-        // open loop: the command is due at its slot, and its latency counts from there, however
-        // late the account's previous answer let it be sent (no coordinated omission)
-        let slot = self
-            .arrivals
-            .lock()
-            .expect("the arrivals")
-            .as_mut()
-            .map(Arrivals::take);
+        // open loop and the stair: the command is due at its slot, and its latency counts from
+        // there, however late the account's previous answer let it be sent (no coordinated
+        // omission). A stair command's slot is its scope's; an open loop's the next one.
+        let stair_due = SLOT.try_with(|s| s.due).ok();
+        let slot = stair_due.or_else(|| {
+            self.arrivals
+                .lock()
+                .expect("the arrivals")
+                .as_mut()
+                .map(Arrivals::take)
+        });
         let due = match slot {
             Some(at) => {
                 tokio::time::sleep_until(at.into()).await;
@@ -695,6 +751,18 @@ impl Driver {
             }
             None => Instant::now(),
         };
+        // the stair's in-flight cap, held to the end of the send; waiting for it makes the send
+        // late (the driver's cause)
+        let _permit = match stair_due {
+            Some(_) => Some(
+                self.stair_permits
+                    .acquire()
+                    .await
+                    .expect("the stair's permits are never closed"),
+            ),
+            None => None,
+        };
+        self.stair_sent();
         let start = Instant::now();
         let mut backoff = FIRST_BACKOFF;
         let mut answers = Vec::new();
@@ -744,24 +812,59 @@ impl Driver {
             self.answers.add(status, answers.len());
             if let Some(s) = status.filter(|s| !discarded && verify::is_final(*s, label.as_deref()))
             {
+                let lat = latency(due, Instant::now());
                 if verify::decided(s)
                     && let Some(m) = self.measure()
                 {
                     m.decided(
                         now_ms(),
-                        latency(due, Instant::now()),
+                        lat,
                         kind_of(path),
                         label.as_deref().unwrap_or("none"),
                     );
                 }
+                self.stair_answered(Some(s), true, lat);
                 return (last_reply(&answers), answers);
             }
             if start.elapsed() + backoff > self.resend_limit {
+                self.stair_answered(status, false, latency(due, Instant::now()));
                 return (last_reply(&answers), answers);
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+    }
+
+    /// In a stair slot, its first send: counted in its step, late or not and why.
+    fn stair_sent(&self) {
+        let Some(m) = self.measure() else { return };
+        let _ = SLOT.try_with(|s| {
+            if !s.sent.replace(true) {
+                m.stair_sent(s.due_ms, late_cause(s.due_ms, now_ms(), s.prev_answered_ms));
+            }
+        });
+    }
+
+    /// In a stair slot, how a send ended (its last status, final or not, `latency` from the
+    /// slot): its step's decided or error, once for the slot.
+    fn stair_answered(&self, last: Option<u16>, final_: bool, latency: Duration) {
+        let Some(m) = self.measure() else { return };
+        let _ = SLOT.try_with(|s| {
+            if s.decided.get() || s.errored.get() {
+                return;
+            }
+            match last {
+                Some(status) if final_ && verify::decided(status) => {
+                    s.decided.set(true);
+                    m.stair_decided(s.due_ms, latency, status == 422);
+                }
+                _ if stair_error_of(last, final_) => {
+                    s.errored.set(true);
+                    m.stair_error(s.due_ms);
+                }
+                _ => {}
+            }
+        });
     }
 
     async fn admin(&self) -> Result<tokio_postgres::Client, DriveError> {
@@ -1233,6 +1336,7 @@ impl Driver {
         let product_change = steps.iter().any(|s| matches!(s, Step::RestartLedger(_)));
         let mut intake_from = None;
         let mut wal_from = None;
+        let stair_day = self.profile.stair_day() == Some(day);
         for step in steps {
             control.set_phase(match step {
                 Step::Clock | Step::Intake(_) => Phase::Intake,
@@ -1241,6 +1345,12 @@ impl Driver {
             });
             match step {
                 Step::Clock => {
+                    if self.profile.stair_day() == Some(day)
+                        && let Some(m) = self.measure()
+                    {
+                        // the history's size, before the stair day (plan 13 spec, 1.7)
+                        m.set_ledger_rows_start(ledger_rows_estimate(admin).await);
+                    }
                     self.set_clock(admin, day).await?;
                     if let Some(m) = self.measure() {
                         m.clock_moved(day, now_ms(), product_change);
@@ -1271,11 +1381,12 @@ impl Driver {
                 Step::RollCohortB => self.roll_cohort_b(day).await?,
                 Step::ResendRepaired => self.resend_repaired(day).await?,
                 Step::Intake(kills) => {
-                    if self.profile.is_measured_day(day) {
+                    // the stair day's window is its commands phase, marked in the intake
+                    if self.profile.is_measured_day(day) && !stair_day {
                         wal_from = self.wal_mark(admin).await;
                     }
                     intake_from = Some(now_ms());
-                    self.intake(control, day, &kills).await?
+                    self.intake(control, admin, day, &kills).await?
                 }
                 Step::Barrier => {
                     self.barrier(day).await?;
@@ -1287,6 +1398,7 @@ impl Driver {
                     // staircase's: its stair day only, plan 13)
                     if let (Some(from), Some(m)) = (intake_from, self.measure())
                         && self.profile.is_measured_day(day)
+                        && !stair_day
                     {
                         // `pg_stat_wal` at the same two edges (sync-posting spec, "What is
                         // measured"): the window is known only now
@@ -1500,13 +1612,14 @@ impl Driver {
     async fn intake(
         &self,
         control: &Run,
+        admin: &tokio_postgres::Client,
         day: Date,
         kills: &[(Kill, When)],
     ) -> Result<(), DriveError> {
         // openings, their ids from the `201` bodies
         // open loop: the openings' own arrival schedule, from the intake's start
         self.schedule_arrivals();
-        let r = self.intake_steps(control, day, kills).await;
+        let r = self.intake_steps(control, admin, day, kills).await;
         *self.arrivals.lock().expect("the arrivals") = None;
         r
     }
@@ -1520,6 +1633,7 @@ impl Driver {
     async fn intake_steps(
         &self,
         control: &Run,
+        admin: &tokio_postgres::Client,
         day: Date,
         kills: &[(Kill, When)],
     ) -> Result<(), DriveError> {
@@ -1602,52 +1716,45 @@ impl Driver {
             .into_iter()
             .map(|(m, txn)| (m.number, txn))
             .collect();
+        // the stair day (plan 13): every account at once, each command at its round-robin slot
+        let stair = match self.profile.load {
+            Load::Staircase(plan) if self.profile.stair_day() == Some(day) => Some(plan),
+            _ => None,
+        };
+        let seqs: Vec<Vec<u64>> = match stair {
+            Some(_) => {
+                stair::round_robin(&accounts.iter().map(|(_, c)| c.len()).collect::<Vec<_>>())
+            }
+            None => vec![],
+        };
+        let measure = self.measure();
+        // the commands phase is the stair day's measured window: its WAL marks at its edges
+        let wal_from = match stair {
+            Some(_) => self.wal_mark(admin).await,
+            None => None,
+        };
+        let start = Instant::now() + Duration::from_millis(200);
+        let start_ms = now_ms() + 200;
+        if let (Some(plan), Some(m)) = (stair, &measure) {
+            m.stair(plan, start_ms);
+        }
         let base = self.sent.load(Ordering::SeqCst);
         let done = AtomicBool::new(false);
         let failed = Mutex::new(None);
         let send = async {
-            futures::stream::iter(accounts)
-                .for_each_concurrent(workers, |(p, cmds)| {
+            futures::stream::iter(accounts.into_iter().enumerate())
+                // the stair has no worker cap: its slots set the rate
+                .for_each_concurrent(stair.is_none().then_some(workers), |(k, (p, cmds))| {
                     let (failed, flagged) = (&failed, &flagged);
+                    let slots = stair.as_ref().map(|plan| StairSlots {
+                        plan,
+                        start,
+                        start_ms,
+                        seqs: &seqs[k],
+                    });
                     async move {
-                        let id = self.id(p.opening_txn).filter(|_| self.holds(p.opening_txn));
-                        let Some(id) = id else {
-                            // its opening is a V3 finding of its own
-                            self.skip(
-                                Finding::new(
-                                    Check::V3,
-                                    format!(
-                                        "{} commands for account number {} not sent: its \
-                                         opening {} was not decided",
-                                        cmds.len(),
-                                        p.number,
-                                        p.opening_txn
-                                    ),
-                                )
-                                .day(day),
-                            );
-                            return;
-                        };
-                        let mut answered: HashMap<Uuid, Option<u16>> = HashMap::new();
-                        for c in &cmds {
-                            match self.command(p, id, day, c, &answered).await {
-                                Ok(status) => {
-                                    answered.entry(c.txn_id).or_insert(status);
-                                }
-                                Err(e) => {
-                                    *failed.lock().expect("the failure") = Some(e);
-                                    return;
-                                }
-                            }
-                        }
-                        // the threshold deposit flags the account (the fault schedule)
-                        if let Some(txn) = flagged.get(&p.number)
-                            && answered.get(txn).copied().flatten() == Some(200)
-                        {
-                            self.feed(ModelOp::Flag {
-                                key: p.opening_txn,
-                                day,
-                            });
+                        if let Err(e) = self.account_commands(p, &cmds, day, flagged, slots).await {
+                            *failed.lock().expect("the failure") = Some(e);
                         }
                     }
                 })
@@ -1691,10 +1798,76 @@ impl Driver {
             Ok::<(), DriveError>(())
         };
         let ((), killed) = tokio::join!(send, kill);
+        if let (Some(_), Some(m)) = (stair, &measure) {
+            let end_ms = now_ms();
+            m.stair_end(end_ms);
+            m.intake(day, start_ms, end_ms);
+            if let (Some(a), Some(b)) = (wal_from, self.wal_mark(admin).await) {
+                m.wal_window(start_ms, end_ms, a, b);
+            }
+        }
         if let Some(e) = failed.into_inner().expect("the failure") {
             return Err(e);
         }
         killed
+    }
+
+    /// One account's commands of `day`, in order (`slots`: on the stair day, each at its slot);
+    /// the threshold deposit's flag after them. An account whose opening was not decided sends
+    /// nothing (a V3 finding). An error aborts the run.
+    async fn account_commands(
+        &self,
+        p: &AccountPlan,
+        cmds: &[Planned],
+        day: Date,
+        flagged: &HashMap<u32, Uuid>,
+        slots: Option<StairSlots<'_>>,
+    ) -> Result<(), DriveError> {
+        let id = self.id(p.opening_txn).filter(|_| self.holds(p.opening_txn));
+        let Some(id) = id else {
+            // its opening is a V3 finding of its own
+            self.skip(
+                Finding::new(
+                    Check::V3,
+                    format!(
+                        "{} commands for account number {} not sent: its opening {} was not \
+                         decided",
+                        cmds.len(),
+                        p.number,
+                        p.opening_txn
+                    ),
+                )
+                .day(day),
+            );
+            return Ok(());
+        };
+        let mut answered: HashMap<Uuid, Option<u16>> = HashMap::new();
+        // the previous command's final answer: a late send's cause on the stair
+        let mut prev_answered_ms = None;
+        for (j, c) in cmds.iter().enumerate() {
+            let status = match &slots {
+                Some(s) => {
+                    SLOT.scope(
+                        s.slot(j, prev_answered_ms),
+                        self.command(p, id, day, c, &answered),
+                    )
+                    .await?
+                }
+                None => self.command(p, id, day, c, &answered).await?,
+            };
+            prev_answered_ms = Some(now_ms());
+            answered.entry(c.txn_id).or_insert(status);
+        }
+        // the threshold deposit flags the account (the fault schedule)
+        if let Some(txn) = flagged.get(&p.number)
+            && answered.get(txn).copied().flatten() == Some(200)
+        {
+            self.feed(ModelOp::Flag {
+                key: p.opening_txn,
+                day,
+            });
+        }
+        Ok(())
     }
 
     /// The barrier: every decided command's outcome event, and every account's previous day
@@ -2119,6 +2292,19 @@ impl Driver {
     }
 }
 
+/// `ledger_entry`'s live rows as the statistics count them (`pg_stat_user_tables`): instant, no
+/// scan; `None` when it cannot be read.
+async fn ledger_rows_estimate(admin: &tokio_postgres::Client) -> Option<i64> {
+    admin
+        .query_one(
+            "SELECT sum(n_live_tup)::bigint FROM pg_stat_user_tables WHERE relname = 'ledger_entry'",
+            &[],
+        )
+        .await
+        .ok()
+        .and_then(|r| r.get::<_, Option<i64>>(0))
+}
+
 /// An open loop's arrival schedule (spec, "Load shape"): the n-th command of an intake is due
 /// at its start + n / rate, whatever the answers. A slot already past is taken as it is: the
 /// schedule never moves to now, so a slow answer shows in the latency of the commands after it.
@@ -2310,6 +2496,43 @@ mod tests {
         assert!(!p.stalled(1, 200, t0 + SEC * 100));
         assert!(!p.stalled(1, 200, t0 + SEC * 100 + STALL_LIMIT));
         assert!(p.stalled(1, 200, t0 + SEC * 101 + STALL_LIMIT));
+    }
+
+    #[test]
+    fn a_stair_error_is_a_send_left_without_a_final_answer() {
+        // a final 400, 404 or 409 is what the generator meant: no error
+        assert!(!stair_error_of(Some(400), true));
+        assert!(!stair_error_of(Some(409), true));
+        assert!(!stair_error_of(Some(200), true));
+        // no answer, or a 503 at the resend limit
+        assert!(stair_error_of(None, false));
+        assert!(stair_error_of(Some(503), false));
+    }
+
+    #[test]
+    fn a_slot_is_due_at_its_offset_from_the_stairs_start() {
+        let plan = StairPlan {
+            start: 100.0,
+            step: 100.0,
+            steps: 2,
+            step_secs: 20,
+            warmup_secs: 0,
+            history_c: 4,
+        };
+        let start = Instant::now();
+        let slots = StairSlots {
+            plan: &plan,
+            start,
+            start_ms: 1_000_000,
+            seqs: &[0, 2_001],
+        };
+        let a = slots.slot(0, None);
+        assert_eq!((a.due, a.due_ms), (start, 1_000_000));
+        // seq 2,001: step 1's second slot, 20 s + 5 ms in
+        let b = slots.slot(1, Some(1_000_100));
+        assert_eq!(b.due, start + Duration::from_micros(20_005_000));
+        assert_eq!(b.due_ms, 1_020_005);
+        assert_eq!(b.prev_answered_ms, Some(1_000_100));
     }
 
     /// The driver against a fake command API (sync-posting spec, "Sending"): an in-process axum
@@ -2771,6 +2994,103 @@ c = 1
                 let r = commands.iter().find(|r| r.sent.txn_id == c.txn_id).unwrap();
                 assert!(!r.sent.unpredictable, "{:?}", c.kind);
             }
+        }
+
+        fn one_step() -> StairPlan {
+            StairPlan {
+                start: 100.0,
+                step: 100.0,
+                steps: 1,
+                step_secs: 20,
+                warmup_secs: 0,
+                history_c: 1,
+            }
+        }
+
+        /// A stair on `h`'s driver from `start_ms`.
+        fn stair(h: &Harness, start_ms: i64) -> Arc<Measure> {
+            let m = Arc::new(Measure::default());
+            m.stair(one_step(), start_ms);
+            *h.driver.measure.lock().unwrap() = Some(m.clone());
+            m
+        }
+
+        fn slot(due: Instant, due_ms: i64, prev: Option<i64>) -> Slot {
+            Slot {
+                due,
+                due_ms,
+                prev_answered_ms: prev,
+                sent: Cell::new(false),
+                decided: Cell::new(false),
+                errored: Cell::new(false),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stair_command_waits_for_its_slot_and_counts_once_in_its_step() {
+            let h = start(Arc::new(|_, _, _| accepted("deposited"))).await;
+            let start_ms = now_ms();
+            let m = stair(&h, start_ms);
+            let txn = Uuid::now_v7();
+            let due = Instant::now() + Duration::from_millis(300);
+            let path = "/accounts/7/deposits";
+            let attempts = SLOT
+                .scope(slot(due, start_ms + 300, None), async {
+                    let (_, attempts) = h.driver.send(path, &body(txn), txn).await;
+                    // a duplicate's second copy: the same slot, not counted again
+                    h.driver.send(path, &body(txn), txn).await;
+                    attempts
+                })
+                .await;
+            assert!(attempts[0].at_ms >= start_ms + 300, "{attempts:?}");
+            let s = m.staircase(now_ms()).unwrap();
+            let step = &s.steps[0];
+            assert_eq!(step.latency_ms.count, 1, "{step:?}");
+            assert_eq!(step.errors, 0);
+            assert_eq!(step.order_late_share, Some(0.0));
+            assert_eq!(step.driver_late_share, Some(0.0));
+            // outside a slot, a send feeds no step
+            h.driver.send(path, &body(Uuid::now_v7()), txn).await;
+            assert_eq!(m.staircase(now_ms()).unwrap().steps[0].latency_ms.count, 1);
+        }
+
+        #[tokio::test]
+        async fn a_late_slot_is_late_by_its_cause() {
+            let h = start(Arc::new(|_, _, _| accepted("deposited"))).await;
+            let start_ms = now_ms() - 2_000;
+            let m = stair(&h, start_ms);
+            let path = "/accounts/7/deposits";
+            let now = Instant::now();
+            // a second late: the account's previous command answered after this one's slot
+            let (due_ms, txn) = (start_ms + 1_000, Uuid::now_v7());
+            SLOT.scope(slot(now, due_ms, Some(due_ms + 10)), async {
+                h.driver.send(path, &body(txn), txn).await
+            })
+            .await;
+            // late with the previous command answered in time: the driver's
+            let txn = Uuid::now_v7();
+            SLOT.scope(slot(now, due_ms, Some(due_ms - 10)), async {
+                h.driver.send(path, &body(txn), txn).await
+            })
+            .await;
+            let step = &m.staircase(now_ms()).unwrap().steps[0];
+            assert_eq!(step.order_late_share, Some(0.5));
+            assert_eq!(step.driver_late_share, Some(0.5));
+        }
+
+        #[tokio::test]
+        async fn a_stair_command_never_answered_finally_is_an_error() {
+            let h = start(Arc::new(|_, _, _| unknown())).await;
+            let start_ms = now_ms();
+            let m = stair(&h, start_ms);
+            let txn = Uuid::now_v7();
+            let path = "/accounts/7/deposits";
+            SLOT.scope(slot(Instant::now(), start_ms, None), async {
+                h.driver.send(path, &body(txn), txn).await
+            })
+            .await;
+            let step = &m.staircase(now_ms()).unwrap().steps[0];
+            assert_eq!((step.errors, step.latency_ms.count), (1, 0));
         }
     }
 }
