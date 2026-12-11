@@ -142,6 +142,24 @@ pub async fn operator(url: &str) -> Result<Client, Error> {
     Ok(c)
 }
 
+/// The query connection's `application_name`.
+pub const QUERY_NAME: &str = "query";
+/// The query connection's `statement_timeout`: a view or a dry-run's reads.
+pub const QUERY_STATEMENT_TIMEOUT: &str = "5s";
+
+/// The query API's connection (account UI): read-only by default, so nothing it runs can
+/// write, with a short statement timeout.
+pub async fn query(url: &str) -> Result<Client, Error> {
+    let c = connect_as(url, QUERY_NAME).await?;
+    c.batch_execute(&format!(
+        "SET default_transaction_read_only = on; \
+         SET statement_timeout = '{QUERY_STATEMENT_TIMEOUT}'; \
+         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
+}
+
 /// The sweep's connection.
 pub async fn sweep(url: &str) -> Result<Client, Error> {
     let c = connect_as(url, SWEEP_NAME).await?;

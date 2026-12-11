@@ -557,6 +557,8 @@ async fn spawn_service(
         api_db_connections,
         prepared_statements: false,
         deadline: Duration::from_secs(5),
+        query_addr: None,
+        query_database_url: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(service::app::serve(config, command, operator, async {

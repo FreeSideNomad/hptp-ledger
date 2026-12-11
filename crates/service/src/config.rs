@@ -44,6 +44,12 @@ pub struct Config {
     /// `API_REQUEST_DEADLINE_MS`, default 5,000, at least 100: how long a command request may
     /// take, whole; at the deadline the api answers `503 unknown`.
     pub deadline: Duration,
+    /// `QUERY_ADDR`, optional (unset or empty: none): the query API, the account views and
+    /// dry-runs of the account UI, on its own listener. Never the command listener's address.
+    pub query_addr: Option<SocketAddr>,
+    /// `QUERY_DATABASE_URL`, optional: where the query connection reads (a replica, later);
+    /// `DATABASE_URL` when unset.
+    pub query_database_url: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -63,6 +69,11 @@ impl fmt::Debug for Config {
             .field("api_db_connections", &self.api_db_connections)
             .field("prepared_statements", &self.prepared_statements)
             .field("deadline", &self.deadline)
+            .field("query_addr", &self.query_addr)
+            .field(
+                "query_database_url",
+                &self.query_database_url.as_ref().map(|_| "(set)"),
+            )
             .finish()
     }
 }
@@ -182,6 +193,10 @@ pub struct ApiConfig {
     /// `COMMAND_VISIBILITY_SECS` and `COMMAND_STATEMENT_TIMEOUT_SECS`: the lease. The api's
     /// connections that run ledger transactions take their `statement_timeout` from it.
     pub lease: Lease,
+    /// `QUERY_ADDR`, optional (unset or empty: none).
+    pub query_addr: Option<SocketAddr>,
+    /// `QUERY_DATABASE_URL`, optional; `DATABASE_URL` when unset. Not shown in `Debug`.
+    pub query_database_url: Option<String>,
 }
 
 /// The `worker` role's settings.
@@ -236,7 +251,8 @@ debug_hiding_secrets!(ApiConfig {
     api_db_connections,
     prepared_statements,
     deadline,
-    lease
+    lease,
+    query_addr
 });
 debug_hiding_secrets!(WorkerConfig {
     product_path,
@@ -349,6 +365,27 @@ fn metrics_addr(var: &impl Fn(&str) -> Option<String>) -> Result<Option<SocketAd
     telemetry::addr_from(var("METRICS_ADDR"))
 }
 
+/// `QUERY_ADDR`: unset or empty is none; otherwise an address, never the command listener's.
+fn query_addr(
+    var: &impl Fn(&str) -> Option<String>,
+    command: SocketAddr,
+) -> Result<Option<SocketAddr>, String> {
+    let Some(v) = var("QUERY_ADDR").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = v.parse().map_err(|e| format!("QUERY_ADDR={v:?}: {e}"))?;
+    if addr == command && addr.port() != 0 {
+        return Err(format!(
+            "QUERY_ADDR={v:?}: the command listener's address; the query API has its own"
+        ));
+    }
+    Ok(Some(addr))
+}
+
+fn query_database_url(var: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    var("QUERY_DATABASE_URL").filter(|v| !v.is_empty())
+}
+
 impl MigrateConfig {
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<MigrateConfig, String> {
         Ok(MigrateConfig {
@@ -372,6 +409,8 @@ impl ApiConfig {
             prepared_statements: prepared_statements(&var)?,
             deadline: deadline(&var)?,
             lease: Lease::from_env(&var)?,
+            query_addr: query_addr(&var, parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?)?,
+            query_database_url: query_database_url(&var),
         })
     }
 }
@@ -423,6 +462,8 @@ impl Config {
             api_db_connections: api_db_connections(&var)?,
             prepared_statements: prepared_statements(&var)?,
             deadline: deadline(&var)?,
+            query_addr: query_addr(&var, parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?)?,
+            query_database_url: query_database_url(&var),
         })
     }
 }

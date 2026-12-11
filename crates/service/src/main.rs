@@ -49,6 +49,14 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The query listener, when `QUERY_ADDR` asks for one.
+async fn bind_query(addr: Option<SocketAddr>) -> Result<Option<TcpListener>, String> {
+    match addr {
+        Some(a) => Ok(Some(bind("query", a).await?)),
+        None => Ok(None),
+    }
+}
+
 /// Bind `addr` and print its `listening` line.
 async fn bind(name: &str, addr: SocketAddr) -> Result<TcpListener, String> {
     let listener = TcpListener::bind(addr)
@@ -88,9 +96,10 @@ async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), Strin
             let cfg = ApiConfig::from_env(var)?;
             let command = bind("command", cfg.command_addr).await?;
             let operator = bind("operator", cfg.operator_addr).await?;
+            let query = bind_query(cfg.query_addr).await?;
             metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "api");
-            roles::api(cfg, command, operator, shutdown).await
+            roles::api(cfg, command, operator, query, shutdown).await
         }
         Role::Worker => {
             let cfg = WorkerConfig::from_env(var)?;
@@ -110,9 +119,10 @@ async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), Strin
             let cfg = Config::from_env(var)?;
             let command = bind("command", cfg.command_addr).await?;
             let operator = bind("operator", cfg.operator_addr).await?;
+            let query = bind_query(cfg.query_addr).await?;
             metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "all");
-            app::serve(cfg, command, operator, shutdown).await
+            app::serve_with(cfg, command, operator, query, shutdown).await
         }
     }
 }

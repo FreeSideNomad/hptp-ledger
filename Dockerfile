@@ -64,7 +64,7 @@ ENV PRODUCT_PATH=/app/products/everyday_savings.v2.json \
     HPTP_UI_DIR=/app/ui \
     COMMAND_ADDR=0.0.0.0:8080 \
     OPERATOR_ADDR=0.0.0.0:8081
-EXPOSE 8080 8081
+EXPOSE 8080 8081 8082
 USER ledger
 # The commit built (CI: github.sha; `make up`/`make build`: the clone's HEAD). Last, so a new
 # commit rebuilds only these layers.

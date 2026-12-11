@@ -23,12 +23,13 @@ pub async fn migrate(cfg: MigrateConfig) -> Result<(), String> {
 }
 
 /// Once the schema is right: the command API (and `/health`) on `command`, the operator API on
-/// `operator`. It ends with `Err` when its pool has had no connection for
+/// `operator`, and with `query` the query API. It ends with `Err` when its pool has had no connection for
 /// [`app::POOL_LOST_AFTER`], or it loses the operator connection.
 pub async fn api(
     cfg: ApiConfig,
     command: TcpListener,
     operator: TcpListener,
+    query: Option<TcpListener>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let mut shutdown = std::pin::pin!(shutdown);
@@ -47,7 +48,21 @@ pub async fn api(
         _ = &mut shutdown => return Ok(()),
     };
     let (stop, _) = watch::channel(false);
-    let listeners = api_listeners(&api, &cfg.operator_token, cfg.deadline, command, operator);
+    let query = query.map(|listener| app::QueryListener {
+        listener,
+        database_url: cfg
+            .query_database_url
+            .clone()
+            .unwrap_or_else(|| cfg.database_url.clone()),
+    });
+    let listeners = api_listeners(
+        &api,
+        &cfg.operator_token,
+        cfg.deadline,
+        command,
+        operator,
+        query,
+    );
     run_until(listeners, JoinSet::new(), Some(&api), stop, shutdown).await
 }
 

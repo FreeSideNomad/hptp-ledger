@@ -418,3 +418,37 @@ fn the_api_reads_the_lease_too() {
     let e = ApiConfig::from_env(env(&[("COMMAND_STATEMENT_TIMEOUT_SECS", "30")])).unwrap_err();
     assert!(e.contains("COMMAND_STATEMENT_TIMEOUT_SECS"), "{e}");
 }
+
+/// The query listener is opt-in, and refuses the command listener's address (account UI
+/// spec, D1).
+#[test]
+fn the_query_listener_is_off_unless_asked() {
+    let c = Config::from_env(env(&[])).unwrap();
+    assert_eq!((c.query_addr, c.query_database_url), (None, None));
+    let c = Config::from_env(env(&[("QUERY_ADDR", "")])).unwrap();
+    assert_eq!(c.query_addr, None);
+    let c = Config::from_env(env(&[
+        ("QUERY_ADDR", "0.0.0.0:8082"),
+        ("QUERY_DATABASE_URL", "postgres://reader@db/ledger"),
+    ]))
+    .unwrap();
+    assert_eq!(c.query_addr, Some("0.0.0.0:8082".parse().unwrap()));
+    assert_eq!(
+        c.query_database_url.as_deref(),
+        Some("postgres://reader@db/ledger")
+    );
+    assert!(!format!("{c:?}").contains("reader@db"));
+    let a = ApiConfig::from_env(env(&[("QUERY_ADDR", "127.0.0.1:8082")])).unwrap();
+    assert_eq!(a.query_addr, Some("127.0.0.1:8082".parse().unwrap()));
+    let e = Config::from_env(env(&[("QUERY_ADDR", "0.0.0.0:8080")])).unwrap_err();
+    assert!(e.contains("QUERY_ADDR"), "{e}");
+    let e = Config::from_env(env(&[("QUERY_ADDR", "nonsense")])).unwrap_err();
+    assert!(e.contains("QUERY_ADDR"), "{e}");
+    // port 0 asks the kernel for a port: never the same as the command listener's
+    let c = Config::from_env(env(&[
+        ("COMMAND_ADDR", "127.0.0.1:0"),
+        ("QUERY_ADDR", "127.0.0.1:0"),
+    ]))
+    .unwrap();
+    assert!(c.query_addr.is_some());
+}

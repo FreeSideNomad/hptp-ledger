@@ -23,6 +23,8 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/postgres
       OPERATOR_TOKEN: ${OPERATOR_TOKEN:?set OPERATOR_TOKEN}
+      # the account UI's query API (read only)
+      QUERY_ADDR: 0.0.0.0:8082
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 10s
@@ -31,3 +33,4 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8082:8082"

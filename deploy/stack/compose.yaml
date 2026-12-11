@@ -267,10 +267,14 @@ services:
     depends_on:
       <<: *after-migrate
     stop_grace_period: 10s
-    environment: *ledger-env
+    environment:
+      <<: *ledger-env
+      # the account UI's query API, on a listener and a read-only connection of its own
+      QUERY_ADDR: 0.0.0.0:8082
     ports:
       - "127.0.0.1:${LEDGER_PORT}:8080"
       - "127.0.0.1:${OPERATOR_PORT}:8081"
+      - "127.0.0.1:${QUERY_PORT:-18082}:8082"
     healthcheck: *ledger-health
 
   # The api's extra replicas (profiling runs): API_EXTRA containers of the same image and command
@@ -446,7 +450,7 @@ services:
   # The clone is mounted at its own host path (HPTP_REPO_DIR, which `make up` sets): compose,
   # run in here, hands the stack's relative bind mounts to the Docker host as host paths. Runs
   # are written to the clone's runs/. Inside the network the harness reaches kafka-N:9092,
-  # postgres:5432, api:8080/8081, connect:8083, minio:9000, mongodb:27017
+  # postgres:5432, api:8080/8081/8082, connect:8083, minio:9000, mongodb:27017
   # (HPTP_STACK_NETWORK=1). It listens on 0.0.0.0 in here (--allow-remote), published on
   # 127.0.0.1 only, on the same port inside and out (its Host check names the port).
   # It also serves the web UI (ui/, built into the image at /app/ui) on that address, with
@@ -479,6 +483,10 @@ services:
       # the clone's HEAD, recorded with each run beside the image's own commit
       HPTP_CLONE_COMMIT: ${HPTP_CLONE_COMMIT:-}
       PROM_URL: http://prometheus:9090
+      # the account UI: /ledger/* to the api's query listener, /ledger-commands/* to its
+      # command listener
+      LEDGER_URL: http://api:8082
+      LEDGER_COMMANDS_URL: http://api:8080
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ../..:${HPTP_REPO_DIR:-/hptp-repo-dir-unset}

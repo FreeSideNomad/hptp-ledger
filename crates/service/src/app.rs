@@ -12,6 +12,7 @@ use axum::Router;
 use intake::direct::{Connect, DirectPath, Pool};
 use intake::handler::LedgerHandler;
 use intake::http::{Api, command_router};
+use intake::query::{ConnectQuery, QueryApi, query_router};
 use ledger::clock::Clock;
 use std::future::Future;
 use std::path::Path;
@@ -110,18 +111,39 @@ pub(crate) async fn open_api(
     Ok(Api::new(pool, operator, handler))
 }
 
+/// The query connection's connector: [`db::query`] at `url`.
+pub fn query_connect(url: &str) -> ConnectQuery {
+    let url = url.to_string();
+    Arc::new(move || {
+        let url = url.clone();
+        Box::pin(async move { db::query(&url).await.map_err(|e| format!("database: {e}")) })
+    })
+}
+
+/// The query API's listener and the database URL its connection reads (account UI spec, D1).
+pub struct QueryListener {
+    pub listener: TcpListener,
+    pub database_url: String,
+}
+
 /// The command API, with `/health` (200 while the process serves: one whose pool has had no
 /// connection for [`POOL_LOST_AFTER`] exits instead), on `command`, and the operator API on
 /// `operator`. A command request is decided in the request ([`DirectPath`]) and answered within
-/// `deadline`.
+/// `deadline`. With `query`, the query API on its own listener, on a connection of its own,
+/// opened on its first request.
 pub(crate) fn api_listeners(
     api: &Api,
     operator_token: &str,
     deadline: Duration,
     command: TcpListener,
     operator: TcpListener,
+    query: Option<QueryListener>,
 ) -> Vec<(TcpListener, Router)> {
     let path = Arc::new(DirectPath::new(api.pool.clone(), api.handler.clone()));
+    let query = query.map(|q| {
+        let qa = QueryApi::new(api.handler.clone(), query_connect(&q.database_url));
+        (q.listener, query_router(qa))
+    });
     vec![
         (
             command,
@@ -132,6 +154,9 @@ pub(crate) fn api_listeners(
             operator::router(api.clone(), operator_token.into()),
         ),
     ]
+    .into_iter()
+    .chain(query)
+    .collect()
 }
 
 /// Serve `listeners` and run `tasks` (spawned with `stop`'s receivers) until `shutdown`
@@ -199,6 +224,17 @@ pub async fn serve(
     operator: TcpListener,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    serve_with(config, command, operator, None, shutdown).await
+}
+
+/// [`serve`], with the query API on `query` (bound from `config.query_addr` by the binary).
+pub async fn serve_with(
+    config: Config,
+    command: TcpListener,
+    operator: TcpListener,
+    query: Option<TcpListener>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     let mut shutdown = std::pin::pin!(shutdown);
     let url = config.database_url.clone();
     let setup = async {
@@ -241,6 +277,13 @@ pub async fn serve(
         config.deadline,
         command,
         operator,
+        query.map(|listener| QueryListener {
+            listener,
+            database_url: config
+                .query_database_url
+                .clone()
+                .unwrap_or_else(|| config.database_url.clone()),
+        }),
     );
     run_until(listeners, tasks, Some(&api), stop, shutdown).await
 }

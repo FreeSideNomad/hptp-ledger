@@ -386,13 +386,14 @@ pub const MAX_CONNECTIONS: u32 = 300;
 /// - PostgreSQL's `superuser_reserved_connections`, 3 by default (the repair and metrics roles
 ///   are not superusers, so they cannot use those slots).
 ///
-/// 13 connections + 3 reserved = 16. Each api's operator connection is the `+ 1` in
-/// [`check_total`]'s api term, not counted here.
+/// 13 connections + 3 reserved = 16. Each api's operator and query connections are the `+ 2`
+/// in [`check_total`]'s api term, not counted here.
 pub const HEADROOM_CONNECTIONS: u32 = 16;
 
 /// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
-/// `workers × worker_containers + api_replicas × (api_db_connections + 1)` (each api's pool
-/// connections and its operator one) `+` [`HEADROOM_CONNECTIONS`]. Or why not.
+/// `workers × worker_containers + api_replicas × (api_db_connections + 2)` (each api's pool
+/// connections, its operator one and its query one, `QUERY_ADDR`: the account UI's
+/// read-only connection, opened on first use) `+` [`HEADROOM_CONNECTIONS`]. Or why not.
 pub fn check_total(
     shape: WorkerShape,
     api_replicas: u32,
@@ -409,10 +410,10 @@ pub fn check_total(
         ));
     }
     let (r, c) = (api_replicas, api_db_connections);
-    let connections = total + r * (c + 1) + HEADROOM_CONNECTIONS;
+    let connections = total + r * (c + 2) + HEADROOM_CONNECTIONS;
     if connections > MAX_CONNECTIONS {
         return Err(format!(
-            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator) + \
+            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator + 1 query) + \
              {HEADROOM_CONNECTIONS} for the rest of the stack = {connections} database \
              connections, above PostgreSQL's max_connections {MAX_CONNECTIONS}"
         ));
@@ -2210,7 +2211,7 @@ mod tests {
             }
         );
         // the stack's defaults: 4 × 8 workers, one api with API_DB_CONNECTIONS 8:
-        // 32 + 1 × (8 + 1) + 16 = 57
+        // 32 + 1 × (8 + 1 operator + 1 query) + 16 = 58
         assert!(check_total(SHAPE, 1, 8).is_ok());
         let given: Overrides = serde_json::from_value(json!({ "worker_containers": 2 })).unwrap();
         assert_eq!(given.worker_shape(SHAPE).containers, 2);
@@ -2336,17 +2337,17 @@ mod tests {
         assert_eq!(HEADROOM_CONNECTIONS, 16);
         // today's largest worker shape with one api and one connection fits
         assert!(check_total(shape(64, 2), 1, 1).is_ok());
-        // 24 + 4 × (64 + 1 operator) + 16 = 300 fits; one more worker does not
-        assert!(check_total(shape(24, 1), 4, 64).is_ok());
-        let e = check_total(shape(25, 1), 4, 64).unwrap_err();
+        // 20 + 4 × (64 + 1 operator + 1 query) + 16 = 300 fits; one more worker does not
+        assert!(check_total(shape(20, 1), 4, 64).is_ok());
+        let e = check_total(shape(21, 1), 4, 64).unwrap_err();
         assert!(e.contains("301") && e.contains("300"), "{e}");
         assert!(!e.contains("listener"), "{e}");
         // the review's P3 case: 64 workers and 4 apis of 64 connections each
         assert!(check_total(shape(64, 1), 4, 64).is_err());
         // the workers' own limit still holds
         assert!(check_total(shape(64, 3), 1, 1).is_err());
-        // sync-posting's shapes (one api): 32 idle workers + 32 + 1 operator + 16, and the
-        // default 32 workers + 8 + 1 + 16
+        // sync-posting's shapes (one api): 32 idle workers + 32 + 1 operator + 1 query + 16,
+        // and the default 32 workers + 8 + 2 + 16
         assert!(check_total(shape(8, 4), 1, 32).is_ok());
         assert!(check_total(shape(4, 8), 1, 8).is_ok());
         // the overrides alone refuse a combination that cannot fit even with one worker

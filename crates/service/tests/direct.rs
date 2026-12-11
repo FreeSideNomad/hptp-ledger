@@ -605,6 +605,8 @@ async fn a_killed_connection_is_replaced() {
         api_db_connections: S,
         prepared_statements: true,
         deadline: Duration::from_secs(5),
+        query_addr: None,
+        query_database_url: None,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(service::app::serve(config, command, operator, async {

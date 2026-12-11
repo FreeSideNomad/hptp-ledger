@@ -79,7 +79,7 @@ docker build --build-context engine=../transaction-rules-0.2 -t hptp-ledger .
 OPERATOR_TOKEN=$(openssl rand -hex 16) docker compose up -d
 ```
 
-This starts PostgreSQL 17 with pgmq and the ledger service. The command API is on `127.0.0.1:8080` and the operator API on `127.0.0.1:8081`.
+This starts PostgreSQL 17 with pgmq and the ledger service. The command API is on `127.0.0.1:8080`, the operator API on `127.0.0.1:8081`, and the account UI's read-only query API on `127.0.0.1:8082` (`QUERY_ADDR`; off unless set).
 
 The image holds every binary behind one entry point, `hptp <role>`: `all` is the ledger service, and `archiver`, `gl`, `readstore`, `recon` and `load` are the others (`docker run --rm hptp-ledger help` lists them).
 
@@ -88,7 +88,7 @@ The ledger binary splits into roles, `hptp <role>`:
 | Role | Runs | Replicas |
 |---|---|---|
 | `migrate` | applies the schema, then exits | one-shot |
-| `api` | the command API (8080) and operator API (8081) | N |
+| `api` | the command API (8080), the operator API (8081) and, with `QUERY_ADDR`, the query API (8082) | N |
 | `worker` | the intake workers, with `/health` | N containers, each `WORKERS` workers |
 | `sweep` | the sweep | one |
 | `all` | everything above in one process (the default; the local run) | one |

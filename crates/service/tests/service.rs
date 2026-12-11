@@ -38,6 +38,8 @@ async fn start(url: &str) -> Running {
         api_db_connections: 1,
         prepared_statements: false,
         deadline: Duration::from_secs(5),
+        query_addr: None,
+        query_database_url: None,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {

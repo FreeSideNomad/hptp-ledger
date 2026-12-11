@@ -314,6 +314,40 @@ async fn the_listening_lines_name_real_ports() {
     }
 }
 
+/// With `QUERY_ADDR`, the api serves the query API on a listener of its own, and the command
+/// listener still knows none of its routes (account UI spec, D1).
+#[tokio::test]
+async fn the_api_serves_the_query_api_on_its_own_listener_when_asked() {
+    let _serial = SERIAL.lock().await;
+    let db = support::start().await;
+    let mut api = Proc::start("api", &[url(&db), ("QUERY_ADDR", "127.0.0.1:0".into())]);
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let query = api.addr("query").await;
+    let command = api.addr("command").await;
+    assert_ne!(query.port(), 0);
+    let product = eventually(|| async {
+        let r = http
+            .get(format!("http://{query}/product"))
+            .send()
+            .await
+            .ok()?;
+        (r.status() == 200).then_some(())?;
+        r.json::<serde_json::Value>().await.ok()
+    })
+    .await;
+    assert_eq!(product["product"]["name"], "everyday_savings");
+    let r = http
+        .get(format!("http://{command}/product"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(api.addrs().len(), 3);
+}
+
 // The concurrency guarantees (spec, "Per-account order and one at a time"): per-account order
 // (G1), one at a time per account (G2) and once only (G3), with several workers and processes.
 
