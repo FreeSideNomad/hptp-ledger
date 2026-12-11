@@ -1992,7 +1992,6 @@ pub async fn drive_sampled(
         sent: o.sent,
         decided: o.decided,
         unresolved,
-
         answers: o.answers,
         resends: o.resends,
         faults: o.faults,

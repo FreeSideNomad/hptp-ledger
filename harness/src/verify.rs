@@ -502,17 +502,16 @@ pub const UNRESOLVED: &str = "unresolved:";
 /// An outcome event as V3 reads it: its event type and its `reason` (a rejection's).
 pub type OutcomeKind = (String, Option<String>);
 
-/// Whether an answer is final (sync-posting spec, "Sending"): a decision (`200`, `201`, `422`),
-/// an HTTP-level refusal (`400`, `404`, `409`, another `4xx` but `429`), or `503` whose `status`
-/// is `account_under_repair`. `unknown`, a `429`, any other `5xx` and any other status invite a
-/// resend of the same body.
+/// Whether an answer is final (sync-posting spec, "Sending"). Only a `429`, a `5xx` (`503`
+/// `unknown` among them) invites a resend of the same body; `503` whose `status` is
+/// `account_under_repair` is final, and so is every other status, even one the spec does not
+/// list (`1xx`, `3xx`, `202`): V3 names a wrong answer rather than file it as `unresolved`.
 pub fn is_final(status: u16, label: Option<&str>) -> bool {
     match status {
-        200 | 201 => true,
         429 => false,
-        400..=499 => true,
         503 => label == Some("account_under_repair"),
-        _ => false,
+        500..=599 => false,
+        _ => true,
     }
 }
 

@@ -1081,7 +1081,13 @@ impl Driver {
             decided: self.decided.load(Ordering::SeqCst),
             log: std::mem::take(&mut *self.log.lock().expect("the model log")),
             recorded,
-            ids: self.observer.record().ids(),
+            ids: self
+                .ids
+                .lock()
+                .expect("the ids")
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect(),
             queued,
             answered_decided: self.answered_decided.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
@@ -1874,6 +1880,8 @@ impl Driver {
         };
         let final_status =
             |r: &Option<Reply>| r.as_ref().filter(|r| r.is_final()).map(|r| r.status);
+        // only a posting's answer depends on funds the model may have lost track of; a 400, a
+        // 404 and a 409 do not
         let unpredictable = self.is_unpredictable(key);
         let status = match c.kind {
             Kind::Malformed => {
@@ -1885,13 +1893,7 @@ impl Driver {
                 let (reply, attempts) = self.send(&path, &body, c.txn_id).await;
                 let status = final_status(&reply);
                 self.record(
-                    sent(
-                        &body,
-                        Some(id),
-                        reply,
-                        ExpectedAnswer::Invalid,
-                        unpredictable,
-                    ),
+                    sent(&body, Some(id), reply, ExpectedAnswer::Invalid, false),
                     attempts,
                 );
                 status
@@ -1903,7 +1905,7 @@ impl Driver {
                     .await;
                 let status = final_status(&reply);
                 self.record(
-                    sent(&body, None, reply, ExpectedAnswer::NotFound, unpredictable),
+                    sent(&body, None, reply, ExpectedAnswer::NotFound, false),
                     attempts,
                 );
                 status
@@ -1930,13 +1932,7 @@ impl Driver {
                 let (reply, attempts) = self.send(&path, &body, c.txn_id).await;
                 let status = final_status(&reply);
                 self.record(
-                    sent(
-                        &body,
-                        Some(id),
-                        reply,
-                        ExpectedAnswer::Conflict,
-                        unpredictable,
-                    ),
+                    sent(&body, Some(id), reply, ExpectedAnswer::Conflict, false),
                     attempts,
                 );
                 status
@@ -1957,20 +1953,22 @@ impl Driver {
                     value_date: c.value_date,
                 };
                 let flagged = self.model().state(key).failed_day.is_some();
+                let mut unsettled = false;
                 let (expected, status) = match &reply {
                     _ if flagged => (ExpectedAnswer::UnderRepair, final_status(&reply)),
                     Some(r) if r.is_final() && r.decided() => {
-                        (self.feed_post(key, cmd, day), Some(r.status))
+                        (self.feed_post(key, cmd.clone(), day), Some(r.status))
                     }
                     // a refusal the model never predicts for a posting: V3 names it
                     Some(r) if r.is_final() => (ExpectedAnswer::Accepted, Some(r.status)),
                     _ => match self.settle(day, c.txn_id).await {
-                        Some(kinds) => (self.feed_post(key, cmd, day), decision_of(&kinds)),
+                        Some(kinds) => (self.feed_post(key, cmd.clone(), day), decision_of(&kinds)),
                         None => {
                             self.unpredictable
                                 .lock()
                                 .expect("the unpredictable")
                                 .insert(key);
+                            unsettled = true;
                             (ExpectedAnswer::Accepted, None)
                         }
                     },
@@ -1982,10 +1980,23 @@ impl Driver {
                 if c.kind == Kind::Duplicate {
                     // the same txn_id and body again: the same final answer, one outcome
                     let (again, attempts) = self.send(&path, &body, c.txn_id).await;
+                    let (expected, status) = match &again {
+                        // the first copy's answer was lost and no event came: this copy's
+                        // decided answer settles the command, so the model is fed from it
+                        Some(r) if unsettled && r.is_final() && r.decided() => {
+                            self.unpredictable
+                                .lock()
+                                .expect("the unpredictable")
+                                .remove(&key);
+                            (self.feed_post(key, cmd.clone(), day), Some(r.status))
+                        }
+                        _ => (expected, status),
+                    };
                     self.record(
                         sent(&body, Some(id), again, expected, unpredictable),
                         attempts,
                     );
+                    return Ok(status);
                 }
                 status
             }
@@ -2360,7 +2371,7 @@ c = 1
             tokio::spawn(async move { axum::serve(listener, app).await });
             let stack = Arc::new(TestStack { url });
             let mut driver = Driver::new(profile, stack, observer, Model::new())
-                .with_resend_limit(Duration::from_millis(400));
+                .with_resend_limit(Duration::from_secs(2));
             driver.settle_limit = Duration::from_millis(300);
             Harness {
                 driver,
@@ -2573,6 +2584,79 @@ c = 1
             let found = h.driver.verify_outcomes(h.day);
             assert_eq!(found.len(), 1, "{found:#?}");
             assert!(found[0].detail.starts_with(UNRESOLVED), "{found:#?}");
+        }
+
+        /// A `Duplicate` whose first copy's answer is lost with no event: the second copy's
+        /// decided answer settles the command. The model is fed from it, its expected answer
+        /// is the model's (here a `422`, not the placeholder `Accepted`), and the one lost
+        /// answer is one `unresolved`, nothing else.
+        #[tokio::test]
+        async fn a_duplicate_after_a_lost_answer_is_settled_by_its_second_copy() {
+            let mut h = start(Arc::new(|path, _, n| {
+                if path == "/accounts" {
+                    opened()
+                } else if n == 1 {
+                    unknown()
+                } else {
+                    Fake {
+                        status: 422,
+                        body: json!({ "status": "rejected", "reason": "insufficient_funds",
+                                      "rule": "non_negative_balance", "version": 3 }),
+                        event: Some(("transaction_rejected", Some("insufficient_funds"))),
+                    }
+                }
+            }))
+            .await;
+            // one attempt per copy: the first copy is the fake's attempt 1, the second its 2
+            h.driver = h.driver.with_resend_limit(Duration::ZERO);
+            let p = h.driver.plans[0].clone();
+            h.driver.open(&p, h.day).await;
+            let none = HashMap::new();
+            let mut dup = planned(Side::Withdrawal, 1_000_000_000, h.day);
+            dup.kind = Kind::Duplicate;
+            h.driver.command(&p, ID, h.day, &dup, &none).await.unwrap();
+            let commands = h.driver.commands.lock().unwrap()[&h.day].clone();
+            let copies: Vec<_> = commands
+                .iter()
+                .filter(|c| c.sent.txn_id == dup.txn_id)
+                .collect();
+            assert_eq!(copies.len(), 2);
+            assert_eq!(
+                copies[1].sent.expected,
+                ExpectedAnswer::Rejected("insufficient_funds".to_string())
+            );
+            assert!(!h.driver.is_unpredictable(p.opening_txn));
+            let found = h.driver.verify_outcomes(h.day);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(found[0].detail.starts_with(UNRESOLVED), "{found:#?}");
+        }
+
+        /// After a lost answer the account's postings are unpredictable, but a `400`, a `404` and
+        /// a `409` do not depend on the model: their commands are not flagged.
+        #[tokio::test]
+        async fn only_postings_are_unpredictable_after_a_lost_answer() {
+            let h = start(deposit_unknown(false)).await;
+            let p = h.driver.plans[0].clone();
+            h.driver.open(&p, h.day).await;
+            let none = HashMap::new();
+            let deposit = planned(Side::Deposit, 100, h.day);
+            h.driver
+                .command(&p, ID, h.day, &deposit, &none)
+                .await
+                .unwrap();
+            assert!(h.driver.is_unpredictable(p.opening_txn));
+            let mut malformed = planned(Side::Deposit, 1, h.day);
+            malformed.kind = Kind::Malformed;
+            let mut unknown_account = planned(Side::Deposit, 1, h.day);
+            unknown_account.kind = Kind::UnknownAccount;
+            for c in [&malformed, &unknown_account] {
+                h.driver.command(&p, ID, h.day, c, &none).await.unwrap();
+            }
+            let commands = h.driver.commands.lock().unwrap()[&h.day].clone();
+            for c in [&malformed, &unknown_account] {
+                let r = commands.iter().find(|r| r.sent.txn_id == c.txn_id).unwrap();
+                assert!(!r.sent.unpredictable, "{:?}", c.kind);
+            }
         }
     }
 }

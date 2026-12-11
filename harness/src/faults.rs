@@ -430,8 +430,8 @@ impl Schedule {
 
     /// Account `number`'s commands on `day`, given the generator's (directed ones included):
     /// on F, cohort A's deposit of the threshold comes last; on F + 1 cohort A receives only the
-    /// two commands answered `account_under_repair` (spec, "No commands for cohort A"), and on F + 2 its commands are sent
-    /// after its repair ([`Schedule::steps`]). Cohort B's deposit is a step of its own
+    /// two commands answered `account_under_repair` (spec, "No commands for cohort A"), and on
+    /// F + 2 its commands are sent after its repair ([`Schedule::steps`]). Cohort B's deposit is a step of its own
     /// ([`Step::DepositCohortB`]).
     pub fn commands(&self, day: Date, number: u32, mut planned: Vec<Planned>) -> Vec<Planned> {
         let Some(f) = &self.failure else {

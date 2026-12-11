@@ -366,8 +366,8 @@ fn two_final_answers_that_differ_for_one_txn_id_and_body_are_a_finding() {
     );
 }
 
-/// The final answers: a decision, an HTTP-level refusal, or `account_under_repair`; `unknown`,
-/// a `429` and any other `5xx` invite a resend.
+/// A resend follows only a `429`, a `5xx` or `503` `unknown`; `503 account_under_repair` and
+/// every status the spec does not list (`202`, `3xx`, ...) are final, so V3 names them.
 #[test]
 fn which_answers_are_final() {
     let t = Uuid::nil();
@@ -379,6 +379,10 @@ fn which_answers_are_final() {
         plain(400),
         plain(404),
         labelled(503, t, "account_under_repair"),
+        plain(202),
+        plain(204),
+        plain(301),
+        plain(100),
     ] {
         assert!(r.is_final(), "{r:?}");
     }
@@ -387,7 +391,6 @@ fn which_answers_are_final() {
         labelled(500, t, "unknown"),
         plain(429),
         plain(502),
-        plain(202),
     ] {
         assert!(!r.is_final(), "{r:?}");
     }

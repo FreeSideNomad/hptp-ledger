@@ -1169,12 +1169,15 @@ mod tests {
     #[test]
     fn the_decided_headline_excludes_the_first_and_last_5_percent() {
         let m = Measure::new(vec![1]);
-        // a 40-second intake from 100 s: 2 seconds at each end are left out
+        // a 40-second intake from 100 s: 2 seconds at each end are left out. The middle is half 4
+        // and half 6 a second, so the median (5) moves if either end is kept: the low end's 1s
+        // pull it to 4, the high end's 10s to 6
         for t in 100..=139i64 {
             let n = match t {
                 100 | 101 => 1,
                 138 | 139 => 10,
-                _ => 4,
+                102..=119 => 4,
+                _ => 6,
             };
             for i in 0..n {
                 let (kind, status) = if i % 2 == 0 {
@@ -1189,10 +1192,11 @@ mod tests {
         m.decided(500_000, Duration::from_millis(5), "open", "opened");
         m.intake(day("2027-01-02"), 100_000, 139_999);
         let f = m.figures();
-        assert_eq!(f.headline.decided_per_s_median, Some(4.0));
+        assert_eq!(f.headline.decided_per_s_median, Some(5.0));
+        // untrimmed at the low end, the p5 would be 1
         assert_eq!(f.headline.decided_per_s_p5, Some(4.0));
-        // 2 seconds of 1, 2 of 10, 36 of 4, and the one outside
-        let total = 2 + 2 * 10 + 36 * 4 + 1;
+        // 2 seconds of 1, 2 of 10, 18 of 4, 18 of 6, and the one outside
+        let total = 2 + 2 * 10 + 18 * 4 + 18 * 6 + 1;
         assert_eq!(f.decided, total);
         assert_eq!(f.accepted, f.decided, "the old name, an alias");
         assert_eq!(f.decided_per_s.len(), 41);
