@@ -27,12 +27,16 @@ use jiff::civil::Date;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 
+/// The `ci` profile, on a pool of 4 (mechanism A decides each command on the api's pool, so
+/// that `c = 32` is not served by a single connection).
 fn profile() -> Profile {
-    Profile::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/ci.toml")).unwrap()
+    let mut p =
+        Profile::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/ci.toml")).unwrap();
+    p.api_db_connections = 4;
+    p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "needs a sync-posting candidate branch"]
 async fn the_ci_profile_passes() {
     let profile = profile();
     let schedule = Schedule::from(&profile, &Generator::new(&profile)).unwrap();
