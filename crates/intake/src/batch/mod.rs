@@ -1,6 +1,8 @@
 //! Batch intake (docs/design/batch-intake.md): files of postings, uploaded, stored in
 //! `batch_line`, and decided in groups in the background by the batch workers.
+pub mod http;
 pub mod line;
+pub mod load;
 pub mod spool;
 
 use ledger::LedgerError;
