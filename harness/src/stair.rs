@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 
 /// `history_c`'s default: the closed loop's concurrency outside the stair.
 pub const DEFAULT_HISTORY_C: u32 = 256;
-/// The most commands a stair may offer.
-pub const MAX_TOTAL: u64 = 20_000_000;
+/// The most commands one day may carry: the driver holds a day's commands, and their answers, in
+/// memory until the day's checks (about 300 B each).
+pub const MAX_DAY_COMMANDS: u64 = 3_000_000;
+/// The stair's in-flight requests at most: under the host's ephemeral ports to one address.
+pub const STAIR_MAX_IN_FLIGHT: usize = 8192;
 /// The fewest commands a step may carry (fewer, and its p99 is its max).
 pub const MIN_STEP_COMMANDS: f64 = 200.0;
 /// A send more than this after its slot is late.
@@ -77,7 +80,7 @@ impl StairPlan {
     }
 
     /// Each field within its range, every step at least [`MIN_STEP_COMMANDS`], the total at most
-    /// [`MAX_TOTAL`]; or why not.
+    /// [`MAX_DAY_COMMANDS`]; or why not.
     pub fn validate(&self) -> Result<(), String> {
         let ok = |c: bool, why: String| if c { Ok(()) } else { Err(why) };
         ok(
@@ -120,8 +123,8 @@ impl StairPlan {
         )?;
         let total = self.total();
         ok(
-            total <= MAX_TOTAL,
-            format!("staircase: {total} commands, more than {MAX_TOTAL}"),
+            total <= MAX_DAY_COMMANDS,
+            format!("staircase: {total} commands, more than {MAX_DAY_COMMANDS} in a day"),
         )
     }
 
@@ -225,8 +228,15 @@ pub struct StepFigures {
     pub latency_ms: StepLatency,
     pub rejected: u64,
     pub errors: u64,
-    pub late_share: Option<f64>,
+    /// The window ended before the commands phase did (or before now, live).
+    pub complete: bool,
+    /// The window's sends late because their account's previous command was still unanswered.
+    pub order_late_share: Option<f64>,
+    /// The window's sends late for any other reason: the client fell behind.
+    pub driver_late_share: Option<f64>,
     pub order_bound: bool,
+    /// `driver_late_share` above [`ORDER_BOUND_SHARE`]: the step does not measure the system.
+    pub driver_lag: bool,
     pub cpu_probe_p50_us: Option<f64>,
 }
 
@@ -260,11 +270,43 @@ fn fails(s: &StepFigures, base_p99: f64) -> Option<KneeReason> {
     None
 }
 
-/// The knee (spec, "The knee") over the steps measured so far (each window ended), and the
-/// highest rate sustained: the first failing step followed by a failing step, or the last step;
-/// `max_sustained_per_s` the step before it's rate (`None` at step 0). Not reached: no knee, and
-/// the last rate once every step is measured.
+/// A send's lateness: on time, held back by its account's previous command (answered after this
+/// command's slot), or late for any other reason (the client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Late {
+    No,
+    Order,
+    Driver,
+}
+
+/// The lateness of a first attempt sent at `at_ms` for a slot due at `due_ms`, the account's
+/// previous command answered at `prev_answered_ms`.
+pub fn late_cause(due_ms: i64, at_ms: i64, prev_answered_ms: Option<i64>) -> Late {
+    if at_ms - due_ms <= LATE_MS {
+        Late::No
+    } else if prev_answered_ms.is_some_and(|p| p > due_ms) {
+        Late::Order
+    } else {
+        Late::Driver
+    }
+}
+
+/// The steps the knee may be judged on: from step 0 up to the first that is incomplete or whose
+/// client fell behind.
+pub fn assessed(steps: &[StepFigures]) -> u32 {
+    steps
+        .iter()
+        .take_while(|s| s.complete && !s.driver_lag)
+        .count() as u32
+}
+
+/// The knee (spec, "The knee") over the assessable steps, and the highest rate sustained: the
+/// first failing step followed by a failing step, or the plan's last step; `max_sustained_per_s`
+/// the step before it's rate (`None` at step 0). Not reached: no knee, and the last rate once
+/// every step of the plan was assessed.
 pub fn knee(plan: &StairPlan, steps: &[StepFigures]) -> (Option<Knee>, Option<f64>) {
+    let steps = &steps[..assessed(steps) as usize];
     let Some(base) = steps.first().map(|s| s.latency_ms.p99) else {
         return (None, None);
     };
@@ -449,8 +491,11 @@ mod tests {
             },
             rejected: 0,
             errors: 0,
-            late_share: Some(0.0),
+            complete: true,
+            order_late_share: Some(0.0),
+            driver_late_share: Some(0.0),
             order_bound: order,
+            driver_lag: false,
             cpu_probe_p50_us: None,
         }
     }
@@ -535,6 +580,39 @@ mod tests {
             (None, None)
         );
         assert_eq!(knee(&p, &[]), (None, None));
+    }
+
+    #[test]
+    fn incomplete_or_driver_lag_steps_are_not_assessed() {
+        let p = stair(4);
+        let ok = |i: u32| step(i, p.rate(i), p.rate(i), 10.0, false);
+        // a stopped run: step 2 cut short (its buckets 0), step 3 never reached
+        let mut cut = step(2, 300.0, 0.0, 10.0, false);
+        cut.complete = false;
+        let mut never = step(3, 400.0, 0.0, 10.0, false);
+        never.complete = false;
+        let s = vec![ok(0), ok(1), cut, never];
+        assert_eq!(assessed(&s), 2);
+        assert_eq!(knee(&p, &s), (None, None));
+        // a step whose client fell behind ends the assessment too
+        let mut lag = step(2, 300.0, 100.0, 10.0, false);
+        lag.driver_lag = true;
+        let s = vec![ok(0), ok(1), lag, step(3, 400.0, 100.0, 10.0, false)];
+        assert_eq!(assessed(&s), 2);
+        assert_eq!(knee(&p, &s), (None, None));
+        // a failing step confirmed only by an assessable one
+        let mut lag3 = step(3, 400.0, 100.0, 10.0, false);
+        lag3.driver_lag = true;
+        let s = vec![ok(0), ok(1), step(2, 300.0, 100.0, 10.0, false), lag3];
+        assert_eq!(knee(&p, &s), (None, None));
+    }
+
+    #[test]
+    fn late_causes() {
+        assert_eq!(late_cause(1000, 1050, None), Late::No);
+        assert_eq!(late_cause(1000, 1051, Some(1020)), Late::Order);
+        assert_eq!(late_cause(1000, 1051, Some(990)), Late::Driver);
+        assert_eq!(late_cause(1000, 1051, None), Late::Driver);
     }
 
     #[test]
