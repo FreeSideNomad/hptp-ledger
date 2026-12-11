@@ -104,7 +104,6 @@ fn transits(profile: &Profile) -> Vec<i32> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a sync-posting candidate branch"]
 async fn every_consumer_in_the_local_stack() {
     let started = Instant::now();
     {
@@ -383,7 +382,7 @@ async fn the_ci_profile_passes_without_faults() {
 /// The `ci` step alone, with the platform's warnings printed: for diagnosing it
 /// (`cargo test -p harness --test consumers -- --ignored --nocapture ci_only_diagnostic`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a sync-posting candidate branch; a diagnostic, run by hand"]
+#[ignore = "a diagnostic, run by hand"]
 async fn ci_only_diagnostic() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)

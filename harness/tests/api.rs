@@ -1283,15 +1283,15 @@ async fn a_deployed_runs_params_carry_the_api_and_profiling_settings() {
     }
 }
 
-/// The local stack runs the ledger in-process: one api, one connection, no statement cache;
-/// and it has neither `auto_explain` nor the run-start database setup, so its results record
-/// the database extras as off.
+/// The local stack runs the ledger in-process: one api, 1 to 8 pool connections, no statement
+/// cache; and it has neither `auto_explain` nor the run-start database setup, so its results
+/// record the database extras as off.
 #[tokio::test]
 async fn a_local_run_refuses_the_api_settings_and_records_the_extras_off() {
     let a = api(StackKind::Local);
     for o in [
         json!({ "api_replicas": 2 }),
-        json!({ "api_db_connections": 4 }),
+        json!({ "api_db_connections": 9 }),
         json!({ "prepared_statements": true }),
     ] {
         let (s, v) = a
@@ -1304,6 +1304,22 @@ async fn a_local_run_refuses_the_api_settings_and_records_the_extras_off() {
         );
         assert!(v["message"].as_str().unwrap().contains("local"), "{v}");
     }
+    // a pool of 4 is accepted, and the run records it
+    let (s, v) = a
+        .post(
+            "/runs",
+            json!({ "profile": "ci", "overrides": { "api_db_connections": 4 } }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["run_id"].as_str().unwrap().to_string();
+    a.until(&id, "running").await;
+    let (profile, _) = a.fake.given.lock().unwrap().clone().unwrap();
+    assert_eq!(profile.api_db_connections, 4);
+    a.control.stop(&id).unwrap();
+    a.until(&id, "stopped").await;
+    let (_, r) = a.get(&format!("/runs/{id}/results")).await;
+    assert_eq!(r["params"]["api_db_connections"], 4, "{r}");
     let (s, v) = a
         .post(
             "/runs",

@@ -97,6 +97,8 @@ pub struct Local {
     mongo: MongoUris,
     first_day: Date,
     workers: usize,
+    /// The service's pool connections: the run's `api_db_connections`.
+    api_db_connections: usize,
     /// The products the service may be restarted with (the poisoned one), removed on drop.
     products: PathBuf,
     urls: RwLock<Urls>,
@@ -513,8 +515,14 @@ async fn mongo() -> (ContainerAsync<Mongo>, MongoUris) {
     )
 }
 
-/// Starts the service on two new ports: its task, its stop signal and its URLs.
-async fn spawn_service(db_url: &str, product: &Path, workers: usize) -> (Service, Urls) {
+/// Starts the service on two new ports, with `api_db_connections` pool connections (the run's
+/// `api_db_connections`): its task, its stop signal and its URLs.
+async fn spawn_service(
+    db_url: &str,
+    product: &Path,
+    workers: usize,
+    api_db_connections: usize,
+) -> (Service, Urls) {
     let command = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a command port");
@@ -536,7 +544,7 @@ async fn spawn_service(db_url: &str, product: &Path, workers: usize) -> (Service
         sweep_interval: Duration::from_secs(1),
         lease: service::config::Lease::default(),
         metrics_addr: None,
-        api_db_connections: 1,
+        api_db_connections,
         prepared_statements: false,
         deadline: Duration::from_secs(5),
     };
@@ -652,7 +660,9 @@ impl Local {
         let connect_url = format!("http://127.0.0.1:{connect_port}");
 
         let product = product_path();
-        let (service, urls) = spawn_service(&admin_db_url, &product, workers).await;
+        let api_db_connections = profile.api_db_connections as usize;
+        let (service, urls) =
+            spawn_service(&admin_db_url, &product, workers, api_db_connections).await;
         let products = std::env::temp_dir().join(format!("{net}-products"));
         let local = Local {
             net,
@@ -665,6 +675,7 @@ impl Local {
             mongo: mongo_uris,
             first_day: profile.first_day,
             workers,
+            api_db_connections,
             products,
             urls: RwLock::new(urls),
             service: Mutex::new(service),
@@ -794,7 +805,13 @@ impl Local {
             Err(e) => tracing::warn!("the service task: {e}"),
         }
         let product = product.map_or_else(|| s.product.clone(), Path::to_path_buf);
-        let (service, urls) = spawn_service(&self.admin_db_url, &product, self.workers).await;
+        let (service, urls) = spawn_service(
+            &self.admin_db_url,
+            &product,
+            self.workers,
+            self.api_db_connections,
+        )
+        .await;
         *s = service;
         *self.urls.write().expect("the URLs") = urls;
         Ok(())

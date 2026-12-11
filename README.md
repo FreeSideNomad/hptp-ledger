@@ -93,6 +93,8 @@ The ledger binary splits into roles, `hptp <role>`:
 | `sweep` | the sweep | one |
 | `all` | everything above in one process (the default; the local run) | one |
 
+On this branch (`sync-posting-a`, mechanism A of the sync-posting design) the `api` decides each command in its request and answers the decision: it runs the ledger transaction on a pool of `API_DB_CONNECTIONS` exclusive connections (`api-<host>-<i>`, each with `statement_timeout` from `COMMAND_STATEMENT_TIMEOUT_SECS` and a 20 s idle-in-transaction timeout), one request per account at a time, within `API_REQUEST_DEADLINE_MS` (then `503 unknown`). No command is queued: the `worker` role (and `all`) starts no intake worker, whatever `WORKERS` says, and reports ready with none. A pool connection that closes is replaced in the background; the process exits only when no pool connection has been open for 10 s. The local stack (`harness/src/stack/local.rs`) runs the run's `api_db_connections` (1–8 there; `ci` runs 4).
+
 ## Load testing
 
 The load harness (`harness/`, binary `hptp-load`) drives the whole platform through simulated days and checks every output against a reference model. Its `ci` profile runs on containers it starts itself, as part of `cargo test`. The longer profiles run on the deployed stack in `deploy/stack`, through the `Makefile`, with `hptp-load` from the image: only Docker is needed.

@@ -322,6 +322,10 @@ pub fn report_file_type(name: &str) -> Option<&'static str> {
 /// `WORKER_CONTAINERS`, which is only what `make up` starts.
 pub const RUN_WORKER_CONTAINERS: u32 = 8;
 
+/// The most pool connections (`api_db_connections`) a local run's in-process api may have
+/// (mechanism A: the local stack's one api decides each command on its pool).
+pub const LOCAL_MAX_API_DB_CONNECTIONS: u32 = 8;
+
 /// The most intake workers a run may have in all (`workers` × `worker_containers`).
 pub const MAX_WORKERS_TOTAL: u32 = 128;
 
@@ -1077,7 +1081,8 @@ impl RunControl {
             )));
         }
         if backend.kind() == StackKind::Local {
-            // the local stack runs the ledger in-process: one api, one connection, no cache
+            // the local stack runs the ledger in-process: one api, at most
+            // LOCAL_MAX_API_DB_CONNECTIONS pool connections, no cache
             let (p, _) = overrides.apply(profile.clone(), seed, backend.default_shape());
             let refused = [
                 (
@@ -1087,7 +1092,7 @@ impl RunControl {
                 ),
                 (
                     "api_db_connections",
-                    p.api_db_connections != 1,
+                    !(1..=LOCAL_MAX_API_DB_CONNECTIONS).contains(&p.api_db_connections),
                     p.api_db_connections.to_string(),
                 ),
                 (
@@ -1098,8 +1103,8 @@ impl RunControl {
             ];
             if let Some((name, _, v)) = refused.iter().find(|(_, refused, _)| *refused) {
                 return Err(ControlError::BadOverride(format!(
-                    "{name} {v}: the local stack runs the ledger in-process, with one api, one \
-                     connection and no statement cache"
+                    "{name} {v}: the local stack runs the ledger in-process, with one api, 1 to \
+                     {LOCAL_MAX_API_DB_CONNECTIONS} pool connections and no statement cache"
                 )));
             }
         }

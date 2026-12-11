@@ -103,7 +103,6 @@ impl Ghost<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a sync-posting candidate branch"]
 async fn the_local_stack_runs_a_short_profile() {
     let profile = Profile::parse(PROFILE).unwrap();
     let plans = Generator::new(&profile).accounts();
