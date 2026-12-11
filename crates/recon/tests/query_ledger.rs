@@ -118,7 +118,12 @@ impl Env {
         let mut positions = vec![Decimal::ZERO; 7];
         positions[0] = balance;
         positions[2] = dec!(1.25);
-        let state = serde_json::json!({ "positions": positions });
+        // the shape the ledger stores: its product's, or none for a product recon does not run
+        let shape = [savings(), other()]
+            .into_iter()
+            .find(|p| p.name == product && p.version as i32 == version)
+            .map_or(0, |p| p.shape_hash());
+        let state = serde_json::json!({ "positions": positions, "shape": shape });
         self.owner
             .execute(
                 "INSERT INTO account (id, transit_id, product, product_version, opened_on,
@@ -598,9 +603,59 @@ async fn the_summary_and_positions_statements_probe_ledger_entry_by_index() {
     let ids: Vec<i64> = (1..=50).map(|i| i * 3).collect();
     let xs: Vec<String> = ids.iter().map(|_| "2027-01-05".to_string()).collect();
     let summary = plan(&mut r, SUMMARY_SQL, &[&ids, &"2027-01-04"]).await;
-    assert!(!summary.contains("Seq Scan on ledger_entry"), "{summary}");
-    assert!(summary.contains("ledger_entry"), "{summary}");
+    probes_by_account_and_booking_date(&summary);
     let later = plan(&mut r, LATER_SQL, &[&ids, &xs]).await;
-    assert!(!later.contains("Seq Scan on ledger_entry"), "{later}");
-    assert!(later.contains("ledger_entry"), "{later}");
+    probes_by_account_and_booking_date(&later);
+}
+
+/// The plan reads `ledger_entry` through `ledger_entry_account_booking`, with `booking_date` in
+/// the index condition: a probe per account that reads only the booking dates asked for. Any
+/// other index (the primary key, `ledger_entry_value_date`) would walk every booking date.
+fn probes_by_account_and_booking_date(plan: &str) {
+    assert!(!plan.contains("Seq Scan on ledger_entry"), "{plan}");
+    // `Index Scan using ledger_entry_account_booking on ledger_entry`, or a bitmap scan of it
+    assert!(
+        plan.contains("using ledger_entry_account_booking on ledger_entry")
+            || plan.contains("Bitmap Index Scan on ledger_entry_account_booking"),
+        "{plan}"
+    );
+    let mut lines = plan
+        .lines()
+        .skip_while(|l| !l.contains("ledger_entry_account_booking"));
+    lines.next();
+    let cond = lines
+        .next()
+        .filter(|l| l.contains("Index Cond"))
+        .unwrap_or_else(|| panic!("no index condition under the index scan: {plan}"));
+    assert!(
+        cond.contains("account_id") && cond.contains("booking_date"),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+async fn an_account_stored_with_another_shape_is_refused() {
+    let env = start().await;
+    env.account(1, 1, V2, "2027-01-01", "2027-01-05", dec!(0))
+        .await;
+    // the same name and version, saved under a product whose types are in another order
+    env.owner
+        .execute(
+            "UPDATE account SET engine_state = jsonb_set(engine_state, '{shape}', $1)
+             WHERE id = 1",
+            &[&serde_json::json!(other().shape_hash())],
+        )
+        .await
+        .unwrap();
+    let mut r = env.reader().await;
+    let day = d("2027-01-04");
+    for e in [
+        r.chunk(1, 0, 10, day).await.err(),
+        r.positions(&[(1, day)]).await.err(),
+    ] {
+        assert!(
+            matches!(&e, Some(ReconError::UnknownProduct(m)) if m.contains("shape")),
+            "{e:?}"
+        );
+    }
 }

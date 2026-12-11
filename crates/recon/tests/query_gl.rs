@@ -35,10 +35,14 @@ fn rules() -> Rules {
     .unwrap()
 }
 
-fn local() -> Arc<dyn ObjectStore> {
-    let dir = std::env::temp_dir().join(format!("recon-query-gl-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Arc::new(LocalFileSystem::new_with_prefix(dir).unwrap())
+/// A local object store in a temporary directory, removed when the directory is dropped.
+fn local() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
+    let dir = tempfile::Builder::new()
+        .prefix("recon-query-gl-")
+        .tempdir()
+        .unwrap();
+    let objects = Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+    (dir, objects)
 }
 
 /// One posting booked on the day: (account, sequence, value date, type, adjustment, amount).
@@ -147,7 +151,7 @@ fn postings() -> Vec<P> {
 
 #[tokio::test]
 async fn a_day_the_gl_wrote_is_read_back() {
-    let objects = local();
+    let (_dir, objects) = local();
     let gl = GlReader::new(objects.clone());
     assert_eq!(gl.day(T, day()).await.unwrap(), None, "no manifest yet");
     let r = rules();
@@ -179,7 +183,7 @@ async fn a_damaged_or_missing_file_is_listed_not_read() {
     let prefix = files::prefix(T, day());
 
     // accounts.parquet with one byte changed: damaged, and no rows read from it
-    let objects = local();
+    let (_dir, objects) = local();
     write(objects.as_ref(), &postings(), &[1, 2], &r).await;
     let path = Path::from(format!("{prefix}/{ACCOUNTS}"));
     let mut bytes = objects
@@ -199,7 +203,7 @@ async fn a_damaged_or_missing_file_is_listed_not_read() {
     assert_eq!(read.accounts, [1, 2]);
 
     // details.parquet missing: damaged; the account rows are still read
-    let objects = local();
+    let (_dir, objects) = local();
     write(objects.as_ref(), &postings(), &[1, 2], &r).await;
     objects
         .delete(&Path::from(format!("{prefix}/{DETAILS}")))
@@ -217,7 +221,7 @@ async fn a_damaged_or_missing_file_is_listed_not_read() {
 /// Write the GL's output of `postings` for `counted`, read it back, and check it.
 async fn agrees(name: &str, postings: &[P], counted: &[i64]) {
     let r = rules();
-    let objects = local();
+    let (_dir, objects) = local();
     write(objects.as_ref(), postings, counted, &r).await;
     let gl = read_day(&objects).await;
     if !postings.is_empty() {

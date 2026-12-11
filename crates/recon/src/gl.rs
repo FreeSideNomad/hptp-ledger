@@ -70,9 +70,9 @@ impl GlReader {
             return Ok(None);
         };
         let m: Manifest = serde_json::from_slice(&m)
-            .map_err(|e| ReconError::Malformed(format!("GL manifest {prefix}: {e}")))?;
+            .map_err(|e| ReconError::Data(format!("GL manifest {prefix}: {e}")))?;
         if (m.booking_date, m.transit_id) != (day, transit) {
-            return Err(ReconError::Malformed(format!(
+            return Err(ReconError::Data(format!(
                 "GL manifest {prefix} is for transit {} on {}",
                 m.transit_id, m.booking_date
             )));
@@ -81,9 +81,7 @@ impl GlReader {
         let mut accounts = None;
         for name in FILES {
             let Some(f) = m.files.get(name) else {
-                return Err(ReconError::Malformed(format!(
-                    "GL manifest {prefix}: no {name}"
-                )));
+                return Err(ReconError::Data(format!("GL manifest {prefix}: no {name}")));
             };
             let bytes = self.get(&Path::from(format!("{prefix}/{name}"))).await?;
             match bytes {
@@ -102,7 +100,7 @@ impl GlReader {
         if let Some(b) = accounts {
             let n = read_accounts(b, &mut rows)?;
             if n != m.files[ACCOUNTS].rows {
-                return Err(ReconError::Malformed(format!(
+                return Err(ReconError::Data(format!(
                     "GL {prefix}: {n} account rows, the manifest says {}",
                     m.files[ACCOUNTS].rows
                 )));
@@ -122,7 +120,7 @@ fn read_accounts(
     bytes: Bytes,
     rows: &mut BTreeMap<(i64, String), (Decimal, Decimal, i64)>,
 ) -> Result<u64, ReconError> {
-    let bad = |e: &dyn std::fmt::Display| ReconError::Malformed(format!("GL accounts: {e}"));
+    let bad = |e: &dyn std::fmt::Display| ReconError::Data(format!("GL accounts: {e}"));
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
         .map_err(|e| bad(&e))?
         .build()

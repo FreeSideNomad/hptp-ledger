@@ -10,6 +10,8 @@ pub enum ReconError {
     /// An event's payload is missing a field reconciliation reads, or has one of the wrong type.
     Malformed(String),
     Ledger(String),
+    /// A read-store document or a GL file that recon cannot read as the stores write them.
+    Data(String),
     Kafka(String),
     Store(String),
     /// A setting missing or not readable.
@@ -23,6 +25,7 @@ impl fmt::Display for ReconError {
             ReconError::UnknownPostingType(s) => write!(f, "unknown posting type {s}"),
             ReconError::Malformed(s) => write!(f, "malformed event: {s}"),
             ReconError::Ledger(s) => write!(f, "ledger: {s}"),
+            ReconError::Data(s) => write!(f, "data: {s}"),
             ReconError::Kafka(s) => write!(f, "kafka: {s}"),
             ReconError::Store(s) => write!(f, "store: {s}"),
             ReconError::Config(s) => write!(f, "config: {s}"),

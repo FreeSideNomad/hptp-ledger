@@ -41,3 +41,4 @@ arrow-array.workspace = true
 rust_decimal_macros.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
+tempfile.workspace = true

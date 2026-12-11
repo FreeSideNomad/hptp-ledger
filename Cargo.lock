@@ -3088,6 +3088,7 @@ dependencies = [
  "serde_json",
  "stages",
  "telemetry",
+ "tempfile",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

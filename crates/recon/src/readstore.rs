@@ -18,7 +18,7 @@ fn mongo_err(e: impl std::fmt::Display) -> ReconError {
 }
 
 fn malformed(what: impl std::fmt::Display) -> ReconError {
-    ReconError::Malformed(format!("read store: {what}"))
+    ReconError::Data(format!("read store: {what}"))
 }
 
 /// The fields of `progress` recon reads.
@@ -120,7 +120,8 @@ impl StoreReader {
         Ok(StoreReader::new(&client.database(database)))
     }
 
-    pub fn new(db: &Database) -> StoreReader {
+    /// Only through [`StoreReader::connect`], which sets the read preference and concern.
+    fn new(db: &Database) -> StoreReader {
         StoreReader {
             accounts: db.collection("accounts"),
             postings: db.collection("postings"),

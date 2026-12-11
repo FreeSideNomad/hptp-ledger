@@ -85,6 +85,27 @@ impl Products {
             .ok_or_else(|| ReconError::UnknownProduct(format!("{name} v{version}")))
     }
 
+    /// Product `name` version `version`, if account `id`'s `engine_state.shape` is that
+    /// product's [`AccountType::shape_hash`], as `ledger::repair::read_account` requires: the
+    /// same name and version with transaction types or positions in another order would name
+    /// the account's types wrongly. Otherwise `UnknownProduct`.
+    pub fn checked(
+        &self,
+        id: i64,
+        name: &str,
+        version: i32,
+        shape: Option<&serde_json::Value>,
+    ) -> Result<&AccountType, ReconError> {
+        let p = self.get(name, version)?;
+        let stored = shape.and_then(serde_json::Value::as_u64);
+        if stored != Some(p.shape_hash()) {
+            return Err(ReconError::UnknownProduct(format!(
+                "account {id} is stored with another shape than {name} v{version} ({stored:?})"
+            )));
+        }
+        Ok(p)
+    }
+
     /// The posting type numbered `txn_type` in product `name` version `version`.
     pub fn type_name(&self, name: &str, version: i32, txn_type: i16) -> Result<String, ReconError> {
         let p = self.get(name, version)?;
@@ -240,7 +261,8 @@ impl LedgerReader {
         let tx = self.snapshot().await?;
         let rows = tx
             .query(
-                "SELECT id, product, product_version, opened_on::text, open_day::text
+                "SELECT id, product, product_version, opened_on::text, open_day::text,
+                        engine_state->'shape'
                  FROM account WHERE transit_id = $1 AND id > $2 ORDER BY id LIMIT $3",
                 &[&transit, &after, &limit],
             )
@@ -257,8 +279,11 @@ impl LedgerReader {
         let mut products: BTreeMap<i64, (String, i32)> = BTreeMap::new();
         for r in &rows {
             let (id, product, version): (i64, String, i32) = (r.get(0), r.get(1), r.get(2));
-            // an account of a product recon does not run stops the pass, postings or not
-            self.products.get(&product, version)?;
+            // an account of a product recon does not run, or stored with another shape, stops
+            // the transit's work, postings or not
+            let shape: Option<serde_json::Value> = r.get(5);
+            self.products
+                .checked(id, &product, version, shape.as_ref())?;
             products.insert(id, (product.clone(), version));
             accounts.push((id, product, version, date(r.get(3))?, date(r.get(4))?));
         }
@@ -304,7 +329,8 @@ impl LedgerReader {
         let tx = self.snapshot().await?;
         let accounts = tx
             .query(
-                "SELECT id, product, product_version, open_day::text, engine_state->'positions'
+                "SELECT id, product, product_version, open_day::text, engine_state->'positions',
+                        engine_state->'shape'
                  FROM account WHERE id = ANY($1::bigint[]) ORDER BY id",
                 &[&ids],
             )
@@ -316,7 +342,10 @@ impl LedgerReader {
         let mut out: BTreeMap<i64, LedgerAccount> = BTreeMap::new();
         for r in &accounts {
             let (id, product, version): (i64, String, i32) = (r.get(0), r.get(1), r.get(2));
-            let p = self.products.get(&product, version)?;
+            let shape: Option<serde_json::Value> = r.get(5);
+            let p = self
+                .products
+                .checked(id, &product, version, shape.as_ref())?;
             let positions: Vec<Decimal> = serde_json::from_value(r.get(4))
                 .map_err(|e| ReconError::Ledger(format!("account {id}: positions: {e}")))?;
             if positions.len() != p.positions.len() {
@@ -403,6 +432,25 @@ mod tests {
                 Err(ReconError::UnknownPostingType(_))
             ));
         }
+    }
+
+    #[test]
+    fn an_account_stored_with_another_shape_is_refused() {
+        let p = Products::from_paths(&path(2)).unwrap();
+        let shape = p.get("everyday_savings", 2).unwrap().shape_hash();
+        let ok = serde_json::json!(shape);
+        assert!(p.checked(1, "everyday_savings", 2, Some(&ok)).is_ok());
+        let other = serde_json::json!(shape ^ 1);
+        for stored in [Some(&other), None, Some(&serde_json::Value::Null)] {
+            assert!(matches!(
+                p.checked(1, "everyday_savings", 2, stored),
+                Err(ReconError::UnknownProduct(m)) if m.contains("account 1") && m.contains("shape")
+            ));
+        }
+        assert!(matches!(
+            p.checked(1, "everyday_savings", 3, Some(&ok)),
+            Err(ReconError::UnknownProduct(_))
+        ));
     }
 
     #[test]
