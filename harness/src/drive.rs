@@ -751,8 +751,11 @@ impl Driver {
             }
             None => Instant::now(),
         };
-        // the stair's in-flight cap, held to the end of the send; waiting for it makes the send
-        // late (the driver's cause)
+        // lateness is judged here, at the timer's wake-up: a wait for the in-flight cap below is
+        // the system's backlog (in flight = rate × latency), not the driver falling behind, so it
+        // counts in the latency (from `due`) and so in the knee, but never as the driver's
+        let woke_ms = now_ms();
+        // the stair's in-flight cap, held to the end of the send
         let _permit = match stair_due {
             Some(_) => Some(
                 self.stair_permits
@@ -762,7 +765,7 @@ impl Driver {
             ),
             None => None,
         };
-        self.stair_sent();
+        self.stair_sent(woke_ms);
         let start = Instant::now();
         let mut backoff = FIRST_BACKOFF;
         let mut answers = Vec::new();
@@ -835,12 +838,13 @@ impl Driver {
         }
     }
 
-    /// In a stair slot, its first send: counted in its step, late or not and why.
-    fn stair_sent(&self) {
+    /// In a stair slot, its first send: counted in its step, late or not and why, as of `woke_ms`
+    /// (the timer's wake-up, before the in-flight cap).
+    fn stair_sent(&self, woke_ms: i64) {
         let Some(m) = self.measure() else { return };
         let _ = SLOT.try_with(|s| {
             if !s.sent.replace(true) {
-                m.stair_sent(s.due_ms, late_cause(s.due_ms, now_ms(), s.prev_answered_ms));
+                m.stair_sent(s.due_ms, late_cause(s.due_ms, woke_ms, s.prev_answered_ms));
             }
         });
     }
@@ -3076,6 +3080,34 @@ c = 1
             let step = &m.staircase(now_ms()).unwrap().steps[0];
             assert_eq!(step.order_late_share, Some(0.5));
             assert_eq!(step.driver_late_share, Some(0.5));
+        }
+
+        #[tokio::test]
+        async fn a_wait_for_the_in_flight_cap_is_latency_not_the_drivers_lateness() {
+            let h = start(Arc::new(|_, _, _| accepted("deposited"))).await;
+            let start_ms = now_ms();
+            let m = stair(&h, start_ms);
+            // the cap is full: every permit is held for 300 ms
+            let held = h
+                .driver
+                .stair_permits
+                .acquire_many(STAIR_MAX_IN_FLIGHT as u32)
+                .await
+                .unwrap();
+            let release = async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(held);
+            };
+            let txn = Uuid::now_v7();
+            let send = SLOT.scope(slot(Instant::now(), now_ms(), Some(start_ms - 10)), async {
+                h.driver.send("/accounts/7/deposits", &body(txn), txn).await
+            });
+            tokio::join!(send, release);
+            let step = &m.staircase(now_ms()).unwrap().steps[0];
+            assert_eq!(step.driver_late_share, Some(0.0));
+            assert_eq!(step.order_late_share, Some(0.0));
+            assert!(!step.driver_lag);
+            assert!(step.latency_ms.p50 >= 290.0, "{:?}", step.latency_ms);
         }
 
         #[tokio::test]
