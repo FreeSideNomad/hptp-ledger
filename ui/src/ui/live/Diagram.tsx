@@ -101,7 +101,7 @@ export function Diagram() {
         {label(1122, 322 + dy, "WAL", T.magenta)}
         {label(920, 372 + dy, fmtRate(kafkaIn), T.magenta)}
 
-        <Node name="hptp-load driver" title="hptp-load driver" sub="plan 10 drive" color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
+        <Node name="hptp-load driver" title="hptp-load driver" sub={snap?.staircase ? "open-loop staircase" : "plan 10 drive"} color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
           <Row k="decided/s" v={snap ? fmt(decidedRate) : DASH} />
           <Row k="p99 answer" v={fmtMs(snap ? answered(snap).p99 : undefined)} />
         </Node>

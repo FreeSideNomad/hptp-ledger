@@ -70,38 +70,31 @@ export function LiveRun({ panel, api }: { panel?: ReactNode; api?: Pick<Harness,
   const runId = useRun((s) => s.runId);
   const ended = useRun((s) => s.status !== null && isEnded(s.status.state));
   const stair = useRun((s) => s.snapshots.at(-1)?.staircase ?? null);
-  if (runId !== null && ended) {
-    return (
-      <>
-        <Header api={api} />
-        <div className="live-body">
-          <div className="panel-slot" data-slot="control-panel">{panel}</div>
-          <main className="live-main"><RunReport id={runId} /></main>
-        </div>
-      </>
-    );
-  }
+  const report = runId !== null && ended;
+  // one tree for both views, so the panel (the run picker and its open form) keeps its state when a run ends
   return (
     <>
       <Header api={api} />
-      <Kpis />
+      {!report && <Kpis />}
       <div className="live-body">
         <div className="panel-slot" data-slot="control-panel">{panel}</div>
-        <main className="live-main">
-          {stair && (
-            <section className="card stair-card" aria-label="Staircase">
-              <DependencyCharts runs={[{ id: runId ?? "live", label: "this run", color: "#00e5ff", stair, live: true }]} />
-              <StepTable stair={stair} />
-            </section>
-          )}
-          <Diagram />
-          <div className="cards">
-            <RecentChart />
-            <Findings />
-            <Stages />
-            <DbWaits />
-          </div>
-        </main>
+        {report ? <main className="live-main"><RunReport id={runId} /></main> : (
+          <main className="live-main">
+            {stair && (
+              <section className="card stair-card" aria-label="Staircase">
+                <DependencyCharts runs={[{ id: runId ?? "live", label: "this run", color: "#00e5ff", stair, live: true }]} />
+                <StepTable stair={stair} />
+              </section>
+            )}
+            <Diagram />
+            <div className="cards">
+              <RecentChart />
+              <Findings />
+              <Stages />
+              <DbWaits />
+            </div>
+          </main>
+        )}
       </div>
     </>
   );

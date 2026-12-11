@@ -341,6 +341,14 @@ describe("Kpis", () => {
     const { getByRole } = render(<Kpis />);
     expect(within(getByRole("region", { name: "KPI p99 answer" })).getByText("—")).toBeTruthy();
   });
+  test("a staircase snapshot shows the step's offered rate in place of the queue depth", async () => {
+    const b = await baseSnapshot();
+    const st = (await fixture<{ staircase: NonNullable<Snapshot["staircase"]> }>("results-staircase.json")).staircase;
+    runStore.setState({ snapshots: [{ ...b, staircase: { ...st, current_step: 2 } }] });
+    const { getByRole, queryByRole } = render(<Kpis />);
+    expect(within(getByRole("region", { name: "KPI offered/s" })).getByText("600")).toBeTruthy();
+    expect(queryByRole("region", { name: "KPI queue depth" })).toBeNull();
+  });
   test("decided/s and p99 answer read decided_per_s and answered when present, accepted_per_s and accept otherwise", async () => {
     const b = await baseSnapshot();
     const ser = (v: number): Array<[number, number]> => Array.from({ length: 8 }, (_, i) => [1796811705 + i, i < 6 ? v : 0]);

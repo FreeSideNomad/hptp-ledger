@@ -95,6 +95,14 @@ describe("Compare", () => {
     expect([...container.querySelectorAll("tbody")].map((t) => t.getAttribute("aria-label")))
       .toEqual(["1,000 acc · history 0/acc", "10.0k acc · history 50/acc", "steady (before plan 13)"]);
   });
+  test("an empty chart says why: no run, none passed, or none with the metric", () => {
+    const unknown = mk(); unknown.staircase = { ...unknown.staircase!, knee: null, max_sustained_per_s: null, assessed_steps: 1 };
+    const r = show({ a: unknown });
+    expect(r.getAllByText(/no passed staircase run has a max sustained decided\/s yet/).length).toBe(2);
+    cleanup();
+    show({ a: mk() }, { a: "failed" });
+    expect(screen.getAllByText(/no passed staircase run on a comparable machine yet/).length).toBe(2);
+  });
   test("the scatters against workers and against data volume are gone", () => {
     show({ a: mk() });
     expect(screen.queryByText(/against workers/)).toBeNull();

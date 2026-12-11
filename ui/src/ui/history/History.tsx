@@ -57,7 +57,11 @@ export function Compare() {
   });
   const accounts = new Set(caps.map((c) => c.res.params.accounts));
   const rows = new Set(caps.flatMap((c) => (c.res.ledger_rows_start == null ? [] : [c.res.ledger_rows_start])));
-  const none = "no staircase runs yet";
+  // why nothing is charted: no staircase run, none passed (or all on a slow machine), or none has the metric
+  const passed = stair.filter(({ item }) => item.state === "passed" && (showSlow || !slow.has(item.run_id)));
+  const none = stair.length === 0 ? "no staircase runs yet"
+    : passed.length === 0 ? "no passed staircase run on a comparable machine yet (see show slow runs)"
+    : `no passed staircase run has a ${def.label} yet: each stopped assessing before its knee (see the step table)`;
   const vsAccounts = seriesOf(caps, (r) => `${stairKey(r)}|${r.params.history_commands_per_account ?? 0}`,
     (r) => `history ${fmt(r.params.history_commands_per_account ?? 0)}/acc`, (r) => r.params.accounts, select);
   const vsHistory = seriesOf(caps, (r) => `${stairKey(r)}|${r.params.accounts}`, (r) => `${fmt(r.params.accounts)} acc`, (r) => r.ledger_rows_start ?? null, select);
