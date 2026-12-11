@@ -452,3 +452,86 @@ fn the_query_listener_is_off_unless_asked() {
     .unwrap();
     assert!(c.query_addr.is_some());
 }
+
+#[test]
+fn batch_settings_default_to_the_spec_and_refuse_values_outside_their_ranges() {
+    use service::config::{BatchConfig, UploadConfig};
+    let none = |_: &str| None;
+    let b = BatchConfig::from_env(none).unwrap();
+    assert_eq!(
+        (b.workers, b.group, b.lock_retries, b.max_failed_passes),
+        (8, 10, 5, 5)
+    );
+    assert_eq!(b.poll, std::time::Duration::from_secs(1));
+    assert_eq!(b.backoff, std::time::Duration::from_secs(5));
+    assert_eq!(b.retention_days, 30);
+    let u = UploadConfig::from_env(none).unwrap();
+    assert_eq!((u.connections, u.max_uploads), (2, 2));
+    assert_eq!(u.limits, intake::batch::Limits::default());
+    assert_eq!(u.limits.max_bytes, 256 * 1024 * 1024);
+    assert_eq!(u.deadline, std::time::Duration::from_secs(30 * 60));
+    for (name, bad) in [
+        ("BATCH_GROUP", "51"),
+        ("BATCH_GROUP", "0"),
+        ("BATCH_WORKERS", "0"),
+        ("BATCH_LOCK_RETRIES", "0"),
+        ("BATCH_MAX_FAILED_PASSES", "0"),
+        ("BATCH_POLL_MS", "5"),
+        ("BATCH_BACKOFF_MS", "5"),
+        ("BATCH_RETENTION_DAYS", "0"),
+    ] {
+        let var = |k: &str| (k == name).then(|| bad.to_string());
+        let e = BatchConfig::from_env(var).unwrap_err();
+        assert!(e.contains(name), "{name}={bad}: {e}");
+    }
+    for (name, bad) in [
+        ("BATCH_UPLOAD_CONNECTIONS", "0"),
+        ("BATCH_MAX_UPLOADS", "0"),
+        ("BATCH_MAX_LINE_BYTES", "10"),
+    ] {
+        let var = |k: &str| (k == name).then(|| bad.to_string());
+        assert!(UploadConfig::from_env(var).unwrap_err().contains(name));
+    }
+}
+
+#[test]
+fn the_batch_worker_role_is_named_batch_worker() {
+    assert_eq!(
+        Role::from_arg(Some("batch-worker")).unwrap(),
+        Role::BatchWorker
+    );
+    assert_eq!(Role::BatchWorker.name(), "batch-worker");
+}
+
+/// More uploads than upload connections would leave an upload waiting for a connection while it
+/// holds its permit: the settings are refused at start-up.
+#[test]
+fn more_uploads_than_upload_connections_is_refused() {
+    use service::config::UploadConfig;
+    let var = |k: &str| match k {
+        "BATCH_UPLOAD_CONNECTIONS" => Some("2".to_string()),
+        "BATCH_MAX_UPLOADS" => Some("3".to_string()),
+        _ => None,
+    };
+    let e = UploadConfig::from_env(var).unwrap_err();
+    assert!(
+        e.contains("BATCH_MAX_UPLOADS") && e.contains("BATCH_UPLOAD_CONNECTIONS"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_batch_worker_role_reads_the_batch_settings_and_the_api_its_uploads() {
+    use service::config::{BatchConfig, BatchWorkerConfig, UploadConfig};
+    let c = BatchWorkerConfig::from_env(env(&[("BATCH_WORKERS", "3")])).unwrap();
+    assert_eq!(c.batch.workers, 3);
+    assert_eq!(c.health_addr, "0.0.0.0:8080".parse().unwrap());
+    assert!(!format!("{c:?}").contains("s3cret"));
+    let a = ApiConfig::from_env(env(&[("BATCH_MAX_UPLOADS", "1")])).unwrap();
+    assert_eq!(a.upload.max_uploads, 1);
+    let all = Config::from_env(env(&[])).unwrap();
+    assert_eq!(all.batch, BatchConfig::default());
+    assert_eq!(all.upload, UploadConfig::default());
+    let s = SweepConfig::from_env(env(&[("BATCH_RETENTION_DAYS", "7")])).unwrap();
+    assert_eq!(s.batch_retention_days, 7);
+}

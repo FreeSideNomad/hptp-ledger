@@ -226,6 +226,7 @@ async fn a_stop_ends_the_sweep_within_one_account() {
         db.url.clone(),
         handler,
         Duration::from_secs(60),
+        30,
         stopped,
     ));
     eventually(|| support::event(&db.client, "day_closed", |_| true)).await;
@@ -495,4 +496,50 @@ async fn a_pass_records_catch_up_once_and_roll_per_account_rolled() {
         3.0,
         "{text}"
     );
+}
+
+/// The sweep runs batch retention after each pass: a batch finished more than
+/// `BATCH_RETENTION_DAYS` ago is expired, a newer one is kept.
+#[tokio::test]
+async fn the_sweep_expires_batches_past_their_retention() {
+    let db = support::start().await;
+    at(&db.client, "2027-01-10T09:00").await;
+    let (old, new) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, finished) in [(old, "2027-01-05T00:00Z"), (new, "2027-01-09T23:00Z")] {
+        db.client
+            .execute(
+                "INSERT INTO batches (batch_id, state, lines, file_sha256, uploaded_at,
+                                      open_partitions, finished_at)
+                 VALUES ($1, 'finished', 1, '\\x00', $2::text::timestamptz, 0,
+                         $2::text::timestamptz)",
+                &[&id, &finished],
+            )
+            .await
+            .unwrap();
+    }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let handler = Arc::new(LedgerHandler {
+        rt: v2(),
+        clock: SIM,
+    });
+    let sweep = tokio::spawn(sweep::run(
+        db.url.clone(),
+        handler,
+        Duration::from_millis(100),
+        2,
+        stopped,
+    ));
+    let state = |id: Uuid| {
+        let c = &db.client;
+        async move {
+            c.query_one("SELECT state FROM batches WHERE batch_id = $1", &[&id])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        }
+    };
+    eventually(|| async { (state(old).await == "expired").then_some(()) }).await;
+    assert_eq!(state(new).await, "finished");
+    stop.send(true).unwrap();
+    sweep.await.unwrap();
 }

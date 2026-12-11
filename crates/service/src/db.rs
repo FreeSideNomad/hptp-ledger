@@ -122,13 +122,7 @@ pub async fn api_transactions(
     i: usize,
     statement_timeout_secs: i32,
 ) -> Result<Client, Error> {
-    let c = api_at(url, i).await?;
-    c.batch_execute(&format!(
-        "SET statement_timeout = '{statement_timeout_secs}s'; \
-         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
-    ))
-    .await?;
-    Ok(c)
+    api_session(url, &api_name(i), statement_timeout_secs).await
 }
 
 /// The operator endpoints' connection.
@@ -177,6 +171,52 @@ pub async fn worker(url: &str, n: usize) -> Result<Client, Error> {
     let c = connect_as(url, &worker_name(n)).await?;
     c.batch_execute(&format!(
         "SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
+    ))
+    .await?;
+    Ok(c)
+}
+
+/// The `application_name` of batch worker `n` (1 for the first): `batch-worker-<host>-<n>`.
+pub fn batch_worker_name(n: usize) -> String {
+    format!("batch-worker-{}-{n}", host())
+}
+
+/// The api's upload connection `i` (1 for the first): `batch-upload-<host>-<i>`.
+pub fn batch_upload_name(i: usize) -> String {
+    format!("batch-upload-{}-{i}", host())
+}
+
+/// The api's batch read connection `i` (1 for the first): `batch-read-<host>-<i>`.
+pub fn batch_read_name(i: usize) -> String {
+    format!("batch-read-{}-{i}", host())
+}
+
+/// The batch monitor's connection: `batch-monitor-<host>`.
+pub fn batch_monitor_name() -> String {
+    format!("batch-monitor-{}", host())
+}
+
+/// Batch worker `n`'s connection, with the spec's worker session
+/// (`intake::batch::worker::Session`): every connection a batch worker opens, the pass's and
+/// the one that counts a failed pass, so neither waits without bound.
+pub async fn batch_worker(url: &str, n: usize) -> Result<Client, Error> {
+    let c = connect_as(url, &batch_worker_name(n)).await?;
+    c.batch_execute(&intake::batch::worker::Session::default().sql())
+        .await?;
+    Ok(c)
+}
+
+/// A connection named `name` with the api's transaction settings: `statement_timeout`
+/// (`COMMAND_STATEMENT_TIMEOUT_SECS`) and [`IDLE_IN_TRANSACTION_TIMEOUT`].
+pub async fn api_session(
+    url: &str,
+    name: &str,
+    statement_timeout_secs: i32,
+) -> Result<Client, Error> {
+    let c = connect_as(url, name).await?;
+    c.batch_execute(&format!(
+        "SET statement_timeout = '{statement_timeout_secs}s'; \
+         SET idle_in_transaction_session_timeout = '{IDLE_IN_TRANSACTION_TIMEOUT}'"
     ))
     .await?;
     Ok(c)

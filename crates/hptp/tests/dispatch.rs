@@ -4,11 +4,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-const ROLES: [&str; 11] = [
+const ROLES: [&str; 12] = [
     "all",
     "migrate",
     "api",
     "worker",
+    "batch-worker",
     "sweep",
     "archiver",
     "gl",
@@ -76,6 +77,7 @@ fn a_role_runs_its_binary_with_the_arguments_and_the_environment() {
         ("gl", "hptp-gl", ""),
         ("all", "hptp-ledger", "all "),
         ("worker", "hptp-ledger", "worker "),
+        ("batch-worker", "hptp-ledger", "batch-worker "),
         ("migrate", "hptp-ledger", "migrate "),
         ("load", "hptp-load", "serve "),
     ] {

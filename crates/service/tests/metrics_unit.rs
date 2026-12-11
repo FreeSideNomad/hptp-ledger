@@ -296,3 +296,27 @@ fn the_api_commands_counter_passes_the_label_rule() {
         ["kind=transfer", "status=teleported"]
     );
 }
+
+#[test]
+fn the_batch_group_histogram_has_its_buckets() {
+    let (recorder, handle) = service::metrics::recorder();
+    ::metrics::with_local_recorder(&recorder, || {
+        ::metrics::histogram!(intake::batch::metrics::GROUP_COMMANDS).record(10.0);
+        ::metrics::histogram!(intake::batch::metrics::PARTITION_SECONDS).record(10.0);
+    });
+    let text = handle.render();
+    for le in ["1", "2", "5", "10", "20", "50"] {
+        assert!(
+            text.contains(&format!("hptp_batch_group_commands_bucket{{le=\"{le}\"}}")),
+            "{text}"
+        );
+    }
+    for le in ["1", "5", "15", "60", "300", "900", "1800", "3600", "7200"] {
+        assert!(
+            text.contains(&format!(
+                "hptp_batch_partition_seconds_bucket{{le=\"{le}\"}}"
+            )),
+            "{text}"
+        );
+    }
+}

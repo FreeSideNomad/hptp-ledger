@@ -36,6 +36,7 @@ impl Proc {
             ("HEALTH_ADDR", "127.0.0.1:0".into()),
             ("COMMAND_VISIBILITY_SECS", "3".into()),
             ("COMMAND_STATEMENT_TIMEOUT_SECS", "2".into()),
+            ("BATCH_SPOOL_DIR", super::spool_dir().display().to_string()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))

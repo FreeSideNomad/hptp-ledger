@@ -49,6 +49,8 @@ async fn query_requests_leave_the_command_metrics_alone_on_a_read_only_connectio
         deadline: Duration::from_secs(5),
         query_addr: Some(query.local_addr().unwrap()),
         query_database_url: None,
+        batch: service::config::BatchConfig::default(),
+        upload: support::upload(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve_with(

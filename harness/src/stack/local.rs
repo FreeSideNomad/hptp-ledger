@@ -559,6 +559,18 @@ async fn spawn_service(
         deadline: Duration::from_secs(5),
         query_addr: None,
         query_database_url: None,
+        // the run's `workers` feeds the batch workers (`Config.workers` goes in Task 9)
+        batch: service::config::BatchConfig {
+            workers,
+            ..service::config::BatchConfig::default()
+        },
+        // a spool directory of this service's own: another local stack on this host (a
+        // parallel test) must not remove its spools at start-up
+        upload: service::config::UploadConfig {
+            spool_dir: std::env::temp_dir()
+                .join(format!("hptp-batch-spool-local-{}", uuid::Uuid::now_v7())),
+            ..service::config::UploadConfig::default()
+        },
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(service::app::serve(config, command, operator, async {

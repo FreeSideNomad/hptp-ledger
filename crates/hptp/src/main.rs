@@ -44,6 +44,12 @@ const ROLES: &[Role] = &[
         about: "the intake workers and /health (any number of replicas)",
     },
     Role {
+        name: "batch-worker",
+        binary: "hptp-ledger",
+        args: &["batch-worker"],
+        about: "the batch workers and /health (any number of replicas)",
+    },
+    Role {
         name: "sweep",
         binary: "hptp-ledger",
         args: &["sweep"],

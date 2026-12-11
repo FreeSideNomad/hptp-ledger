@@ -1,4 +1,4 @@
-//! `hptp-ledger [migrate|api|worker|sweep|all]`: the ledger service, one role per process (with
+//! `hptp-ledger [migrate|api|worker|batch-worker|sweep|all]`: the ledger service, one role per process (with
 //! no argument it runs `all`). Settings come from the environment (`service::config`).
 //!
 //! Each listener it binds is printed to stdout as `hptp-ledger listening <name> <addr>`
@@ -6,7 +6,9 @@
 //! `migrate` exits 0 once the schema is applied. The others exit 0 after SIGTERM or Ctrl-C, and
 //! non-zero, with the error on stderr, when they cannot go on (`service::roles`,
 //! `service::app::serve`): run them under a supervisor that restarts them.
-use service::config::{ApiConfig, Config, MigrateConfig, Role, SweepConfig, WorkerConfig};
+use service::config::{
+    ApiConfig, BatchWorkerConfig, Config, MigrateConfig, Role, SweepConfig, WorkerConfig,
+};
 use service::{app, roles};
 use std::future::Future;
 use std::io::Write;
@@ -107,6 +109,13 @@ async fn run(role: Role, shutdown: impl Future<Output = ()>) -> Result<(), Strin
             metrics(cfg.metrics_addr).await?;
             tracing::info!(?cfg, "worker");
             roles::worker(cfg, health, shutdown).await
+        }
+        Role::BatchWorker => {
+            let cfg = BatchWorkerConfig::from_env(var)?;
+            let health = bind("health", cfg.health_addr).await?;
+            metrics(cfg.metrics_addr).await?;
+            tracing::info!(?cfg, "batch-worker");
+            roles::batch_worker(cfg, health, shutdown).await
         }
         Role::Sweep => {
             let cfg = SweepConfig::from_env(var)?;

@@ -50,6 +50,10 @@ pub struct Config {
     /// `QUERY_DATABASE_URL`, optional: where the query connection reads (a replica, later);
     /// `DATABASE_URL` when unset.
     pub query_database_url: Option<String>,
+    /// The batch workers (`BATCH_*`).
+    pub batch: BatchConfig,
+    /// The api's uploads (`BATCH_UPLOAD_CONNECTIONS`, `BATCH_MAX_*`, ...).
+    pub upload: UploadConfig,
 }
 
 impl fmt::Debug for Config {
@@ -74,6 +78,8 @@ impl fmt::Debug for Config {
                 "query_database_url",
                 &self.query_database_url.as_ref().map(|_| "(set)"),
             )
+            .field("batch", &self.batch)
+            .field("upload", &self.upload)
             .finish()
     }
 }
@@ -84,6 +90,7 @@ pub enum Role {
     Migrate,
     Api,
     Worker,
+    BatchWorker,
     Sweep,
     All,
 }
@@ -96,9 +103,10 @@ impl Role {
             Some("migrate") => Ok(Role::Migrate),
             Some("api") => Ok(Role::Api),
             Some("worker") => Ok(Role::Worker),
+            Some("batch-worker") => Ok(Role::BatchWorker),
             Some("sweep") => Ok(Role::Sweep),
             Some(other) => Err(format!(
-                "unknown role {other:?}: migrate, api, worker, sweep or all"
+                "unknown role {other:?}: migrate, api, worker, batch-worker, sweep or all"
             )),
         }
     }
@@ -108,6 +116,7 @@ impl Role {
             Role::Migrate => "migrate",
             Role::Api => "api",
             Role::Worker => "worker",
+            Role::BatchWorker => "batch-worker",
             Role::Sweep => "sweep",
             Role::All => "all",
         }
@@ -197,6 +206,8 @@ pub struct ApiConfig {
     pub query_addr: Option<SocketAddr>,
     /// `QUERY_DATABASE_URL`, optional; `DATABASE_URL` when unset. Not shown in `Debug`.
     pub query_database_url: Option<String>,
+    /// The batch uploads.
+    pub upload: UploadConfig,
 }
 
 /// The `worker` role's settings.
@@ -215,6 +226,21 @@ pub struct WorkerConfig {
     pub prepared_statements: bool,
 }
 
+/// The `batch-worker` role's settings.
+#[derive(Clone, PartialEq)]
+pub struct BatchWorkerConfig {
+    pub database_url: String,
+    pub product_path: PathBuf,
+    pub clock: Clock,
+    /// `HEALTH_ADDR`, default `0.0.0.0:8080`.
+    pub health_addr: SocketAddr,
+    pub schema_wait: Duration,
+    pub metrics_addr: Option<SocketAddr>,
+    /// `PREPARED_STATEMENTS`, `on` (default) or `off`.
+    pub prepared_statements: bool,
+    pub batch: BatchConfig,
+}
+
 /// The `sweep` role's settings.
 #[derive(Clone, PartialEq)]
 pub struct SweepConfig {
@@ -225,6 +251,8 @@ pub struct SweepConfig {
     pub sweep_interval: Duration,
     pub schema_wait: Duration,
     pub metrics_addr: Option<SocketAddr>,
+    /// `BATCH_RETENTION_DAYS`, default 30, at least 1: retention runs in the sweep.
+    pub batch_retention_days: u32,
 }
 
 macro_rules! debug_hiding_secrets {
@@ -252,7 +280,8 @@ debug_hiding_secrets!(ApiConfig {
     prepared_statements,
     deadline,
     lease,
-    query_addr
+    query_addr,
+    upload
 });
 debug_hiding_secrets!(WorkerConfig {
     product_path,
@@ -264,13 +293,23 @@ debug_hiding_secrets!(WorkerConfig {
     metrics_addr,
     prepared_statements
 });
+debug_hiding_secrets!(BatchWorkerConfig {
+    product_path,
+    clock,
+    health_addr,
+    schema_wait,
+    metrics_addr,
+    prepared_statements,
+    batch
+});
 debug_hiding_secrets!(SweepConfig {
     product_path,
     clock,
     health_addr,
     sweep_interval,
     schema_wait,
-    metrics_addr
+    metrics_addr,
+    batch_retention_days
 });
 
 fn parse<T: FromStr>(
@@ -411,6 +450,22 @@ impl ApiConfig {
             lease: Lease::from_env(&var)?,
             query_addr: query_addr(&var, parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?)?,
             query_database_url: query_database_url(&var),
+            upload: UploadConfig::from_env(&var)?,
+        })
+    }
+}
+
+impl BatchWorkerConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<BatchWorkerConfig, String> {
+        Ok(BatchWorkerConfig {
+            clock: clock(&var)?,
+            batch: BatchConfig::from_env(&var)?,
+            database_url: required(&var, "DATABASE_URL")?,
+            product_path: required(&var, "PRODUCT_PATH")?.into(),
+            health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
+            schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
+            metrics_addr: metrics_addr(&var)?,
+            prepared_statements: prepared_statements(&var)?,
         })
     }
 }
@@ -441,6 +496,7 @@ impl SweepConfig {
             health_addr: parse(&var, "HEALTH_ADDR", "0.0.0.0:8080")?,
             schema_wait: seconds(&var, "SCHEMA_WAIT_SECS", "300")?,
             metrics_addr: metrics_addr(&var)?,
+            batch_retention_days: BatchConfig::from_env(&var)?.retention_days,
         })
     }
 }
@@ -464,6 +520,138 @@ impl Config {
             deadline: deadline(&var)?,
             query_addr: query_addr(&var, parse(&var, "COMMAND_ADDR", "0.0.0.0:8080")?)?,
             query_database_url: query_database_url(&var),
+            batch: BatchConfig::from_env(&var)?,
+            upload: UploadConfig::from_env(&var)?,
+        })
+    }
+}
+
+/// The batch workers' settings (`batch-worker`, `all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchConfig {
+    /// `BATCH_WORKERS`, default 8, 1 to 64.
+    pub workers: usize,
+    /// `BATCH_GROUP`, default 10, 1 to 50.
+    pub group: usize,
+    /// `BATCH_LOCK_RETRIES`, default 5, at least 1.
+    pub lock_retries: u32,
+    /// `BATCH_MAX_FAILED_PASSES`, default 5, at least 1: abnormal passes in a row before the
+    /// partition is parked in the TSQ.
+    pub max_failed_passes: i32,
+    /// `BATCH_POLL_MS`, default 1,000, at least 10.
+    pub poll: Duration,
+    /// `BATCH_BACKOFF_MS`, default 5,000, at least 10: the pause after an abnormal pass end.
+    pub backoff: Duration,
+    /// `BATCH_RETENTION_DAYS`, default 30, at least 1.
+    pub retention_days: u32,
+}
+
+impl Default for BatchConfig {
+    fn default() -> Self {
+        BatchConfig {
+            workers: 8,
+            group: 10,
+            lock_retries: 5,
+            max_failed_passes: 5,
+            poll: Duration::from_secs(1),
+            backoff: Duration::from_secs(5),
+            retention_days: 30,
+        }
+    }
+}
+
+/// `name` parsed (default `default`), at least `lo` and, with `hi`, at most `hi`.
+fn ranged<T: FromStr + PartialOrd + fmt::Display + Copy>(
+    var: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: &str,
+    lo: T,
+    hi: Option<T>,
+) -> Result<T, String>
+where
+    T::Err: fmt::Display,
+{
+    let v: T = parse(var, name, default)?;
+    if v < lo || hi.is_some_and(|h| v > h) {
+        return Err(match hi {
+            Some(h) => format!("{name} must be {lo} to {h}, not {v}"),
+            None => format!("{name} must be at least {lo}, not {v}"),
+        });
+    }
+    Ok(v)
+}
+
+impl BatchConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<BatchConfig, String> {
+        Ok(BatchConfig {
+            workers: ranged(&var, "BATCH_WORKERS", "8", 1, Some(64))?,
+            group: ranged(&var, "BATCH_GROUP", "10", 1, Some(50))?,
+            lock_retries: ranged(&var, "BATCH_LOCK_RETRIES", "5", 1, None)?,
+            max_failed_passes: ranged(&var, "BATCH_MAX_FAILED_PASSES", "5", 1, None)?,
+            poll: Duration::from_millis(ranged(&var, "BATCH_POLL_MS", "1000", 10u64, None)?),
+            backoff: Duration::from_millis(ranged(&var, "BATCH_BACKOFF_MS", "5000", 10u64, None)?),
+            retention_days: ranged(&var, "BATCH_RETENTION_DAYS", "30", 1, None)?,
+        })
+    }
+
+    /// The pass's settings from these.
+    pub fn pass(&self) -> intake::batch::pass::PassSettings {
+        intake::batch::pass::PassSettings {
+            group: self.group,
+            lock_retries: self.lock_retries,
+            max_failed_passes: self.max_failed_passes,
+            ..Default::default()
+        }
+    }
+}
+
+/// The api's batch uploads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadConfig {
+    /// `BATCH_UPLOAD_CONNECTIONS`, default 2, 1 to 16: the upload pool, never the command pool.
+    pub connections: usize,
+    /// `BATCH_MAX_UPLOADS`, default 2, 1 to `BATCH_UPLOAD_CONNECTIONS`: uploads at once.
+    pub max_uploads: usize,
+    /// `BATCH_MAX_LINES`, `BATCH_MAX_BYTES`, `BATCH_MAX_LINE_BYTES` (at least 64).
+    pub limits: intake::batch::Limits,
+    /// `BATCH_UPLOAD_DEADLINE_SECS`, default 1,800, at least 1.
+    pub deadline: Duration,
+    /// `BATCH_SPOOL_DIR`, default `<temp>/hptp-batch-spool`; each host spools under its own
+    /// directory in it.
+    pub spool_dir: PathBuf,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        UploadConfig::from_env(|_| None).expect("the defaults are valid")
+    }
+}
+
+impl UploadConfig {
+    pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<UploadConfig, String> {
+        let connections = ranged(&var, "BATCH_UPLOAD_CONNECTIONS", "2", 1, Some(16))?;
+        let max_uploads = ranged(&var, "BATCH_MAX_UPLOADS", "2", 1, None)?;
+        // each upload holds one upload connection for its load: more uploads than connections
+        // would only wait for a connection while holding a permit
+        if max_uploads > connections {
+            return Err(format!(
+                "BATCH_MAX_UPLOADS ({max_uploads}) must be at most \
+                 BATCH_UPLOAD_CONNECTIONS ({connections})"
+            ));
+        }
+        Ok(UploadConfig {
+            connections,
+            max_uploads,
+            limits: intake::batch::Limits {
+                max_lines: ranged(&var, "BATCH_MAX_LINES", "1000000", 1, None)?,
+                max_bytes: ranged(&var, "BATCH_MAX_BYTES", "268435456", 1, None)?,
+                max_line_bytes: ranged(&var, "BATCH_MAX_LINE_BYTES", "4096", 64, None)?,
+            },
+            deadline: seconds(&var, "BATCH_UPLOAD_DEADLINE_SECS", "1800")?,
+            spool_dir: var("BATCH_SPOOL_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("hptp-batch-spool")),
         })
     }
 }

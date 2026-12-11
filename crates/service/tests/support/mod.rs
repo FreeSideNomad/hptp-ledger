@@ -63,6 +63,20 @@ pub async fn prepare_after_migrate(db: &Db) {
         .unwrap();
 }
 
+/// A spool directory of the test's own (`BATCH_SPOOL_DIR`): a service opening its spooler
+/// removes what is in its host's directory, so parallel tests on this host must not share one.
+pub fn spool_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("hptp-batch-spool-test-{}", uuid::Uuid::now_v7()))
+}
+
+/// The upload defaults, with a spool directory of the test's own.
+pub fn upload() -> service::config::UploadConfig {
+    service::config::UploadConfig {
+        spool_dir: spool_dir(),
+        ..service::config::UploadConfig::default()
+    }
+}
+
 /// A stop signal that never turns true: for calling `sweep::pass` directly.
 pub fn running() -> watch::Receiver<bool> {
     watch::channel(false).1

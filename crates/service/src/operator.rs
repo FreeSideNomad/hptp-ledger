@@ -1,5 +1,6 @@
-//! The operator API: the TSQ (intake's `operator_router`), the flagged accounts, and rolling
-//! an account after a fix. Every request needs the operator token.
+//! The operator API: the TSQ (intake's `operator_router`), the batches' list and resume
+//! (`intake::batch::http::operator_router`), the flagged accounts, and rolling an account after
+//! a fix. Every request needs the operator token.
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
@@ -8,6 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use intake::batch::http::BatchApi;
 use intake::http::{Api, operator_router};
 use ledger::LedgerError;
 use ledger::catch_up;
@@ -20,8 +22,9 @@ use tokio_postgres::error::SqlState;
 pub const FLAGGED_PAGE: i64 = 500;
 
 /// The operator router, behind the bearer token `token`.
-pub fn router(api: Api, token: Arc<str>) -> Router {
+pub fn router(api: Api, batch: BatchApi, token: Arc<str>) -> Router {
     operator_router(api.clone())
+        .merge(intake::batch::http::operator_router(batch))
         .merge(
             Router::new()
                 .route("/accounts/flagged", get(flagged))

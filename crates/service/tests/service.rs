@@ -2,7 +2,7 @@ mod support;
 
 use ledger::clock::Clock;
 use serde_json::json;
-use service::config::Config;
+use service::config::{BatchConfig, Config};
 use std::time::Duration;
 use support::{at, event, eventually};
 use tokio::net::TcpListener;
@@ -40,6 +40,11 @@ async fn start(url: &str) -> Running {
         deadline: Duration::from_secs(5),
         query_addr: None,
         query_database_url: None,
+        batch: BatchConfig {
+            poll: Duration::from_millis(100),
+            ..BatchConfig::default()
+        },
+        upload: support::upload(),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let service = tokio::spawn(service::app::serve(config, command, operator, async {
@@ -257,4 +262,65 @@ fn the_binary_exits_non_zero_without_its_settings() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("is required"), "{stderr}");
+}
+
+/// The `all` role runs the batch workers too: a file uploaded on its command listener is
+/// decided in the same process.
+#[tokio::test]
+async fn the_all_role_decides_an_uploaded_file() {
+    let mut db = support::start().await;
+    at(&db.client, "2027-01-01T09:00").await;
+    let a = ledger::open::open_account(
+        &mut db.client,
+        &support::v2(),
+        support::SIM,
+        &ledger::open::OpenAccount {
+            txn_id: Uuid::now_v7(),
+            transit_id: 1,
+        },
+        ledger::store::Stamps::NONE,
+    )
+    .await
+    .unwrap()
+    .account_id;
+    let Running {
+        base,
+        stop,
+        service,
+        ..
+    } = start(&db.url).await;
+    let id = Uuid::now_v7();
+    let body = format!(
+        r#"{{"txn_id":"{}","account_id":{a},"kind":"deposit","amount":"1.00","value_date":"2027-01-01"}}{}"#,
+        Uuid::now_v7(),
+        "\n"
+    );
+    let http = reqwest::Client::new();
+    let r = http
+        .put(format!("{base}/batches/{id}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let s: serde_json::Value = http
+            .get(format!("{base}/batches/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if s["state"] == "finished" {
+            assert_eq!(s["counts"]["accepted"], 1, "{s}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{s}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    stop.send(()).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(10), service).await;
+    assert!(matches!(done, Ok(Ok(Ok(())))), "{done:?}");
 }

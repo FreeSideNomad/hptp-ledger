@@ -33,7 +33,15 @@ async fn ops(url: &str, rt: AccountTypeRuntime) -> axum::Router {
         service::db::operator(url).await.unwrap(),
         Arc::new(LedgerHandler { rt, clock: SIM }),
     );
-    service::operator::router(api, TOKEN.into())
+    let batch = service::app::open_batch_api(
+        url,
+        &support::upload(),
+        service::config::Lease::default(),
+        SIM,
+    )
+    .await
+    .unwrap();
+    service::operator::router(api, batch, TOKEN.into())
 }
 
 async fn call(

@@ -121,11 +121,15 @@ fn lost(c: &Client, e: &LedgerError) -> bool {
 
 /// Pass after pass, `interval` apart, until `stop` turns true or its sender is dropped: within
 /// one account's roll, even mid-pass or while connecting. A pass that fails (the connection
-/// lost, the clock unset) is logged and the connection renewed.
+/// lost, the clock unset) is logged and the connection renewed. After each pass, on the same
+/// connection, batch retention expires the batches finished more than `retention_days` ago
+/// (`intake::batch::retention`); its failure is logged, and drops the connection only if it is
+/// closed.
 pub async fn run(
     url: String,
     handler: Arc<LedgerHandler>,
     interval: Duration,
+    retention_days: u32,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut conn: Option<Client> = None;
@@ -147,6 +151,27 @@ pub async fn run(
                 Err(e) => {
                     tracing::warn!("sweep: {e}");
                     conn = None;
+                }
+            }
+        }
+        if let Some(c) = conn.as_ref()
+            && !*stop.borrow()
+        {
+            match intake::batch::retention::sweep(
+                c,
+                handler.clock,
+                retention_days,
+                intake::batch::retention::SLICE,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(batches = n, "batch retention: expired"),
+                Err(e) => {
+                    tracing::error!("batch retention: {e}");
+                    if c.is_closed() {
+                        conn = None;
+                    }
                 }
             }
         }
