@@ -28,19 +28,22 @@ pub fn probe() -> Duration {
     t.elapsed()
 }
 
-/// [`probe`] on a thread of its own, every `every`, until stopped.
+/// [`probe`] on a thread of its own, every `every`, until stopped; each sample handed on with
+/// when it was taken (Unix ms) as it is taken.
 pub struct Sampler {
     stop: mpsc::Sender<()>,
     thread: JoinHandle<Vec<Duration>>,
 }
 
 impl Sampler {
-    pub fn start(every: Duration) -> Sampler {
+    pub fn start(every: Duration, on_sample: impl Fn(i64, Duration) + Send + 'static) -> Sampler {
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let mut samples = Vec::new();
             loop {
-                samples.push(probe());
+                let d = probe();
+                on_sample(jiff::Timestamp::now().as_millisecond(), d);
+                samples.push(d);
                 match stopped.recv_timeout(every) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     _ => return samples,
@@ -145,9 +148,26 @@ mod tests {
 
     #[test]
     fn a_sampler_samples_until_it_is_stopped() {
-        let s = Sampler::start(Duration::from_millis(5));
+        let s = Sampler::start(Duration::from_millis(5), |_, _| {});
         std::thread::sleep(Duration::from_millis(60));
         let samples = s.stop();
         assert!(samples.len() >= 3, "{}", samples.len());
+    }
+
+    #[test]
+    fn the_sampler_hands_each_sample_on() {
+        let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = jiff::Timestamp::now().as_millisecond();
+        let s = {
+            let handed = handed.clone();
+            Sampler::start(Duration::from_millis(5), move |at, d| {
+                handed.lock().unwrap().push((at, d))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        let samples = s.stop();
+        let handed = handed.lock().unwrap();
+        assert_eq!(handed.iter().map(|(_, d)| *d).collect::<Vec<_>>(), samples);
+        assert!(handed.iter().all(|(at, _)| *at >= before), "{handed:?}");
     }
 }

@@ -1409,6 +1409,8 @@ impl RunControl {
             "published_per_s": series,
             "figures": figures_json,
             "ledger_rows_end": summary.ledger_rows_end,
+            "ledger_rows_start": run.measure().ledger_rows_start(),
+            "staircase": run.measure().staircase(measure::now_ms()),
             "sent": summary.sent,
             "decided": summary.decided,
             "accepted": summary.decided,
@@ -2116,7 +2118,13 @@ pub async fn drive_sampled(
     let idle = tokio::task::spawn_blocking(crate::cpu_probe::idle)
         .await
         .unwrap_or_default();
-    let probe = crate::cpu_probe::Sampler::start(Duration::from_secs(1));
+    // each sample timestamped into the measure too: a staircase's per-step probe (plan 13)
+    let probe = {
+        let m = run.measure();
+        crate::cpu_probe::Sampler::start(Duration::from_secs(1), move |at, d| {
+            m.probe(at, d.as_secs_f64() * 1e6)
+        })
+    };
     let r = driver.run(&run).await;
     let during = tokio::task::spawn_blocking(move || probe.stop())
         .await

@@ -29,6 +29,7 @@ use crate::control::Phase;
 use crate::observe::Observer;
 use crate::profile::Thresholds;
 use crate::stack::{GL_BUCKET, RECON_BUCKET, Stack};
+use crate::stair::{self, Knee, Late, Part, StairPlan, StepFigures, StepLatency};
 
 /// The per-second series a snapshot holds: the last 300 seconds.
 pub const SERIES_SECONDS: i64 = 300;
@@ -318,6 +319,34 @@ pub struct Snapshot {
     /// a profiled window. Set by the run ([`crate::control::Run::refresh_snapshot`]).
     #[serde(default)]
     pub db_waits: Vec<crate::profiling::sampler::DbWait>,
+    /// A staircase run's steps so far (plan 13); absent on any other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staircase: Option<Staircase>,
+}
+
+/// A staircase run's figures (plan 13 spec, "What is measured per step" and "The knee"): in the
+/// snapshot as far as measured, in `results.json` at the end.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Staircase {
+    pub plan: StairPlan,
+    /// The commands phase's start, Unix ms: the stair's clock.
+    pub start_ms: i64,
+    /// The steps begun (by the stair's end, or now).
+    pub steps: Vec<StepFigures>,
+    pub tail: Tail,
+    /// The steps the knee was judged on ([`stair::assessed`]).
+    pub assessed_steps: u32,
+    pub knee: Option<Knee>,
+    pub max_sustained_per_s: Option<f64>,
+    /// The step in progress; null in the warm-up, after the last step, and once ended.
+    pub current_step: Option<u32>,
+}
+
+/// The commands due after the last step: decided, and their answer latency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tail {
+    pub count: u64,
+    pub latency_ms: StepLatency,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -507,6 +536,44 @@ struct Inner {
     queue_series: BTreeMap<i64, i64>,
     lag: Lag,
     max_lag: Lag,
+    /// A staircase run's per-step state, from the commands phase's start on the stair day.
+    stair: Option<StairState>,
+    /// The CPU probe's samples, `(Unix ms, µs)`, from the run's start.
+    probes: Vec<(i64, f64)>,
+    /// `ledger_entry`'s rows (`pg_stat_user_tables`) before the stair day's clock moved.
+    ledger_rows_start: Option<i64>,
+}
+
+/// What the slots fed per step: each command once, by its due time.
+struct StairState {
+    plan: StairPlan,
+    start_ms: i64,
+    /// When the commands phase ended.
+    end_ms: Option<i64>,
+    hist: Vec<Latency>,
+    tail: Latency,
+    rejected: Vec<u64>,
+    errors: Vec<u64>,
+    sent: Vec<u64>,
+    order_late: Vec<u64>,
+    driver_late: Vec<u64>,
+}
+
+/// Where a command due at `due_ms` is counted.
+enum Due {
+    Step(usize),
+    Tail,
+    Nowhere,
+}
+
+impl StairState {
+    fn due(&self, due_ms: i64) -> Due {
+        match self.plan.part_at(due_ms - self.start_ms) {
+            Part::Step(i) => Due::Step(i as usize),
+            Part::Tail => Due::Tail,
+            Part::Before | Part::Warmup => Due::Nowhere,
+        }
+    }
 }
 
 /// A run's measurements, shared by the driver, the sampler and the control API.
@@ -560,6 +627,89 @@ impl Measure {
         let s = i.answer_us.entry(second).or_default();
         s.0 += us;
         s.1 += 1;
+    }
+
+    /// The stair's commands phase starts at `start_ms`: its per-step state, empty.
+    pub fn stair(&self, plan: StairPlan, start_ms: i64) {
+        let n = plan.steps as usize;
+        self.lock().stair = Some(StairState {
+            plan,
+            start_ms,
+            end_ms: None,
+            hist: vec![Latency::new(); n],
+            tail: Latency::new(),
+            rejected: vec![0; n],
+            errors: vec![0; n],
+            sent: vec![0; n],
+            order_late: vec![0; n],
+            driver_late: vec![0; n],
+        });
+    }
+
+    /// The stair's commands phase ended at `end_ms`: no step goes on after it.
+    pub fn stair_end(&self, end_ms: i64) {
+        if let Some(s) = self.lock().stair.as_mut() {
+            s.end_ms = Some(end_ms);
+        }
+    }
+
+    /// A stair command due at `due_ms` sent its first attempt, `late` as it was.
+    pub fn stair_sent(&self, due_ms: i64, late: Late) {
+        let mut i = self.lock();
+        let Some(s) = i.stair.as_mut() else { return };
+        if let Due::Step(k) = s.due(due_ms) {
+            s.sent[k] += 1;
+            match late {
+                Late::No => {}
+                Late::Order => s.order_late[k] += 1,
+                Late::Driver => s.driver_late[k] += 1,
+            }
+        }
+    }
+
+    /// A stair command due at `due_ms` decided, `latency` after its slot; `rejected`: a `422`.
+    pub fn stair_decided(&self, due_ms: i64, latency: Duration, rejected: bool) {
+        let mut i = self.lock();
+        let Some(s) = i.stair.as_mut() else { return };
+        match s.due(due_ms) {
+            Due::Step(k) => {
+                s.hist[k].record(latency);
+                if rejected {
+                    s.rejected[k] += 1;
+                }
+            }
+            Due::Tail => s.tail.record(latency),
+            Due::Nowhere => {}
+        }
+    }
+
+    /// A stair command due at `due_ms` ended without a decided final answer.
+    pub fn stair_error(&self, due_ms: i64) {
+        let mut i = self.lock();
+        let Some(s) = i.stair.as_mut() else { return };
+        if let Due::Step(k) = s.due(due_ms) {
+            s.errors[k] += 1;
+        }
+    }
+
+    /// A CPU probe sample taken at `at_ms`, `us` long.
+    pub fn probe(&self, at_ms: i64, us: f64) {
+        self.lock().probes.push((at_ms, us));
+    }
+
+    /// `ledger_entry`'s rows before the stair day's clock moved (`None`: not read).
+    pub fn set_ledger_rows_start(&self, rows: Option<i64>) {
+        self.lock().ledger_rows_start = rows;
+    }
+
+    pub fn ledger_rows_start(&self) -> Option<i64> {
+        self.lock().ledger_rows_start
+    }
+
+    /// The staircase as measured by `now_ms`; `None` on a run without a stair (yet).
+    pub fn staircase(&self, now_ms: i64) -> Option<Staircase> {
+        let i = self.lock();
+        staircase(&i, now_ms)
     }
 
     /// An accepted command's outcome published `ms` after it was sent.
@@ -775,6 +925,7 @@ impl Measure {
             roll_s: rolls(&i),
             findings,
             db_waits: vec![],
+            staircase: staircase(&i, at.as_millisecond()),
         }
     }
 
@@ -909,6 +1060,73 @@ impl Measure {
         drop(w);
         Ok(buf)
     }
+}
+
+/// The staircase by `now_ms` (plan 13 spec, "What is measured per step"): the steps begun by
+/// the stair's end (or now), each complete once its window ended, its medians over its window up
+/// to a second before the end; the knee over the assessable steps.
+fn staircase(i: &Inner, now_ms: i64) -> Option<Staircase> {
+    let s = i.stair.as_ref()?;
+    let plan = s.plan;
+    let end = now_ms.min(s.end_ms.unwrap_or(now_ms));
+    let share = |n: u64, of: u64| (of > 0).then(|| n as f64 / of as f64);
+    let mut steps = Vec::new();
+    for k in 0..plan.steps {
+        let (from, to) = plan.step_window_ms(k);
+        let (from, to) = (s.start_ms + from, s.start_ms + to);
+        if from > end {
+            break;
+        }
+        let upto = to.min(end - 1000);
+        let buckets = |series: &BTreeMap<i64, u64>| {
+            median(&stair::trimmed_buckets(series, from, upto, plan.step_secs))
+        };
+        let probes: Vec<f64> = i
+            .probes
+            .iter()
+            .filter(|(at, _)| (from..to.min(end)).contains(at))
+            .map(|(_, us)| *us)
+            .collect();
+        let k = k as usize;
+        let order_late_share = share(s.order_late[k], s.sent[k]);
+        let driver_late_share = share(s.driver_late[k], s.sent[k]);
+        steps.push(StepFigures {
+            index: k as u32,
+            offered_per_s: plan.rate(k as u32),
+            from_ms: from,
+            to_ms: to,
+            decided_per_s_median: buckets(&i.decided),
+            published_per_s_median: buckets(&i.observed.published),
+            latency_ms: StepLatency::of(s.hist[k].histogram()),
+            rejected: s.rejected[k],
+            errors: s.errors[k],
+            complete: to <= end,
+            order_late_share,
+            driver_late_share,
+            order_bound: order_late_share.is_some_and(|x| x > stair::ORDER_BOUND_SHARE),
+            driver_lag: driver_late_share.is_some_and(|x| x > stair::ORDER_BOUND_SHARE),
+            cpu_probe_p50_us: median(&probes),
+        });
+    }
+    let (knee, max_sustained_per_s) = stair::knee(&plan, &steps);
+    let current_step = match (s.end_ms, plan.part_at(now_ms - s.start_ms)) {
+        (None, Part::Step(k)) => Some(k),
+        _ => None,
+    };
+    let tail = StepLatency::of(s.tail.histogram());
+    Some(Staircase {
+        plan,
+        start_ms: s.start_ms,
+        assessed_steps: stair::assessed(&steps),
+        steps,
+        tail: Tail {
+            count: tail.count,
+            latency_ms: tail,
+        },
+        knee,
+        max_sustained_per_s,
+        current_step,
+    })
 }
 
 fn by_outcome(by_type: &BTreeMap<String, u64>) -> ByOutcome {
@@ -1469,5 +1687,256 @@ mod tests {
         let log = String::from_utf8(m.hdr_log(Timestamp::now()).unwrap()).unwrap();
         assert!(log.contains("Tag=accept"), "{log}");
         assert!(log.contains("Tag=publish"), "{log}");
+    }
+
+    /// Start 100, step 100, 2 steps of 20 s, no warm-up; the stair starts at 1,000,000 ms, so
+    /// step 0 is [1,000,000, 1,020,000) and step 1 [1,020,000, 1,040,000).
+    fn plan(steps: u32) -> StairPlan {
+        StairPlan {
+            start: 100.0,
+            step: 100.0,
+            steps,
+            step_secs: 20,
+            warmup_secs: 0,
+            history_c: 256,
+        }
+    }
+    const START: i64 = 1_000_000;
+
+    fn stair(steps: u32) -> Measure {
+        let m = Measure::default();
+        m.stair(plan(steps), START);
+        m
+    }
+
+    #[test]
+    fn a_decided_answer_counts_in_the_step_it_was_due() {
+        let m = stair(2);
+        // answered at 1,021,500 after 2 s: due at 1,019,500, in step 0
+        m.stair_decided(1_019_500, Duration::from_secs(2), false);
+        m.stair_end(1_040_000);
+        let s = m.staircase(1_050_000).unwrap();
+        assert_eq!(s.steps.len(), 2);
+        assert_eq!(s.steps[0].latency_ms.count, 1);
+        assert!((s.steps[0].latency_ms.max - 2000.0).abs() < 2.0);
+        assert_eq!(s.steps[1].latency_ms.count, 0);
+        assert_eq!(
+            (s.steps[0].from_ms, s.steps[0].to_ms),
+            (1_000_000, 1_020_000)
+        );
+        assert_eq!((s.steps[1].offered_per_s, s.steps[1].index), (200.0, 1));
+        assert!(s.steps.iter().all(|s| s.complete));
+    }
+
+    #[test]
+    fn rejects_errors_and_late_shares_per_step() {
+        let m = stair(2);
+        for late in [Late::No, Late::No, Late::Order, Late::Driver] {
+            m.stair_sent(1_001_000, late);
+        }
+        m.stair_sent(1_021_000, Late::No);
+        m.stair_decided(1_001_000, Duration::from_millis(5), true);
+        m.stair_decided(1_001_000, Duration::from_millis(5), false);
+        m.stair_error(1_025_000);
+        m.stair_end(1_040_000);
+        let s = m.staircase(1_050_000).unwrap();
+        let (a, b) = (&s.steps[0], &s.steps[1]);
+        assert_eq!((a.rejected, a.errors), (1, 0));
+        assert_eq!((b.rejected, b.errors), (0, 1));
+        assert_eq!(a.order_late_share, Some(0.25));
+        assert_eq!(a.driver_late_share, Some(0.25));
+        assert!(a.order_bound && a.driver_lag);
+        assert_eq!(b.order_late_share, Some(0.0));
+        assert!(!b.order_bound && !b.driver_lag);
+        // step 0 lagged: nothing is assessed, so no knee and no max
+        assert_eq!(s.assessed_steps, 0);
+        assert_eq!((s.knee, s.max_sustained_per_s), (None, None));
+    }
+
+    #[test]
+    fn a_step_with_no_sends_has_no_late_share() {
+        let m = stair(2);
+        m.stair_end(1_040_000);
+        let s = m.staircase(1_050_000).unwrap();
+        assert_eq!(s.steps[0].order_late_share, None);
+        assert_eq!(s.steps[0].driver_late_share, None);
+    }
+
+    #[test]
+    fn the_tail_holds_commands_due_after_the_last_step() {
+        let m = stair(2);
+        m.stair_decided(1_041_000, Duration::from_millis(3), false);
+        m.stair_decided(1_045_000, Duration::from_millis(4), false);
+        // before the stair: in no step and not in the tail
+        m.stair_decided(999_000, Duration::from_millis(4), false);
+        m.stair_end(1_046_000);
+        let s = m.staircase(1_050_000).unwrap();
+        assert_eq!(s.tail.count, 2);
+        assert_eq!(s.tail.latency_ms.count, 2);
+        assert!((s.tail.latency_ms.max - 4.0).abs() < 0.01);
+        assert_eq!(s.steps.iter().map(|s| s.latency_ms.count).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn the_median_is_trimmed() {
+        let m = stair(2);
+        // 100 a second over step 0's seconds, and a burst of 1,000 in its first second
+        for second in 1_000..1_020 {
+            let n = if second == 1_000 { 1_100 } else { 100 };
+            for _ in 0..n {
+                m.decided(
+                    second * 1000 + 10,
+                    Duration::from_millis(1),
+                    "deposit",
+                    "accepted",
+                );
+            }
+        }
+        m.stair_end(1_040_000);
+        let s = m.staircase(1_050_000).unwrap();
+        assert_eq!(s.steps[0].decided_per_s_median, Some(100.0));
+        // nothing in step 1: its buckets are 0
+        assert_eq!(s.steps[1].decided_per_s_median, Some(0.0));
+        assert_eq!(s.steps[0].published_per_s_median, Some(0.0));
+    }
+
+    #[test]
+    fn probe_samples_are_per_step() {
+        let m = Measure::default();
+        // a probe before the stair is kept, but in no step
+        m.probe(999_000, 1_000.0);
+        m.stair(plan(2), START);
+        m.probe(1_005_000, 2_000.0);
+        m.probe(1_006_000, 2_100.0);
+        m.probe(1_025_000, 3_000.0);
+        m.stair_end(1_040_000);
+        let s = m.staircase(1_050_000).unwrap();
+        assert_eq!(s.steps[0].cpu_probe_p50_us, Some(2_050.0));
+        assert_eq!(s.steps[1].cpu_probe_p50_us, Some(3_000.0));
+    }
+
+    #[test]
+    fn a_live_stair_lists_the_steps_begun_and_the_current_one() {
+        let m = stair(2);
+        assert!(m.staircase(START - 100).unwrap().steps.is_empty());
+        let s = m.staircase(1_025_000).unwrap();
+        assert_eq!(s.steps.len(), 2);
+        assert!(s.steps[0].complete && !s.steps[1].complete);
+        assert_eq!(s.current_step, Some(1));
+        assert_eq!(s.assessed_steps, 1);
+        // the medians stop a second before now
+        assert_eq!(s.start_ms, START);
+        // after the last step: the tail, no current step
+        assert_eq!(m.staircase(1_045_000).unwrap().current_step, None);
+        // an ended stair has no current step
+        m.stair_end(1_025_000);
+        assert_eq!(m.staircase(1_025_000).unwrap().current_step, None);
+    }
+
+    #[test]
+    fn a_stopped_stair_has_no_false_knee() {
+        let m = stair(4);
+        m.stair_end(1_030_000);
+        let s = m.staircase(1_100_000).unwrap();
+        assert_eq!(s.steps.len(), 2);
+        assert!(s.steps[0].complete);
+        assert!(!s.steps[1].complete);
+        assert_eq!(s.knee, None);
+        assert_eq!(s.max_sustained_per_s, None);
+    }
+
+    #[test]
+    fn the_snapshot_has_the_staircase_only_on_a_staircase_run() {
+        let m = Measure::default();
+        assert_eq!(m.staircase(now_ms()), None);
+        let at = Timestamp::from_millisecond(START + 5_000).unwrap();
+        let snap = m.snapshot(at, None, None, FindingCounts::default());
+        let v = serde_json::to_value(&snap).unwrap();
+        assert!(v.get("staircase").is_none(), "{v}");
+        m.stair(plan(2), START);
+        let snap = m.snapshot(at, None, None, FindingCounts::default());
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["staircase"]["current_step"], 0);
+        assert_eq!(v["staircase"]["steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_ledger_rows_at_the_stairs_start_are_kept() {
+        let m = Measure::default();
+        assert_eq!(m.ledger_rows_start(), None);
+        m.set_ledger_rows_start(Some(42));
+        assert_eq!(m.ledger_rows_start(), Some(42));
+    }
+
+    /// The UI's `Staircase`, `StairStep` and `StepLatency` (ui/src/api/types.ts) name these keys.
+    #[test]
+    fn the_staircase_json_has_the_uis_keys() {
+        let m = stair(2);
+        m.stair_end(1_040_000);
+        let v = serde_json::to_value(m.staircase(1_050_000).unwrap()).unwrap();
+        let keys = |v: &serde_json::Value| -> Vec<String> {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let sorted = |k: &[&str]| -> Vec<String> {
+            let mut k: Vec<String> = k.iter().map(|s| s.to_string()).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(
+            keys(&v),
+            sorted(&[
+                "plan",
+                "start_ms",
+                "steps",
+                "tail",
+                "assessed_steps",
+                "knee",
+                "max_sustained_per_s",
+                "current_step"
+            ])
+        );
+        assert_eq!(
+            keys(&v["plan"]),
+            sorted(&[
+                "start",
+                "step",
+                "steps",
+                "step_secs",
+                "warmup_secs",
+                "history_c"
+            ])
+        );
+        assert_eq!(
+            keys(&v["steps"][0]),
+            sorted(&[
+                "index",
+                "offered_per_s",
+                "from_ms",
+                "to_ms",
+                "decided_per_s_median",
+                "published_per_s_median",
+                "latency_ms",
+                "rejected",
+                "errors",
+                "complete",
+                "order_late_share",
+                "driver_late_share",
+                "order_bound",
+                "driver_lag",
+                "cpu_probe_p50_us"
+            ])
+        );
+        let latency = sorted(&["p50", "p90", "p99", "max", "count"]);
+        assert_eq!(keys(&v["steps"][0]["latency_ms"]), latency);
+        assert_eq!(keys(&v["tail"]), sorted(&["count", "latency_ms"]));
+        assert_eq!(keys(&v["tail"]["latency_ms"]), latency);
+        // two steps with nothing decided fail on throughput: the knee at step 0
+        assert_eq!(
+            v["knee"],
+            serde_json::json!({"step": 0, "reason": "throughput"})
+        );
+        assert!(v["max_sustained_per_s"].is_null() && v["current_step"].is_null());
     }
 }
