@@ -54,13 +54,23 @@ async fn direct(
     rt: AccountTypeRuntime,
     deadline: Duration,
 ) -> (Arc<DirectPath>, axum::Router) {
-    let pool = Pool::open(s, false, Duration::from_millis(200), connect(&db.url))
+    direct_at(&db.url, s, rt, deadline).await
+}
+
+/// [`direct`], its pool connecting to `url`.
+async fn direct_at(
+    url: &str,
+    s: usize,
+    rt: AccountTypeRuntime,
+    deadline: Duration,
+) -> (Arc<DirectPath>, axum::Router) {
+    let pool = Pool::open(s, false, Duration::from_millis(200), connect(url))
         .await
         .unwrap();
     let handler = Arc::new(LedgerHandler { rt, clock: SIM });
     let api = Api::new(
         pool.clone(),
-        service::db::operator(&db.url).await.unwrap(),
+        service::db::operator(url).await.unwrap(),
         handler.clone(),
     );
     let path = Arc::new(DirectPath::new(pool, handler));
@@ -240,14 +250,37 @@ async fn the_same_txn_id_at_once() {
     let b = open_account(&mut db.client).await;
     let (_, app) = direct(&db, S, v2(), Duration::from_secs(5)).await;
 
-    // identical: byte-identical 200s
+    // identical: byte-identical 200s. Admission is per process, so one process sends one at a
+    // time per account; three processes (three paths, as replicas) reach the database at once
+    // and contend in lock_command, which a second session holds until all three wait on it.
     let txn = Uuid::now_v7();
+    let mut replicas = vec![app.clone()];
+    for _ in 0..2 {
+        replicas.push(direct(&db, S, v2(), Duration::from_secs(5)).await.1);
+    }
+    let mut holder = ledger::db::connect(&db.url).await.unwrap();
+    let holder_pid = backend_pid(&holder).await;
+    let tx = holder.transaction().await.unwrap();
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+        &[&txn.to_string()],
+    )
+    .await
+    .unwrap();
     let sends: Vec<_> = (0..6)
-        .map(|_| {
-            let app = app.clone();
+        .map(|i| {
+            let app = replicas[i % 3].clone();
             tokio::spawn(async move { post(&app, &deposits(a), &deposit_body(txn, "5.00")).await })
         })
         .collect();
+    let c = &db.client;
+    within(
+        Duration::from_secs(10),
+        "one request of each replica waiting in lock_command",
+        || async move { (blocked_api_sessions(c, holder_pid).await == 3).then_some(()) },
+    )
+    .await;
+    tx.commit().await.unwrap();
     let mut answers = Vec::new();
     for s in sends {
         answers.push(s.await.unwrap());
@@ -348,15 +381,74 @@ async fn the_deadline_mid_transaction() {
     assert_eq!(deposited, 1);
 }
 
+/// A TCP proxy to `upstream` that holds each chunk the client sends for `delay` before passing
+/// it on, in order; what the server sends comes back at once. Returns the proxy's port.
+async fn delaying_proxy(upstream: u16, delay: Duration) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await
+                else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n) = cr.read(&mut buf).await {
+                        if n == 0
+                            || tx
+                                .send((Instant::now() + delay, buf[..n].to_vec()))
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((due, bytes)) = rx.recv().await {
+                        tokio::time::sleep_until(due.into()).await;
+                        if sw.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                let _ = tokio::io::copy(&mut sr, &mut cw).await;
+            });
+        }
+    });
+    port
+}
+
 /// The request's answer once the slot is free and the command's advisory lock released, on
-/// both early returns that write nothing: a stored outcome and a conflict.
+/// both early returns that write nothing: a stored outcome and a conflict. The pool reaches the
+/// database through a proxy that delays what it sends, so a ROLLBACK queued but not awaited
+/// reaches the server well after the answer, and a second session sees the lock still held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_early_return_ends_the_transaction_before_the_answer() {
     let _serial = SERIAL.lock().await;
     let mut db = support::start().await;
     at(&db.client, &format!("{DAY}T09:00")).await;
     let a = open_account(&mut db.client).await;
-    let (path, app) = direct(&db, 1, v2(), Duration::from_secs(5)).await;
+    let upstream: u16 = db.url.rsplit(':').next().unwrap()[..]
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let port = delaying_proxy(upstream, Duration::from_millis(300)).await;
+    let slow = db
+        .url
+        .replace(&format!(":{upstream}/"), &format!(":{port}/"));
+    let (path, app) = direct_at(&slow, 1, v2(), Duration::from_secs(30)).await;
+    // the second session goes straight to the database
     let other = ledger::db::connect(&db.url).await.unwrap();
     let try_lock = async |txn: Uuid| -> bool {
         let got: bool = other
@@ -382,19 +474,19 @@ async fn an_early_return_ends_the_transaction_before_the_answer() {
     let txn = Uuid::now_v7();
     let (first, _) = post(&app, &deposits(a), &deposit_body(txn, "2.00")).await;
     assert_eq!(first, StatusCode::OK);
-    for _ in 0..20 {
+    for _ in 0..2 {
         // the stored outcome
         let (status, _) = post(&app, &deposits(a), &deposit_body(txn, "2.00")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(path.pool().free(), 1);
         assert!(try_lock(txn).await, "the advisory lock is still held");
         assert_eq!(api_sessions_in_transaction(&db.client).await, 0);
+        assert_eq!(path.pool().free(), 1);
         // a conflict
         let (status, _) = post(&app, &deposits(a), &deposit_body(txn, "9.00")).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(path.pool().free(), 1);
         assert!(try_lock(txn).await, "the advisory lock is still held");
         assert_eq!(api_sessions_in_transaction(&db.client).await, 0);
+        assert_eq!(path.pool().free(), 1);
     }
 }
 
