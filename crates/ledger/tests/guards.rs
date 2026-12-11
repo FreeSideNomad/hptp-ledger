@@ -157,6 +157,12 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/service/src/sweep.rs", "instant::now()"),
     // a wall-clock profiling stamp (handled_at) for queue wait, never turned into a date
     ("crates/service/src/workers.rs", "timestamp::now()"),
+    // mechanism A: the request's wall-clock stamps (accepted_at, handled_at), never turned into
+    // a date, and a monotonic timer for the pool wait
+    ("crates/intake/src/direct.rs", "timestamp::now()"),
+    ("crates/intake/src/direct.rs", "instant::now()"),
+    // monotonic times for the pool watchdog, not a date
+    ("crates/service/src/app.rs", "instant::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -224,12 +230,14 @@ fn the_clock_scan_sees_the_clock() {
     assert_eq!(
         files,
         BTreeSet::from([
+            "crates/intake/src/direct.rs",
             "crates/intake/src/handler.rs",
             "crates/intake/src/http.rs",
             "crates/intake/src/submit.rs",
             "crates/ledger/src/clock.rs",
             "crates/ledger/src/db.rs",
             "crates/ledger/src/laps.rs",
+            "crates/service/src/app.rs",
             "crates/service/src/schema.rs",
             "crates/service/src/sweep.rs",
             "crates/service/src/workers.rs"
