@@ -1,4 +1,5 @@
-//! The intake's schema: the ledger's, then reliable-command's, then the command queue.
+//! The intake's schema: the ledger's, then reliable-command's, then the command and batch
+//! queues.
 use reliable_command::queue::Queue;
 use reliable_command::schema::{self, OnStart, SchemaError};
 use tokio_postgres::Client;
@@ -9,6 +10,15 @@ pub const QUEUE: &str = "ledger_commands";
 /// The command queue.
 pub fn queue() -> Queue {
     Queue::new(QUEUE).expect("a valid queue name")
+}
+
+/// The pgmq queue of batch work: one message `{batch_id, partition}` per partition of a batch,
+/// on FIFO group `batch:{partition}` (batch intake spec, "Upload", step 3).
+pub const BATCH_QUEUE: &str = "batch";
+
+/// The batch queue.
+pub fn batch_queue() -> Queue {
+    Queue::new(BATCH_QUEUE).expect("a valid queue name")
 }
 
 /// Why [`migrate`] stopped.
@@ -66,7 +76,7 @@ pub fn queue_autovacuum() -> String {
 /// concurrently. A database migrated by a newer ledger is refused.
 pub async fn migrate(c: &mut Client) -> Result<(), MigrateError> {
     ledger::db::migrate(c).await?;
-    schema::prepare(c, OnStart::Migrate, &[&queue()]).await?;
+    schema::prepare(c, OnStart::Migrate, &[&queue(), &batch_queue()]).await?;
     c.batch_execute(&queue_autovacuum())
         .await
         .map_err(MigrateError::Queue)?;

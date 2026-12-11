@@ -2,6 +2,7 @@
 //! runs them through the ledger. Queueing, order per account, retries and the troubleshooting
 //! queue (TSQ) are [`reliable_command`]'s: one FIFO group per account.
 pub mod answer;
+pub mod batch;
 pub mod command;
 pub mod db;
 pub mod direct;

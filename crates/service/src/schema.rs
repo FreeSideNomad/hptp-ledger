@@ -35,15 +35,21 @@ async fn check_once(url: &str) -> Found {
             state.missing.join(", ")
         ));
     }
-    match schema::prepare(&mut c, OnStart::Validate, &[&intake::db::queue()]).await {
+    match schema::prepare(
+        &mut c,
+        OnStart::Validate,
+        &[&intake::db::queue(), &intake::db::batch_queue()],
+    )
+    .await
+    {
         Ok(_) => Found::Ready,
         Err(e) => Found::Missing(format!("reliable-command's schema: {e}")),
     }
 }
 
 /// Check the schema every [`CHECK_EVERY`] until it is ready: the ledger's migrations all
-/// applied, and reliable-command's schema and the command queue valid (`OnStart::Validate`,
-/// which writes nothing). A database that cannot be reached counts as not ready.
+/// applied, and reliable-command's schema and the command and batch queues valid
+/// (`OnStart::Validate`, which writes nothing). A database that cannot be reached counts as not ready.
 ///
 /// `Err` at once when the database has a ledger migration this binary does not know (a newer
 /// binary migrated it), naming it; `Err` after `within`, naming what is still missing.

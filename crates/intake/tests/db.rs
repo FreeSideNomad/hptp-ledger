@@ -4,7 +4,7 @@ mod support;
 async fn migrate_creates_the_queue_and_the_tsq_and_runs_again() {
     let mut db = support::start().await;
     intake::db::migrate(&mut db.client).await.unwrap();
-    let queues: Vec<String> = db
+    let mut queues: Vec<String> = db
         .client
         .query("SELECT queue_name::text FROM pgmq.list_queues()", &[])
         .await
@@ -12,7 +12,8 @@ async fn migrate_creates_the_queue_and_the_tsq_and_runs_again() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    assert_eq!(queues, ["ledger_commands"]);
+    queues.sort();
+    assert_eq!(queues, ["batch", "ledger_commands"]);
     let open: i64 = db
         .client
         .query_one("SELECT count(*) FROM reliable.tsq", &[])

@@ -20,6 +20,10 @@ async fn migrate_creates_the_tables_and_runs_again_without_change() {
         tables,
         [
             "account",
+            "batch_failed_accounts",
+            "batch_line",
+            "batch_partition",
+            "batches",
             "command_outcome",
             "ledger_entry",
             "outbox",
@@ -34,7 +38,7 @@ async fn migrate_creates_the_tables_and_runs_again_without_change() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(applied, 7);
+    assert_eq!(applied, 8);
 }
 
 #[tokio::test]
@@ -83,11 +87,11 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(applied, 7);
+        assert_eq!(applied, 8);
     }
 }
 
-const MIGRATION_NAMES: [&str; 7] = [
+const MIGRATION_NAMES: [&str; 8] = [
     "0001_ledger",
     "0002_outbox_cdc",
     "0003_event_chain",
@@ -95,6 +99,7 @@ const MIGRATION_NAMES: [&str; 7] = [
     "0005_outbox_stamps",
     "0006_outbox_autovacuum",
     "0007_account_booking",
+    "0008_batch",
 ];
 
 #[tokio::test]

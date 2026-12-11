@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Test-only fault points in the batch pass (`ledger::faults`).
+test-hooks = ["ledger/test-hooks"]
+
 [dependencies]
 ledger.workspace = true
 reliable-command.workspace = true
@@ -21,6 +25,10 @@ tracing.workspace = true
 metrics.workspace = true
 axum.workspace = true
 stages.workspace = true
+crc32c.workspace = true
+sha2.workspace = true
+futures.workspace = true
+bytes.workspace = true
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true
@@ -29,3 +37,5 @@ testcontainers-modules.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 telemetry.workspace = true
+ledger = { workspace = true, features = ["test-hooks"] }
+crc32c.workspace = true
