@@ -181,6 +181,17 @@ describe("Diagram", () => {
   });
 });
 
+describe("Diagram on a mechanism with no workers (sync-posting A)", () => {
+  test("no worker series: the panel says so, not an empty block", () => {
+    const p = promOn();
+    for (const k of ["workers.commands_per_s", "workers.busy", "workers.p99_s"] as const) p[k] = [];
+    promStore.getState().set(p);
+    const w = within(render(<Diagram />).getByRole("region", { name: "intake workers" }));
+    expect(w.getByText("no workers on this mechanism")).toBeTruthy();
+    expect(w.queryAllByRole("group", { name: /worker/ })).toHaveLength(0);
+  });
+});
+
 describe("Diagram with several worker containers (plan 11)", () => {
   const ips = (n: number) => Array.from({ length: n }, (_, i) => `172.18.0.${20 - 2 * i}:9100`); // listed highest first
   test("2 containers × 4 workers: tiles grouped by instance, in address order, values per (instance, worker)", () => {

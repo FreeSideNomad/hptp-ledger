@@ -1065,3 +1065,37 @@ fn the_ledger_backends_aggregate_counts_api_and_workers_and_not_the_listener() {
             .all(|g| g.name != LEDGER_BACKENDS)
     );
 }
+
+/// Only the series without a `worker` label: what a run with no live worker records (sync-posting
+/// A: the ledger's inner stages come from the api, and no worker runs).
+fn without_workers(name: &str) -> Value {
+    let mut v = fixture(name);
+    let result = v["data"]["result"].as_array_mut().unwrap();
+    result.retain(|r| r["metric"]["worker"].as_str().unwrap_or("").is_empty());
+    v
+}
+
+#[tokio::test]
+async fn a_run_with_no_live_worker_says_no_workers_on_this_mechanism() {
+    let mut prom = canned();
+    for (needle, file) in [
+        ("hptp_worker_stage_seconds_count[", "worker_count.json"),
+        ("hptp_worker_stage_seconds_sum[", "worker_sum.json"),
+        ("hptp_worker_stage_seconds_bucket[", "worker_bucket.json"),
+    ] {
+        prom = prom.instant(needle, without_workers(file));
+    }
+    let r = build(
+        Sources { prom: &prom },
+        &run(),
+        &results("passed", Value::Null),
+    )
+    .await;
+    assert!(
+        matches!(&r.workers, Section::Off(w) if w == NO_WORKERS),
+        "{:?}",
+        r.workers
+    );
+    let md = markdown::render(&r);
+    assert!(md.contains("no workers on this mechanism"), "{md}");
+}

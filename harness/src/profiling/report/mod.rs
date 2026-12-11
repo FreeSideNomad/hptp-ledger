@@ -59,6 +59,10 @@ impl<T> Section<T> {
     }
 }
 
+/// The workers' section of a run in which no worker ran (sync-posting A decides each command in
+/// the api, which records the ledger's inner stages without a `worker` label).
+pub const NO_WORKERS: &str = "no workers on this mechanism";
+
 /// A list, or off when empty (no section is left empty without saying why).
 fn listed<T>(r: Result<Vec<T>, String>, empty: &str) -> Section<Vec<T>> {
     match r {
@@ -1031,10 +1035,16 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         Some(p) => sections::series(p, span.at_s).await.ok(),
         None => None,
     };
-    let workers: Section<Vec<WorkerContainer>> = from_prom!(
+    let workers: Section<Vec<WorkerContainer>> = match from_prom!(
         p => sections::workers(p, span, &depth, &hosts),
         "no worker stages in the window"
-    );
+    ) {
+        // the ledger's inner stages without a single worker: they came from the api
+        Section::Taken(cs) if cs.iter().all(|c| c.workers.is_empty()) => {
+            Section::Off(NO_WORKERS.into())
+        }
+        s => s,
+    };
     let consumer_legs: Section<Vec<ConsumerLegs>> =
         from_prom!(p => sections::legs(p, span), "no event legs in the window");
     let split = match (prom, consumer_legs.taken(), workers.taken()) {

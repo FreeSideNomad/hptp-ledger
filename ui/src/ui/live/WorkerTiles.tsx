@@ -126,7 +126,9 @@ export function WorkerTiles({ values }: { values: PollResult }) {
     </div>
     );
   };
-  if (groups.length <= 1) return groups[0] ? grid(groups[0], 1) : <div className="workers" />;
+  // no worker series at all: a mechanism that runs none (sync-posting A decides in the api)
+  if (groups.length === 0) return <div className="workers none">no workers on this mechanism</div>;
+  if (groups.length === 1) return grid(groups[0]!, 1);
   return (
     <div className="wgroups">
       {groups.map((g, i) => (
