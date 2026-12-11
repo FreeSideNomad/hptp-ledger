@@ -1,4 +1,4 @@
-import { workerShape, type ProfileReport, type Results, type Series } from "../../api/types";
+import { shapeText, workerShape, type ProfileReport, type Results, type Series } from "../../api/types";
 import { fmt, fmtMs } from "../live/format";
 
 export type Axis = "workers" | "volume";
@@ -127,11 +127,6 @@ export function intakeSeries(series: Series): Array<[number, number]> {
 export const SEL_COLORS = ["#00e5ff", "#ff2fd0", "#a6ff00", "#ffc400", "#b388ff", "#ff6b3d"] as const;
 /** The one colour function: keyed on the run's index in the full `selected` list. */
 export const selColor = (index: number): string => SEL_COLORS[index % SEL_COLORS.length]!;
-
-const shapeText = (shape: Results["params"]["shape"]): string => {
-  const s = shape as { closed?: { c: number }; open?: { rate: number } };
-  return s.closed ? `closed ${s.closed.c}` : s.open ? `open ${s.open.rate}/s` : JSON.stringify(shape);
-};
 
 /** Reader-facing name of a comparable group: the parts of comparableKey, in words. */
 export function groupLabel(run: Comparable, axis: Axis): string {

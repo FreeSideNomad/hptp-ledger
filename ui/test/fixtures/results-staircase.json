@@ -1,0 +1,462 @@
+{
+  "accepted": 48210,
+  "commits": {
+    "harness_tree": "5f0c2e9a1b7d4c3e8f6a2b1c0d9e8f7a6b5c4d3e",
+    "hptp_ledger": "373237f0d4b8a1c2e3f4a5b6c7d8e9f0a1b2c3d4",
+    "hptp_ledger_dirty": false,
+    "transaction_rules": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567"
+  },
+  "criteria": {
+    "correctness": "passed",
+    "liveness": "passed",
+    "performance": "not_set"
+  },
+  "error": null,
+  "faults": [],
+  "figures": {
+    "accepted": 48210,
+    "accepted_per_s": [
+      [
+        1796811710,
+        820
+      ],
+      [
+        1796811711,
+        835
+      ],
+      [
+        1796811712,
+        841
+      ]
+    ],
+    "by_outcome": {
+      "deposited": 27000,
+      "rejected": 210,
+      "withdrawn": 21000
+    },
+    "full_volume_days": [
+      "2026-01-02",
+      "2026-01-03"
+    ],
+    "judged": {
+      "max_output_lag_s": 6.2,
+      "max_roll_s": 1.8,
+      "median_throughput": 812.5,
+      "p99_accept_ms": 14.2,
+      "p99_publish_ms": 130.8
+    },
+    "latency_ms": {
+      "accept": {
+        "count": 48210,
+        "max": 61.0,
+        "p50": 3.1,
+        "p95": 8.4,
+        "p99": 14.2
+      },
+      "publish": {
+        "count": 48100,
+        "max": 410.2,
+        "p50": 22.0,
+        "p95": 71.5,
+        "p99": 130.8
+      }
+    },
+    "longest_stall_s": 0,
+    "max_lag": {
+      "archiver": 120,
+      "gl": 310,
+      "readstore": 95
+    },
+    "negative_publish_latencies": 3,
+    "notes": [
+      "the roll of transit 1 on 2026-01-03: its last close is 12 ms before the clock's move (two clocks); left out"
+    ],
+    "output_lag_s": [
+      {
+        "checks_gl": 3.1,
+        "checks_readstore": 3.4,
+        "day": "2026-01-01",
+        "gl": 2.0,
+        "recon_report": 4.5,
+        "transit": 1
+      },
+      {
+        "checks_gl": null,
+        "checks_readstore": null,
+        "day": "2026-01-02",
+        "gl": 6.2,
+        "recon_report": null,
+        "transit": 1
+      }
+    ],
+    "product_change_roll_s": [],
+    "published": 48100,
+    "published_by_type": {
+      "account_opened": 500,
+      "deposited": 27000,
+      "withdrawn": 21000
+    },
+    "queue": {
+      "depth_per_s": [
+        [
+          1796811710,
+          120
+        ],
+        [
+          1796811711,
+          118
+        ]
+      ],
+      "max_depth": 304
+    },
+    "rejection_share": 0.0043,
+    "roll_s": [
+      {
+        "day": "2026-01-02",
+        "seconds": 1.8,
+        "transit": 1
+      }
+    ]
+  },
+  "findings": {
+    "expected": 1,
+    "unexpected": 0
+  },
+  "headline": {
+    "accept_p99_ms": 14.2,
+    "ordinary_roll_s": 1.8,
+    "publish_p99_ms": 130.8,
+    "published_per_s_median": 812.5,
+    "published_per_s_p5": 410.0
+  },
+  "ledger_rows_end": 48210,
+  "metrics": {
+    "on": true,
+    "scrape_interval_s": 1.0
+  },
+  "notes": [
+    "submit-to-published latency is the broker's LogAppendTime minus the driver's send time: two clocks",
+    "in a closed loop the publish latency of a command answered 202 includes the queue's backlog ahead of it",
+    "the headline pools every full-volume day's 1-second buckets, each day windowed by its first and last publication (broker time) and trimmed by 5% at each end",
+    "the roll of transit 1 on 2026-01-03: its last close is 12 ms before the clock's move (two clocks); left out"
+  ],
+  "params": {
+    "accounts": 1000,
+    "commands_per_day": 10,
+    "profile": "staircase",
+    "seed": 42,
+    "shape": {
+      "staircase": {
+        "start": 200,
+        "step": 200,
+        "steps": 4,
+        "step_secs": 20,
+        "warmup_secs": 5,
+        "history_c": 256
+      }
+    },
+    "worker_containers": 1,
+    "workers": 4,
+    "workers_total": 4,
+    "history_days": 1,
+    "history_commands_per_account": 10,
+    "stair_draws": 41000
+  },
+  "performance": [
+    {
+      "name": "min_median_throughput",
+      "passed": null,
+      "threshold": null,
+      "value": 812.5
+    },
+    {
+      "name": "max_p99_accept_ms",
+      "passed": null,
+      "threshold": null,
+      "value": 14.2
+    },
+    {
+      "name": "max_p99_publish_ms",
+      "passed": null,
+      "threshold": null,
+      "value": 130.8
+    },
+    {
+      "name": "max_roll_s",
+      "passed": null,
+      "threshold": null,
+      "value": 1.8
+    },
+    {
+      "name": "max_output_lag_s",
+      "passed": null,
+      "threshold": null,
+      "value": 6.2
+    }
+  ],
+  "profile": {
+    "accounts": 500,
+    "commands_per_day": 20,
+    "drain_timeout_s": 120,
+    "faults": {
+      "connect_kill": false,
+      "consumer_kills": false,
+      "day_end_failure": false,
+      "rewritten_event": false,
+      "service_kill": false
+    },
+    "first_day": "2026-01-01",
+    "full_volume_days": null,
+    "last_day": "2026-01-05",
+    "later_share": 0.1,
+    "name": "smoke",
+    "seed": 42,
+    "shape": {
+      "closed": {
+        "c": 16
+      }
+    },
+    "stack": "deployed",
+    "thresholds": {
+      "max_output_lag_s": null,
+      "max_p99_accept_ms": null,
+      "max_p99_publish_ms": null,
+      "max_roll_s": null,
+      "min_median_throughput": null
+    },
+    "transits": [
+      {
+        "id": 1,
+        "zone": "America/Toronto"
+      }
+    ]
+  },
+  "published_per_s": [
+    [
+      1796811710,
+      790
+    ],
+    [
+      1796811711,
+      812
+    ],
+    [
+      1796811712,
+      830
+    ]
+  ],
+  "run_id": "20261211T120000Z-staircase",
+  "sent": 48300,
+  "snapshot": {
+    "at": "2026-12-09T10:27:40.903771Z",
+    "day": "2026-01-05",
+    "phase": "verify",
+    "throughput": {
+      "accepted_per_s": [
+        [
+          1796812060,
+          0
+        ]
+      ],
+      "published_per_s": [
+        [
+          1796812060,
+          0
+        ]
+      ],
+      "by_outcome": {
+        "deposited": 27000,
+        "withdrawn": 21000,
+        "rejected": 210
+      }
+    },
+    "latency_ms": {
+      "accept": {
+        "p50": 3.1,
+        "p95": 8.4,
+        "p99": 14.2,
+        "max": 61.0,
+        "count": 48210
+      },
+      "publish": {
+        "p50": 22.0,
+        "p95": 71.5,
+        "p99": 130.8,
+        "max": 410.2,
+        "count": 48100
+      }
+    },
+    "queue": {
+      "depth": 0,
+      "parked": 0
+    },
+    "lag": {
+      "readstore": 0,
+      "gl": 0,
+      "archiver": 0
+    },
+    "output_lag_s": {
+      "gl": 6.2,
+      "recon_report": 4.5,
+      "recon_checks": 3.4
+    },
+    "roll_s": [
+      {
+        "transit": 1,
+        "day": "2026-01-05",
+        "seconds": 1.7
+      }
+    ],
+    "findings": {
+      "expected": 1,
+      "unexpected": 0
+    }
+  },
+  "stack": {
+    "kind": "deployed",
+    "limits": {
+      "intake": {
+        "cpus": 2.0,
+        "memory": "1g"
+      }
+    }
+  },
+  "status": {
+    "run_id": "20261211T120000Z-staircase",
+    "profile": "staircase",
+    "seed": 42,
+    "stack": "deployed",
+    "state": "passed",
+    "day": "2026-01-05",
+    "started_at": "2026-12-09T10:15:00.271884Z",
+    "ended_at": "2026-12-09T10:27:40.90412Z",
+    "criteria": {
+      "correctness": "passed",
+      "liveness": "passed",
+      "performance": "not_set"
+    }
+  },
+  "ledger_rows_start": 21000,
+  "staircase": {
+    "plan": {
+      "start": 200,
+      "step": 200,
+      "steps": 4,
+      "step_secs": 20,
+      "warmup_secs": 5,
+      "history_c": 256
+    },
+    "start_ms": 1765450000000,
+    "steps": [
+      {
+        "index": 0,
+        "offered_per_s": 200,
+        "from_ms": 1765450005000,
+        "to_ms": 1765450025000,
+        "decided_per_s_median": 199,
+        "published_per_s_median": 198,
+        "latency_ms": {
+          "p50": 3.0,
+          "p90": 5.0,
+          "p99": 8.0,
+          "max": 16.0,
+          "count": 4000
+        },
+        "rejected": 10,
+        "errors": 0,
+        "complete": true,
+        "order_late_share": 0.0,
+        "driver_late_share": 0.0,
+        "order_bound": false,
+        "driver_lag": false,
+        "cpu_probe_p50_us": 2100
+      },
+      {
+        "index": 1,
+        "offered_per_s": 400,
+        "from_ms": 1765450025000,
+        "to_ms": 1765450045000,
+        "decided_per_s_median": 398,
+        "published_per_s_median": 397,
+        "latency_ms": {
+          "p50": 4.0,
+          "p90": 7.0,
+          "p99": 9.5,
+          "max": 19.0,
+          "count": 8000
+        },
+        "rejected": 20,
+        "errors": 0,
+        "complete": true,
+        "order_late_share": 0.0,
+        "driver_late_share": 0.0,
+        "order_bound": false,
+        "driver_lag": false,
+        "cpu_probe_p50_us": 2400
+      },
+      {
+        "index": 2,
+        "offered_per_s": 600,
+        "from_ms": 1765450045000,
+        "to_ms": 1765450065000,
+        "decided_per_s_median": 560,
+        "published_per_s_median": 559,
+        "latency_ms": {
+          "p50": 5.0,
+          "p90": 9.0,
+          "p99": 40.0,
+          "max": 80.0,
+          "count": 12000
+        },
+        "rejected": 30,
+        "errors": 0,
+        "complete": true,
+        "order_late_share": 0.0,
+        "driver_late_share": 0.0,
+        "order_bound": false,
+        "driver_lag": false,
+        "cpu_probe_p50_us": 2700
+      },
+      {
+        "index": 3,
+        "offered_per_s": 800,
+        "from_ms": 1765450065000,
+        "to_ms": 1765450085000,
+        "decided_per_s_median": 580,
+        "published_per_s_median": 579,
+        "latency_ms": {
+          "p50": 6.0,
+          "p90": 11.0,
+          "p99": 120.0,
+          "max": 240.0,
+          "count": 16000
+        },
+        "rejected": 40,
+        "errors": 0,
+        "complete": true,
+        "order_late_share": 0.0,
+        "driver_late_share": 0.0,
+        "order_bound": true,
+        "driver_lag": false,
+        "cpu_probe_p50_us": 3000
+      }
+    ],
+    "tail": {
+      "count": 120,
+      "latency_ms": {
+        "p50": 3,
+        "p90": 4,
+        "p99": 9,
+        "max": 20,
+        "count": 120
+      }
+    },
+    "assessed_steps": 4,
+    "knee": {
+      "step": 2,
+      "reason": "throughput"
+    },
+    "max_sustained_per_s": 400,
+    "current_step": null
+  }
+}

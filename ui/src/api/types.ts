@@ -21,7 +21,47 @@ export const CRITERIA: readonly Criterion[] = ["pending", "passed", "failed", "n
 
 export type StackKind = "local" | "deployed";
 
-export type Shape = { closed: { c: number } } | { open: { rate: number } };
+/** A staircase of offered TPS (plan 13; harness stair.rs `StairPlan`). */
+export interface StairPlan { start: number; step: number; steps: number; step_secs: number; warmup_secs: number; history_c: number }
+/** The load shape: `closed`, `open`, `staircase`, or one the UI does not know (any single-key
+ *  object: batch intake's, later), shown as its JSON. */
+export type Shape = { closed: { c: number } } | { open: { rate: number } } | { staircase: StairPlan } | Record<string, unknown>;
+/** The plan of a staircase shape, or null. */
+export const stairOf = (shape: Shape | undefined | null): StairPlan | null => {
+  const s = (shape as { staircase?: StairPlan } | undefined)?.staircase;
+  return s && typeof s === "object" ? s : null;
+};
+/** A shape in words: `closed 256`, `open 500/s`, `stair 500→4,000 ×8`, or its JSON. */
+export function shapeText(shape: Shape | undefined | null): string {
+  const s = (shape ?? {}) as { closed?: { c: number }; open?: { rate: number } };
+  const st = stairOf(shape);
+  const n = (x: number) => Math.round(x).toLocaleString("en-US");
+  if (s.closed) return `closed ${s.closed.c}`;
+  if (s.open) return `open ${s.open.rate}/s`;
+  if (st) return `stair ${n(st.start)}→${n(st.start + (st.steps - 1) * st.step)} ×${st.steps}`;
+  return JSON.stringify(shape);
+}
+
+/** `{p50, p90, p99, max, count}` in ms (harness stair.rs `StepLatency`). */
+export interface StepLatency { p50: number; p90: number; p99: number; max: number; count: number }
+/** One step's figures (harness stair.rs `StepFigures`; spec plan 13 §1.5). */
+export interface StairStep {
+  index: number; offered_per_s: number; from_ms: number; to_ms: number;
+  decided_per_s_median: number | null; published_per_s_median: number | null;
+  latency_ms: StepLatency; rejected: number; errors: number;
+  complete: boolean; order_late_share: number | null; driver_late_share: number | null;
+  order_bound: boolean; driver_lag: boolean; cpu_probe_p50_us: number | null;
+}
+export type KneeReason = "throughput" | "latency" | "order";
+/** A staircase run's steps (harness measure.rs `Staircase`): in the snapshot live, in results.json at the end. */
+export interface Staircase {
+  plan: StairPlan; start_ms: number; steps: StairStep[];
+  tail: { count: number; latency_ms: StepLatency };
+  assessed_steps: number;
+  knee: { step: number; reason: KneeReason } | null;
+  max_sustained_per_s: number | null;
+  current_step: number | null;
+}
 
 export interface Criteria { correctness: Criterion; liveness: Criterion; performance: Criterion }
 
@@ -66,6 +106,8 @@ export interface Snapshot {
   /** The wait sampler's last 30 s (profiling spec); empty outside a profiled window. Absent in
    *  answers recorded before it existed. */
   db_waits?: DbWait[];
+  /** A staircase run's steps so far (plan 13); absent or null otherwise. */
+  staircase?: Staircase | null;
 }
 
 /** One key's share of its `name`'s samples (harness `profiling::sampler::DbWait`). */
@@ -97,6 +139,12 @@ export interface Profile {
   accounts: number;
   first_day: string;
   last_day: string;
+  /** Plan 13: the profile's load, commands per day, faults ("none" or "some") and its history
+   *  days under a staircase; absent from older harnesses. */
+  load?: Shape;
+  commands_per_day?: number;
+  faults?: string;
+  history_days?: number;
 }
 
 export interface RunListItem {
@@ -115,6 +163,8 @@ export interface Overrides {
   accounts?: number;
   commands_per_day?: number;
   shape?: Shape;
+  /** History commands per account before the stair (staircase only, 0–10,000). */
+  history_per_account?: number;
 }
 
 export interface ResetState { state: "running" | "done" | "failed"; step: string; detail?: string }
@@ -144,7 +194,13 @@ export interface Results {
     /** Profiling spec experiment switches; absent in results written before they existed
      *  (read as 1, 1, false). */
     api_replicas?: number; api_db_connections?: number; prepared_statements?: boolean;
+    /** Plan 13: history days, history commands driven per account, the stair's draws. */
+    history_days?: number; history_commands_per_account?: number; stair_draws?: number;
   };
+  /** Plan 13: the ledger's rows (≈, pg_stat) when the stair started; absent or null otherwise. */
+  ledger_rows_start?: number | null;
+  /** Plan 13: the staircase's steps, knee and max sustained; absent or null otherwise. */
+  staircase?: Staircase | null;
   ledger_rows_end: number | null; // null when the ledger could not be read at the end
   metrics: { on: boolean; scrape_interval_s: number | null };
   headline: {
@@ -208,9 +264,25 @@ const shapeOf = (spec: Record<string, (v: unknown) => boolean>) => (v: unknown):
 const isPair = (v: unknown) => Array.isArray(v) && v.length === 2 && num(v[0]) && num(v[1]);
 const isSeries = arrOf(isPair);
 const isP = shapeOf({ p50: num, p95: num, p99: num, max: num, count: num });
+// any single-key object: a shape the UI does not know (batch intake's, later) is shown as JSON
 const isShape = (v: unknown): v is Shape =>
-  isRec(v) && Object.keys(v).length === 1 &&
-  (shapeOf({ closed: shapeOf({ c: num }) })(v) || shapeOf({ open: shapeOf({ rate: num }) })(v));
+  isRec(v) && Object.keys(v).length === 1 && isRec(Object.values(v)[0]);
+const isStepLatency = shapeOf({ p50: num, p90: num, p99: num, max: num, count: num });
+const isStairPlan = shapeOf({ start: num, step: num, steps: num, step_secs: num, warmup_secs: num, history_c: num });
+export const isStaircase = (v: unknown): v is Staircase => shapeOf({
+  plan: isStairPlan, start_ms: num,
+  steps: arrOf(shapeOf({
+    index: num, offered_per_s: num, from_ms: num, to_ms: num,
+    decided_per_s_median: nullable(num), published_per_s_median: nullable(num),
+    latency_ms: isStepLatency, rejected: num, errors: num,
+    complete: bool, order_late_share: nullable(num), driver_late_share: nullable(num),
+    order_bound: bool, driver_lag: bool, cpu_probe_p50_us: nullable(num),
+  })),
+  tail: shapeOf({ count: num, latency_ms: isStepLatency }),
+  assessed_steps: num,
+  knee: nullable(shapeOf({ step: num, reason: oneOf(["throughput", "latency", "order"] as const) })),
+  max_sustained_per_s: nullable(num), current_step: nullable(num),
+})(v);
 const isStateName = oneOf(RUN_STATES);
 const isCriteria = shapeOf({
   correctness: oneOf(CRITERIA), liveness: oneOf(CRITERIA), performance: oneOf(CRITERIA),
@@ -237,6 +309,7 @@ export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
   db_waits: opt(arrOf(shapeOf({
     name: str, state: nullable(str), wait_event_type: nullable(str), wait_event: nullable(str), share: num,
   }))),
+  staircase: opt(nullable(isStaircase)),
 })(v);
 
 export const isFinding = (v: unknown): v is Finding => shapeOf({
@@ -248,6 +321,7 @@ export const isFindings = (v: unknown): v is Finding[] => arrOf(isFinding)(v);
 export const isProfile = (v: unknown): v is Profile => shapeOf({
   name: str, path: str, stack: oneOf(["local", "deployed"] as const),
   accounts: num, first_day: str, last_day: str,
+  load: opt(isShape), commands_per_day: opt(num), faults: opt(str), history_days: opt(num),
 })(v);
 export const isProfiles = (v: unknown): v is Profile[] => arrOf(isProfile)(v);
 
@@ -271,6 +345,7 @@ export const isResults = (v: unknown): v is Results => shapeOf({
     profile: str, seed: num, workers: num, worker_containers: opt(num), workers_total: opt(num),
     accounts: num, commands_per_day: num, shape: isShape,
     api_replicas: opt(num), api_db_connections: opt(num), prepared_statements: opt(bool),
+    history_days: opt(num), history_commands_per_account: opt(num), stair_draws: opt(num),
   }),
   ledger_rows_end: nullable(num),
   metrics: shapeOf({ on: bool, scrape_interval_s: nullable(num) }),
@@ -280,6 +355,8 @@ export const isResults = (v: unknown): v is Results => shapeOf({
   }),
   published_per_s: isSeries,
   machine: opt(shapeOf({ idle_us: nullable(num), during_p50_us: nullable(num), during_p90_us: nullable(num), samples: num })),
+  ledger_rows_start: opt(nullable(num)),
+  staircase: opt(nullable(isStaircase)),
 })(v);
 
 export const isApiError = (v: unknown): v is ApiError => shapeOf({ error: str, message: str, run_id: opt(str) })(v);

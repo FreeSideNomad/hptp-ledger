@@ -19,6 +19,7 @@ const cases: Array<[string, string, (v: unknown) => boolean]> = [
   ["GET /runs/{id}/metrics before any sample", "runs-id-metrics-early.json", t.isSnapshot],
   ["GET /runs/{id}/findings", "runs-id-findings.json", t.isFindings],
   ["GET /runs/{id}/results", "runs-id-results.json", t.isResults],
+  ["GET /runs/{id}/results of a staircase run", "results-staircase.json", t.isResults],
   ["error body", "error.json", t.isApiError],
 ];
 
@@ -35,9 +36,11 @@ const optional: Record<string, string[]> = {
   "stack.json": [], "stack-resetting.json": [], "error.json": ["run_id"],
   // results.json carries more than the UI reads; only the fields it reads are required
   "runs-id-results.json": RESULTS_IGNORED,
+  // plan 13's keys are optional (older results lack them)
+  "results-staircase.json": [...RESULTS_IGNORED, "ledger_rows_start", "staircase"],
 };
 
-const passthrough: Record<string, string[]> = { "runs-id-results.json": RESULTS_IGNORED };
+const passthrough: Record<string, string[]> = { "runs-id-results.json": RESULTS_IGNORED, "results-staircase.json": RESULTS_IGNORED };
 
 describe("guards accept the fixtures", () => {
   for (const [route, file, guard] of cases) {
@@ -73,8 +76,41 @@ describe("guards reject a field removed or of the wrong type", () => {
     st.state = "exploded";
     expect(t.isStatus(st)).toBe(false);
     const r = await fixture<any>("runs-id-results.json");
-    r.params.shape = { closed: { c: "x" } };
-    expect(t.isResults(r)).toBe(false);
+    // a shape is any single-key object whose value is an object (one the UI does not know is shown as JSON)
+    for (const bad of [{ closed: 5 }, { a: {}, b: {} }, {}]) {
+      r.params.shape = bad;
+      expect(t.isResults(r)).toBe(false);
+    }
+  });
+  test("an unknown load shape (batch intake's, later) is accepted and shown as JSON", async () => {
+    const r = await fixture<any>("runs-id-results.json");
+    r.params.shape = { batch: { size: 100 } };
+    expect(t.isResults(r)).toBe(true);
+    expect(t.shapeText(r.params.shape)).toBe('{"batch":{"size":100}}');
+  });
+  test("a staircase: its plan, a bad step, and the snapshot's staircase", async () => {
+    const r = await fixture<any>("results-staircase.json");
+    expect(t.stairOf(r.params.shape)?.steps).toBe(4);
+    expect(t.shapeText(r.params.shape)).toBe("stair 200→800 ×4");
+    expect(t.shapeText({ closed: { c: 256 } })).toBe("closed 256");
+    const bad = clone(r);
+    bad.staircase.steps[1].complete = "yes";
+    expect(t.isResults(bad)).toBe(false);
+    const nullKnee = clone(r);
+    nullKnee.staircase.knee = null;
+    expect(t.isResults(nullKnee)).toBe(true);
+    const s = await fixture<any>("runs-id-metrics.json");
+    s.staircase = r.staircase;
+    expect(t.isSnapshot(s)).toBe(true);
+    s.staircase = { plan: 1 };
+    expect(t.isSnapshot(s)).toBe(false);
+  });
+  test("a profile may carry its load, faults and history days (plan 13)", () => {
+    const p = { name: "staircase", path: "p", stack: "deployed", accounts: 10000, first_day: "2026-12-31", last_day: "2027-01-03",
+      load: { staircase: { start: 500, step: 500, steps: 8, step_secs: 30, warmup_secs: 10, history_c: 256 } },
+      commands_per_day: 0, faults: "none", history_days: 1 };
+    expect(t.isProfile(p)).toBe(true);
+    expect(t.isProfile({ ...p, history_days: "1" })).toBe(false);
   });
   test("the post request fixture is a valid StartRequest shape", async () => {
     const r = await fixture<any>("runs.post.request.json");
