@@ -258,19 +258,20 @@ pub trait RunOnce {
     fn run_once(&mut self) -> impl Future<Output = Result<bool, Self::Error>> + Send;
 }
 
-/// `worker::run_once` on one connection.
+/// `worker::run_once` on one connection, with the queue's read prepared on it.
 struct OnConnection<'a, H> {
     c: &'a mut Client,
     queue: &'a reliable_command::queue::Queue,
     handler: &'a H,
     cfg: &'a Config,
+    read: reliable_command::queue::ReadStatement,
 }
 
 impl<H: Handler> RunOnce for OnConnection<'_, H> {
     type Error = tokio_postgres::Error;
 
     fn run_once(&mut self) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        worker::run_once(self.c, self.queue, self.handler, self.cfg)
+        worker::run_once_with(self.c, self.queue, self.handler, self.cfg, &self.read)
     }
 }
 
@@ -314,7 +315,7 @@ impl Outer {
 ///
 /// On `Err` it returns the error; the reconnect is recorded by the next call on `outer`.
 ///
-/// A copy of `reliable_command::worker::run` as of reliable-command 0.1.0: a later release that
+/// A copy of `reliable_command::worker::run` as of reliable-command 0.1.0, reading with the read prepared once per connection (0.2.1): a later release that
 /// changes `run` (a heartbeat, say) does not reach this loop; re-check it on an upgrade.
 pub async fn run_loop<R: RunOnce>(
     r: &mut R,
@@ -385,12 +386,20 @@ pub async fn run<H: HandleOn>(
         outer.reconnect_from = outer.reconnect_from.or(Some(set));
         return Err(e);
     }
+    let read = match queue.prepare_read(&*c).await {
+        Ok(read) => read,
+        Err(e) => {
+            outer.reconnect_from = outer.reconnect_from.or(Some(set));
+            return Err(e);
+        }
+    };
     let handler = OnPrepared { handler, prepared };
     let mut once = OnConnection {
         c,
         queue,
         handler: &handler,
         cfg,
+        read,
     };
     run_loop(&mut once, outer, cfg.idle, stop).await
 }

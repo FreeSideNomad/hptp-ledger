@@ -3167,9 +3167,9 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reliable-command"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c7b9ec1846e48ec977f6ccaa2960213ec6fd9946a9f6d972bfa62b2ccf694f2"
+checksum = "1f95844f37e109533c920749d4e6c704d59302237d207ee07801f09f87c219a8"
 dependencies = [
  "serde",
  "serde_json",
