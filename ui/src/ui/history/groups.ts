@@ -35,6 +35,31 @@ export function hasCompareFields(r: Results | undefined): r is Results {
     && !!r.headline && Array.isArray(r.published_per_s); // headline fields may be null (a short or stopped run)
 }
 
+/** A run's CPU probe more than this many times the fastest run's means a slower machine. */
+export const SLOW_MACHINE_RATIO = 1.15;
+
+/** The CPU probe while the load ran, µs, or null. */
+export const probeUs = (r: Results | undefined): number | null => r?.machine?.during_p50_us ?? null;
+
+/** The fastest probe among `results`, µs. */
+export const fastestProbe = (results: Record<string, Results | undefined>): number | null => {
+  const all = Object.values(results).map(probeUs).filter(isNum);
+  return all.length ? Math.min(...all) : null;
+};
+
+/** The runs whose probe is more than SLOW_MACHINE_RATIO times the fastest one's: their machine
+ *  was slower, so their figures are not comparable with the others'. */
+export function slowMachines(results: Record<string, Results | undefined>): Set<string> {
+  const fastest = fastestProbe(results);
+  const slow = new Set<string>();
+  if (fastest === null) return slow;
+  for (const [id, r] of Object.entries(results)) {
+    const us = probeUs(r);
+    if (us !== null && us > fastest * SLOW_MACHINE_RATIO) slow.add(id);
+  }
+  return slow;
+}
+
 export interface MetricDef {
   key: string; label: string; format: (n: number) => string;
   /** "results": `Results.headline[key]`. "profile": `pick` reads it from the run's profile.json. */

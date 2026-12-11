@@ -1,7 +1,7 @@
 import { DASH, fmt, fmtMs, fmtRate, fmtSeconds } from "../live/format";
 import { MAX_SELECTED } from "../../store/history";
 import { useHistory } from "../../store/history";
-import { hasCompareFields, selColor } from "./groups";
+import { fastestProbe, hasCompareFields, probeUs, selColor, slowMachines } from "./groups";
 import { workerShape } from "../../api/types";
 
 /** One row per run of GET /runs, joined with the cached results; runs without the ask 3 fields show dashes. */
@@ -12,13 +12,16 @@ export function RunTable() {
   const select = useHistory((s) => s.select);
   const profile = useHistory((s) => s.filters.profile);
   const shown = profile ? runs.filter((r) => r.profile === profile) : runs;
+  const shownResults = Object.fromEntries(shown.map((r) => [r.run_id, results[r.run_id]]));
+  const fastest = fastestProbe(shownResults);
+  const slow = slowMachines(shownResults);
 
   return (
     <section className="card table-card" aria-label="Runs">
       <table>
         <thead><tr>
           <th className="l">sel</th><th className="l">run</th><th>profile</th><th>W</th><th>containers</th><th>accounts</th><th>k</th>
-          <th>ledger rows (end)</th><th>median /s</th><th>p5 /s</th><th>p99 accept</th><th>p99 publish</th><th>roll</th><th>metrics</th><th>result</th>
+          <th>ledger rows (end)</th><th>median /s</th><th>p5 /s</th><th>p99 accept</th><th>p99 publish</th><th>roll</th><th>CPU probe</th><th>metrics</th><th>result</th>
         </tr></thead>
         <tbody>
           {shown.map((r) => {
@@ -45,6 +48,7 @@ export function RunTable() {
                 <td>{ok ? fmtMs(ok.headline.accept_p99_ms) : DASH}</td>
                 <td>{ok ? fmtMs(ok.headline.publish_p99_ms) : DASH}</td>
                 <td>{ok ? fmtSeconds(ok.headline.ordinary_roll_s) : DASH}</td>
+                <ProbeCell us={probeUs(res)} fastest={fastest} slow={slow.has(r.run_id)} />
                 <td>{ok ? (ok.metrics.on ? "on" : "off") : DASH}</td>
                 <td><a href={`?run=${encodeURIComponent(r.run_id)}`} className={`res-${r.state}`}>{r.state}</a></td>
               </tr>
@@ -54,4 +58,15 @@ export function RunTable() {
       </table>
     </section>
   );
+}
+
+/** The CPU probe's median while the load ran; "slow" when the machine was slower than the
+ *  fastest run shown by more than SLOW_MACHINE_RATIO. */
+function ProbeCell({ us, fastest, slow }: { us: number | null; fastest: number | null; slow: boolean }) {
+  if (us === null) return <td>{DASH}</td>;
+  const ms = `${(us / 1000).toFixed(2)} ms`;
+  const title = fastest !== null && us > fastest
+    ? `${Math.round((us / fastest - 1) * 100)}% slower than the fastest run shown (${(fastest / 1000).toFixed(2)} ms): the same work took longer, so this run's figures are not comparable`
+    : "the fastest machine among the runs shown";
+  return <td title={title}>{ms}{slow ? <> <span className="res-failed">slow</span></> : null}</td>;
 }

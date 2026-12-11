@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { Results, RunListItem } from "../src/api/types";
 import { harness } from "../src/api/harness";
 import { createHistoryStore, historyStore } from "../src/store/history";
-import { comparableKey, intakeSeries, selColor } from "../src/ui/history/groups";
+import { comparableKey, intakeSeries, selColor, slowMachines, SLOW_MACHINE_RATIO } from "../src/ui/history/groups";
 import { fixture } from "./fixtures";
 
 const uplotCalls: Array<{ opts: any; data: any[][] }> = [];
@@ -150,6 +150,29 @@ describe("ScatterChart", () => {
     render(<ScatterChart {...props} xScale="log2" points={pts([1, 2])} selected={["r0"]} />);
     expect(screen.getByRole("button", { name: /run0/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: /run1/ }).getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("the CPU probe (machine speed)", () => {
+  const probed = (us: number | null): Results => ({
+    ...base(), machine: { idle_us: 2_900, during_p50_us: us, during_p90_us: us, samples: 40 },
+  });
+  test("a run is slow when its probe is more than the ratio above the fastest run shown", () => {
+    expect(SLOW_MACHINE_RATIO).toBe(1.15);
+    const slow = slowMachines({ a: probed(2_900), b: probed(3_300), c: probed(3_400), d: probed(null), e: base() });
+    expect([...slow].sort()).toEqual(["c"]);
+  });
+  test("the table shows the probe in ms and flags slow runs; a run without it shows a dash", () => {
+    historyStore.setState({ runs: [item("fast"), item("slow"), item("old")], results: { fast: probed(2_900), slow: probed(3_600), old: base() } });
+    render(<RunTable />);
+    const headers = screen.getAllByRole("columnheader").map((h) => h.textContent);
+    const col = headers.indexOf("CPU probe");
+    expect(col).toBeGreaterThan(0);
+    const cell = (id: string) => screen.getByText(id, { selector: "td" }).closest("tr")!.querySelectorAll("td")[col]!;
+    expect(cell("fast").textContent).toBe("2.90 ms");
+    expect(cell("slow").textContent).toBe("3.60 ms slow");
+    expect(cell("slow").getAttribute("title")).toContain("24% slower");
+    expect(cell("old").textContent).toBe("—");
   });
 });
 
@@ -314,7 +337,8 @@ describe("results.json as plan 10 writes it (373237f)", () => {
     render(<History />);
     const row = screen.getByText("a", { selector: "td" }).closest("tr")!;
     expect(within(row).getByText("1,234/s")).toBeTruthy();
-    expect(within(row).getByText("—")).toBeTruthy();
+    const rowsCol = screen.getAllByRole("columnheader").map((h) => h.textContent).indexOf("ledger rows (end)");
+    expect(row.querySelectorAll("td")[rowsCol]!.textContent).toBe("—");
     expect(screen.queryByText(/no comparison fields/)).toBeNull();
     expect(screen.getAllByRole("button", { name: /^a\b/ })).toHaveLength(1); // workers chart only
     expect(screen.getAllByRole("button", { name: /^b\b/ })).toHaveLength(2);

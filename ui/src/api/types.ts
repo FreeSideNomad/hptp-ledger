@@ -148,6 +148,9 @@ export interface Results {
     accept_p99_ms: number | null; publish_p99_ms: number | null; ordinary_roll_s: number | null;
   };
   published_per_s: Series;
+  /** The CPU probe (harness cpu_probe.rs): a fixed piece of work timed before and during the
+   *  load, in µs; absent in results written before it existed. */
+  machine?: { idle_us: number | null; during_p50_us: number | null; during_p90_us: number | null; samples: number };
   /** The error that ended a run (a string, e.g. an opening that failed); `null` when it ended
    *  without one (a run can fail its checks with `null`). Seen in the recording of plan 10 ce57557. */
   error?: string | null;
@@ -261,6 +264,7 @@ export const isResults = (v: unknown): v is Results => shapeOf({
     publish_p99_ms: nullable(num), ordinary_roll_s: nullable(num),
   }),
   published_per_s: isSeries,
+  machine: opt(shapeOf({ idle_us: nullable(num), during_p50_us: nullable(num), during_p90_us: nullable(num), samples: num })),
 })(v);
 
 export const isApiError = (v: unknown): v is ApiError => shapeOf({ error: str, message: str, run_id: opt(str) })(v);

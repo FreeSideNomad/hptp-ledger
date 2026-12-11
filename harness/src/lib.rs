@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod control;
+pub mod cpu_probe;
 pub mod db;
 pub mod drive;
 pub mod faults;

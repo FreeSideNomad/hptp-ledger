@@ -677,6 +677,8 @@ pub struct Summary {
     pub ledger_rows_end: Option<i64>,
     /// The drain's timeline and per-consumer completion (`results.json`'s `drain`).
     pub drain: Option<crate::outputs::DrainReport>,
+    /// How fast the machine was (`results.json`'s `machine`).
+    pub machine: crate::cpu_probe::MachineSpeed,
 }
 
 /// A stack reset's progress (`GET /stack`'s `reset`).
@@ -1263,6 +1265,7 @@ impl RunControl {
             "resends": summary.resends,
             "faults": summary.faults,
             "drain": summary.drain.as_ref().map(crate::outputs::DrainReport::to_json),
+            "machine": summary.machine,
             "findings": { "expected": counts.expected, "unexpected": counts.unexpected },
             "error": error,
             "snapshot": snapshot,
@@ -1958,7 +1961,15 @@ pub async fn drive_sampled(
             }
         })
     };
+    let idle = tokio::task::spawn_blocking(crate::cpu_probe::idle)
+        .await
+        .unwrap_or_default();
+    let probe = crate::cpu_probe::Sampler::start(Duration::from_secs(1));
     let r = driver.run(&run).await;
+    let during = tokio::task::spawn_blocking(move || probe.stop())
+        .await
+        .unwrap_or_default();
+    let machine = crate::cpu_probe::MachineSpeed::of(&idle, &during);
     let _ = stop.send(true);
     let _ = sampler.await;
     let o = r.map_err(|e| e.to_string())?;
@@ -1973,6 +1984,7 @@ pub async fn drive_sampled(
         faults: o.faults,
         ledger_rows_end: o.ledger_rows,
         drain: o.drain,
+        machine,
     })
 }
 
