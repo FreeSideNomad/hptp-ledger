@@ -13,6 +13,7 @@ pub mod open;
 pub mod prepared;
 pub mod preview;
 pub mod product;
+pub mod query;
 pub mod repair;
 pub mod store;
 pub mod testing;
