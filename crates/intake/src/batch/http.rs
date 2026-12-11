@@ -2,7 +2,7 @@
 use crate::batch::Limits;
 use crate::batch::load::{self, Committed, Loaded};
 use crate::batch::spool::{self, Spooler, UploadError};
-use crate::direct::Pool;
+use crate::direct::{Lease, Pool};
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
@@ -19,6 +19,10 @@ use uuid::Uuid;
 
 /// `Retry-After` while `BATCH_MAX_UPLOADS` uploads run.
 pub const BUSY_RETRY_AFTER: u32 = 5;
+
+/// The longest an upload waits for a connection; past it, `503` with `Retry-After`
+/// [`BUSY_RETRY_AFTER`].
+pub const CONNECTION_WAIT: Duration = Duration::from_secs(5);
 
 /// What the batch routes share.
 #[derive(Clone)]
@@ -101,6 +105,25 @@ fn upload_error(e: UploadError) -> Response {
     }
 }
 
+fn busy(problem: String) -> Response {
+    let mut r = problems(StatusCode::SERVICE_UNAVAILABLE, vec![problem]);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, BUSY_RETRY_AFTER.into());
+    r
+}
+
+/// A connection within [`CONNECTION_WAIT`], or `503`.
+async fn connection(pool: &Pool) -> Result<Lease, Response> {
+    tokio::time::timeout(CONNECTION_WAIT, pool.get(None))
+        .await
+        .map_err(|_| {
+            busy(format!(
+                "no database connection within {} s; try again later",
+                CONNECTION_WAIT.as_secs()
+            ))
+        })
+}
+
 fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!("batch upload: {e}");
     problems(
@@ -119,21 +142,18 @@ async fn upload(
         Err(e) => return problems(StatusCode::BAD_REQUEST, vec![e.body_text()]),
     };
     let Ok(_permit) = api.uploads.clone().try_acquire_owned() else {
-        let mut r = problems(
-            StatusCode::SERVICE_UNAVAILABLE,
-            vec![format!(
-                "{} uploads are running; try again later",
-                api.max_uploads
-            )],
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, BUSY_RETRY_AFTER.into());
-        return r;
+        return busy(format!(
+            "{} uploads are running; try again later",
+            api.max_uploads
+        ));
     };
     let stream = body.into_data_stream();
     // step 1, no transaction
     let existing = {
-        let mut lease = api.pool.get(None).await;
+        let mut lease = match connection(&api.pool).await {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
         let r = load::committed(lease.client(), batch_id).await;
         lease.ended();
         match r {
@@ -169,8 +189,11 @@ async fn upload(
         Ok(Err(e)) => return upload_error(e),
         Ok(Ok(s)) => s,
     };
-    // step 3, one short transaction
-    let mut lease = api.pool.get(None).await;
+    // step 3, one short transaction; a connection timeout drops (unlinks) the spool
+    let mut lease = match connection(&api.pool).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
     let (c, _) = lease.parts();
     let loaded = load::load(c, api.clock, batch_id, &spooled).await;
     let ended = loaded.is_ok() || c.batch_execute("ROLLBACK").await.is_ok();

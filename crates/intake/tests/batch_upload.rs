@@ -259,21 +259,57 @@ async fn loads_commit_one_at_a_time_and_their_messages_follow_commit_order() {
     let db = support::start().await;
     at(&db.client, "2027-01-01T10:00").await;
     let (app, _) = app(&db.url).await;
-    // one account, so both files' messages are in one FIFO group
-    let a = line(Uuid::now_v7(), 1, "deposit", "1.00", "2027-01-01");
-    let b = line(Uuid::now_v7(), 1, "deposit", "1.00", "2027-01-01");
-    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
-    let (mut tx, rx) = mpsc::channel::<Chunk>(1);
-    let late = tokio::spawn({
+    // several accounts, so each load sends several messages
+    let ls = |n: i64| -> Vec<String> {
+        (1..=n)
+            .map(|acct| line(Uuid::now_v7(), acct, "deposit", "1.00", "2027-01-01"))
+            .collect()
+    };
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    // the test holds the commit lock, so both loads queue on it
+    db.client
+        .execute("SELECT pg_advisory_lock(hashtext('batch_commit'))", &[])
+        .await
+        .unwrap();
+    let waiting = || async {
+        db.client
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+                  WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1
+                    AND l.objid = (hashtext('batch_commit')::bigint & 4294967295)::oid
+                    AND s.application_name LIKE 'batch-upload-test-%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let upload = |id: Uuid, f: String| {
         let app = app.clone();
-        async move { put(&app, second, Body::from_stream(rx)).await }
-    });
-    tx.send(Ok(Bytes::from(b.clone()))).await.unwrap();
-    assert_eq!(put(&app, first, file(&[a])).await.0, StatusCode::ACCEPTED);
-    tx.send(Ok(Bytes::from("\n"))).await.unwrap();
-    drop(tx);
-    assert_eq!(late.await.unwrap().0, StatusCode::ACCEPTED);
-    let order: Vec<uuid::Uuid> = db
+        tokio::spawn(async move { put(&app, id, f).await })
+    };
+    let first = upload(b, file(&ls(20)));
+    until(
+        Duration::from_secs(10),
+        "B waits on the commit lock",
+        || async { waiting().await == 1 },
+    )
+    .await;
+    let second = upload(a, file(&ls(20)));
+    until(
+        Duration::from_secs(10),
+        "A waits on the commit lock too",
+        || async { waiting().await == 2 },
+    )
+    .await;
+    db.client
+        .execute("SELECT pg_advisory_unlock(hashtext('batch_commit'))", &[])
+        .await
+        .unwrap();
+    assert_eq!(first.await.unwrap().0, StatusCode::ACCEPTED);
+    assert_eq!(second.await.unwrap().0, StatusCode::ACCEPTED);
+    // the lock's queue is FIFO: B commits first, so every B message precedes every A message
+    let order: Vec<Uuid> = db
         .client
         .query(
             "SELECT (message->>'batch_id')::uuid FROM pgmq.q_batch ORDER BY msg_id",
@@ -284,22 +320,41 @@ async fn loads_commit_one_at_a_time_and_their_messages_follow_commit_order() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    assert_eq!(order, vec![first, second]);
-    until(
-        Duration::from_secs(1),
-        "uploaded_at in commit order",
-        || async {
-            let r = db
-                .client
-                .query_one(
-                    "SELECT (SELECT uploaded_at FROM batches WHERE batch_id = $1)
-                 <= (SELECT uploaded_at FROM batches WHERE batch_id = $2)",
-                    &[&first, &second],
-                )
-                .await
-                .unwrap();
-            r.get::<_, bool>(0)
-        },
-    )
+    let per = order.len() / 2;
+    assert!(per > 1, "{order:?}");
+    let expected: Vec<Uuid> = std::iter::repeat_n(b, per)
+        .chain(std::iter::repeat_n(a, per))
+        .collect();
+    assert_eq!(order, expected);
+}
+
+#[tokio::test]
+async fn no_connection_within_the_wait_is_503_with_retry_after_5_and_leaves_nothing() {
+    let db = support::start().await;
+    at(&db.client, "2027-01-01T10:00").await;
+    let (app, api) = app(&db.url).await;
+    // step 3: the body is spooled, then no connection is free
+    let (mut tx, rx) = mpsc::channel::<Chunk>(1);
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move { put(&app, Uuid::now_v7(), Body::from_stream(rx)).await }
+    });
+    tx.send(Ok(Bytes::from(file(&lines(10))))).await.unwrap();
+    let dir = api.spool_dir().to_path_buf();
+    until(Duration::from_secs(5), "the spool exists", || async {
+        std::fs::read_dir(&dir).unwrap().count() == 1
+    })
     .await;
+    let held = [api.pool.get(None).await, api.pool.get(None).await];
+    drop(tx);
+    let (status, headers, body) = call.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(headers["retry-after"], "5");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    // step 1: no connection either
+    let (status, headers, _) = put(&app, Uuid::now_v7(), file(&lines(1))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "5");
+    drop(held);
+    assert_eq!(rows(&db.client).await, [0, 0, 0, 0]);
 }
