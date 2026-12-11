@@ -65,8 +65,17 @@ pub async fn api_with(
     )
     .await
     .unwrap();
+    let reads = Pool::open(
+        2,
+        false,
+        Duration::from_millis(200),
+        named(url, "batch-read-test"),
+    )
+    .await
+    .unwrap();
     BatchApi::new(
         pool,
+        reads,
         spooler(),
         limits,
         max_uploads,

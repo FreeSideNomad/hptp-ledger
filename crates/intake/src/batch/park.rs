@@ -74,14 +74,26 @@ pub async fn resume(
     else {
         return Ok(Resume::NotFound);
     };
-    let reopened = row.get::<_, String>(0) == "parked"
-        && c.execute(
-            "UPDATE batch_partition SET state = 'open', failed_passes = 0
-              WHERE batch_id = $1 AND partition = $2 AND state = 'parked'",
-            &[&batch_id, &partition],
+    let reopened = row.get::<_, String>(0) == "parked" && {
+        // a park under way holds the partition's lease until its TSQ entry is written: wait for
+        // it, so the entry is there to retry below (the parked head keeps every other pass of
+        // this partition out, so the wait is short)
+        let tx = c.transaction().await?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('batch_partition'), $1::int4)",
+            &[&i32::from(partition)],
         )
-        .await?
-            == 1;
+        .await?;
+        let n = tx
+            .execute(
+                "UPDATE batch_partition SET state = 'open', failed_passes = 0
+                  WHERE batch_id = $1 AND partition = $2 AND state = 'parked'",
+                &[&batch_id, &partition],
+            )
+            .await?;
+        tx.commit().await?;
+        n == 1
+    };
     let q = db::batch_queue();
     let want = Job {
         batch_id,

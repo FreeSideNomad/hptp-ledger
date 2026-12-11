@@ -1,14 +1,16 @@
-//! The batch API (spec, "The API"): `PUT /batches/{batch_id}`; the reads are added in Task 7.
-use crate::batch::Limits;
+//! The batch API (spec, "The API"): `PUT /batches/{batch_id}`, `GET /batches/{batch_id}` and
+//! `/results` on the command listener; the operator's list and resume on the operator listener.
 use crate::batch::load::{self, Committed, Loaded};
+use crate::batch::park::{self, Resume};
 use crate::batch::spool::{self, Spooler, UploadError};
+use crate::batch::{Limits, PARTITIONS, read};
 use crate::direct::{Lease, Pool};
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::put;
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ledger::clock::Clock;
 use serde_json::json;
@@ -29,6 +31,9 @@ pub const CONNECTION_WAIT: Duration = Duration::from_secs(5);
 pub struct BatchApi {
     /// `BATCH_UPLOAD_CONNECTIONS` connections, never mechanism A's pool.
     pub pool: Pool,
+    /// The reads' and the resume's own connections: an upload holds an upload connection for
+    /// its whole load (a long `COPY`), and a read must not wait behind it.
+    pub reads: Pool,
     spooler: Arc<Spooler>,
     limits: Limits,
     uploads: Arc<Semaphore>,
@@ -40,6 +45,7 @@ pub struct BatchApi {
 impl BatchApi {
     pub fn new(
         pool: Pool,
+        reads: Pool,
         spooler: Arc<Spooler>,
         limits: Limits,
         max_uploads: usize,
@@ -48,6 +54,7 @@ impl BatchApi {
     ) -> BatchApi {
         BatchApi {
             pool,
+            reads,
             spooler,
             limits,
             uploads: Arc::new(Semaphore::new(max_uploads)),
@@ -65,7 +72,19 @@ impl BatchApi {
 /// The batch routes of the command API.
 pub fn router(api: BatchApi) -> Router {
     Router::new()
-        .route("/batches/{batch_id}", put(upload))
+        .route("/batches/{batch_id}", put(upload).get(get_status))
+        .route("/batches/{batch_id}/results", get(get_results))
+        .with_state(api)
+}
+
+/// The operator's list and resume (behind the operator token, `service::operator`).
+pub fn operator_router(api: BatchApi) -> Router {
+    Router::new()
+        .route("/batches", get(get_list))
+        .route(
+            "/batches/{batch_id}/partitions/{partition}/resume",
+            post(post_resume),
+        )
         .with_state(api)
 }
 
@@ -125,7 +144,7 @@ async fn connection(pool: &Pool) -> Result<Lease, Response> {
 }
 
 fn internal(e: impl std::fmt::Display) -> Response {
-    tracing::error!("batch upload: {e}");
+    tracing::error!("batch api: {e}");
     problems(
         StatusCode::INTERNAL_SERVER_ERROR,
         vec!["database error".into()],
@@ -209,3 +228,164 @@ async fn upload(
         Err(e) => internal(format!("{e:?}")),
     }
 }
+
+fn word(status: StatusCode, batch_id: Uuid, word: &str) -> Response {
+    (status, Json(json!({"batch_id": batch_id, "status": word}))).into_response()
+}
+
+async fn get_status(
+    State(api): State<BatchApi>,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let Ok(Path(batch_id)) = id else {
+        return problems(StatusCode::BAD_REQUEST, vec!["bad batch id".into()]);
+    };
+    let mut lease = match connection(&api.reads).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let r = read::status(lease.client(), batch_id).await;
+    lease.ended();
+    match r {
+        Ok(Some(s)) => (StatusCode::OK, Json(s)).into_response(),
+        Ok(None) => word(StatusCode::NOT_FOUND, batch_id, "not_found"),
+        Err(e) => internal(e),
+    }
+}
+
+async fn get_results(
+    State(api): State<BatchApi>,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Response {
+    let Ok(Path(batch_id)) = id else {
+        return problems(StatusCode::BAD_REQUEST, vec!["bad batch id".into()]);
+    };
+    let state = {
+        let mut lease = match connection(&api.reads).await {
+            Ok(l) => l,
+            Err(r) => return r,
+        };
+        let r = lease
+            .client()
+            .query_opt(
+                "SELECT state FROM batches WHERE batch_id = $1",
+                &[&batch_id],
+            )
+            .await;
+        lease.ended();
+        match r {
+            Ok(row) => row.map(|r| r.get::<_, String>(0)),
+            Err(e) => return internal(e),
+        }
+    };
+    match state.as_deref() {
+        None => return word(StatusCode::NOT_FOUND, batch_id, "not_found"),
+        Some("queued") => return word(StatusCode::CONFLICT, batch_id, "batch_not_finished"),
+        Some("expired") => return word(StatusCode::GONE, batch_id, "results_expired"),
+        Some(_) => {}
+    }
+    // one page per lease: the stream holds no connection while the client reads
+    let pool = api.reads.clone();
+    let pages = futures::stream::unfold(Some(0i64), move |after| {
+        let pool = pool.clone();
+        async move {
+            let after = after?;
+            let Ok(mut lease) = tokio::time::timeout(CONNECTION_WAIT, pool.get(None)).await else {
+                let e = std::io::Error::other("no database connection for the next page");
+                return Some((Err(e), None));
+            };
+            let page =
+                read::results_page(lease.client(), batch_id, after, read::RESULTS_PAGE).await;
+            lease.ended();
+            match page {
+                Err(e) => Some((Err(std::io::Error::other(e)), None)),
+                Ok(rows) if rows.is_empty() => None,
+                Ok(rows) => {
+                    let last = rows.last().and_then(|r| r["line"].as_i64());
+                    let mut buf = String::new();
+                    for r in &rows {
+                        buf.push_str(&r.to_string());
+                        buf.push('\n');
+                    }
+                    Some((Ok(bytes::Bytes::from(buf)), last))
+                }
+            }
+        }
+    });
+    let mut r = Response::new(Body::from_stream(pages));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        "application/x-ndjson".parse().expect("a header"),
+    );
+    r
+}
+
+#[derive(serde::Deserialize)]
+struct ListQuery {
+    state: Option<String>,
+}
+
+async fn get_list(State(api): State<BatchApi>, q: axum::extract::Query<ListQuery>) -> Response {
+    let state = q.0.state;
+    if let Some(s) = &state
+        && !BATCH_STATES.contains(&s.as_str())
+    {
+        return problems(
+            StatusCode::BAD_REQUEST,
+            vec![format!("state {s:?}: queued, finished or expired")],
+        );
+    }
+    let mut lease = match connection(&api.reads).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let r = read::list(lease.client(), state.as_deref(), read::LIST_PAGE).await;
+    lease.ended();
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// A parked partition back to `open`, its message out of the TSQ (`park::resume`).
+async fn post_resume(
+    State(api): State<BatchApi>,
+    path: Result<Path<(Uuid, i16)>, PathRejection>,
+) -> Response {
+    let Ok(Path((batch_id, partition))) = path else {
+        return problems(
+            StatusCode::BAD_REQUEST,
+            vec!["bad batch id or partition".into()],
+        );
+    };
+    if !(0..PARTITIONS).contains(&partition) {
+        return problems(
+            StatusCode::BAD_REQUEST,
+            vec![format!("partition {partition}: 0 to 63")],
+        );
+    }
+    let mut lease = match connection(&api.reads).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let (c, _) = lease.parts();
+    let r = park::resume(c, batch_id, partition).await;
+    if r.is_ok() {
+        // each of resume's statements and transactions has ended
+        lease.ended();
+    }
+    drop(lease);
+    let body = |status| json!({"batch_id": batch_id, "partition": partition, "status": status});
+    match r {
+        Ok(Resume::Resumed) => {
+            tracing::info!("batch {batch_id} partition {partition} resumed by the operator");
+            (StatusCode::OK, Json(body("resumed"))).into_response()
+        }
+        Ok(Resume::NotParked) => (StatusCode::CONFLICT, Json(body("not_parked"))).into_response(),
+        Ok(Resume::NotFound) => (StatusCode::NOT_FOUND, Json(body("not_found"))).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+/// The batch states (`telemetry::BATCH_STATES`; `intake` does not depend on `telemetry`).
+const BATCH_STATES: [&str; 3] = ["queued", "finished", "expired"];
