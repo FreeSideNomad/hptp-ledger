@@ -4,5 +4,6 @@ pub mod body;
 pub mod config;
 pub mod consumer;
 pub mod handler;
+pub mod repair;
 pub mod stamps;
 pub mod store;

@@ -404,3 +404,20 @@ pub fn ends(brokers: &str, topic: &str, partitions: i32) -> Vec<i64> {
         })
         .collect()
 }
+
+/// Everyday Savings version 2 with a broken accrual: its day-end fails while the balance is
+/// over 900,000.00. Same version and shape, so `product()` is the operator's fix.
+pub fn broken_v2() -> AccountTypeRuntime {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../products/everyday_savings.v2.json");
+    let mut p: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for s in p["scheduled_transactions"].as_array_mut().unwrap() {
+        if s["transaction_type"] == "accrual" {
+            let e = s["amount_expression"].as_str().unwrap().to_string();
+            s["amount_expression"] = format!("{e} / (account.balance > 900000 ? 0 : 1)").into();
+        }
+    }
+    let p: transaction_rules::AccountType = serde_json::from_value(p).unwrap();
+    AccountTypeRuntime::new(p).unwrap()
+}

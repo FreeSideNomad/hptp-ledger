@@ -2,7 +2,7 @@
 //! embedded, and child documents for postings, rejections and position history. Child writes
 //! are idempotent upserts of the ledger's own data; the account document is the commit point,
 //! replaced only if its `rev` has not moved.
-use completeness::AccountProgress;
+use completeness::{AccountProgress, Diverged};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use mongodb::bson::{self, Bson, Decimal128, Document, doc};
@@ -90,6 +90,10 @@ pub struct PositionsAsOf {
     pub version: i64,
     /// The `day_closed`'s day; `None` when the positions came from a repair snapshot.
     pub day: Option<String>,
+    /// The `day_closed`'s `late`; `None` from a repair snapshot, and in a document written
+    /// before the field existed.
+    #[serde(default)]
+    pub late: Option<bool>,
 }
 
 /// The account document.
@@ -303,6 +307,8 @@ impl ReadStore {
         db.collection::<Document>("accounts")
             .create_indexes(vec![
                 index("transit", doc! { "progress.transit_id": 1 }),
+                // reconciliation's read of a transit's accounts in chunks (contract 5)
+                index("transit_id", doc! { "progress.transit_id": 1, "_id": 1 }),
                 diverged,
             ])
             .await?;
@@ -364,6 +370,34 @@ impl ReadStore {
             Ok(_) => Err(Error::Conflict),
             Err(e) if is_duplicate_key(&e) => Err(Error::Conflict),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The operator's repair mark (contract 5): set `progress.diverged` and
+    /// `progress.closed_through` and add 1 to `rev`, if the stored account still has
+    /// `rev_read`. `Conflict` if another writer moved it.
+    pub async fn mark(
+        &self,
+        id: i64,
+        rev_read: i64,
+        diverged: Diverged,
+        closed_through: Option<Date>,
+    ) -> Result<(), Error> {
+        let set = doc! {
+            "progress.diverged": bson::to_bson(&diverged)?,
+            "progress.closed_through": bson::to_bson(&closed_through)?,
+        };
+        let r = call(self.accounts.update_one(
+            doc! { "_id": id, "rev": rev_read },
+            doc! { "$set": set, "$inc": { "rev": 1 } },
+        ))
+        .await?;
+        if r.matched_count == 1 {
+            metrics::counter!("hptp_readstore_writes_total", "collection" => "accounts")
+                .increment(1);
+            Ok(())
+        } else {
+            Err(Error::Conflict)
         }
     }
 

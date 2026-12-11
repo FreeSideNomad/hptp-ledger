@@ -402,6 +402,7 @@ impl Handler {
                 doc.positions_as_of = Some(PositionsAsOf {
                     version: e.version,
                     day: Some(c.day.to_string()),
+                    late: Some(c.late),
                 });
             }
             Body::DayEndFailed(_) => {}
@@ -503,6 +504,7 @@ impl Handler {
         new.positions_as_of = Some(PositionsAsOf {
             version: s.version,
             day: None,
+            late: None,
         });
         new.closed_positions = None;
         std::mem::swap(&mut new.progress, &mut progress);
