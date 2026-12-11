@@ -668,6 +668,10 @@ pub struct Summary {
     pub drained: bool,
     pub sent: u64,
     pub accepted: u64,
+    /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included.
+    pub answers: BTreeMap<String, u64>,
+    /// Attempts after a command's first.
+    pub resends: u64,
     pub faults: Vec<String>,
     /// Rows of `ledger_entry` at the end.
     pub ledger_rows_end: Option<i64>,
@@ -1255,6 +1259,8 @@ impl RunControl {
             "ledger_rows_end": summary.ledger_rows_end,
             "sent": summary.sent,
             "accepted": summary.accepted,
+            "answers": summary.answers,
+            "resends": summary.resends,
             "faults": summary.faults,
             "drain": summary.drain.as_ref().map(crate::outputs::DrainReport::to_json),
             "findings": { "expected": counts.expected, "unexpected": counts.unexpected },
@@ -1962,6 +1968,8 @@ pub async fn drive_sampled(
         drained: o.last_closed,
         sent: o.sent,
         accepted: o.accepted,
+        answers: o.answers,
+        resends: o.resends,
         faults: o.faults,
         ledger_rows_end: o.ledger_rows,
         drain: o.drain,

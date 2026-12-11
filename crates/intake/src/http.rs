@@ -91,11 +91,23 @@ pub fn command_router(api: Api) -> Router {
 }
 
 /// Count every answer under `hptp_intake_requests_total{status}`, by its HTTP status code
-/// (without a recorder installed this does nothing).
+/// (without a recorder installed this does nothing), and log every answer other than `202`
+/// with its reasons: a `4xx` as a warning, a `5xx` as an error.
 pub fn count_statuses(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(
         async |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (method, path) = (req.method().clone(), req.uri().path().to_owned());
             let response = next.run(req).await;
+            let status = response.status();
+            if let Some(line) =
+                answer_line(status, method.as_str(), &path, response.extensions().get())
+            {
+                if status.is_server_error() {
+                    tracing::error!("{line}");
+                } else {
+                    tracing::warn!("{line}");
+                }
+            }
             metrics::counter!(
                 "hptp_intake_requests_total",
                 "status" => response.status().as_u16().to_string()
@@ -172,8 +184,33 @@ fn strict_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
     s.parse().map_err(D::Error::custom)
 }
 
+/// The reasons an answer gives, kept on the response for [`count_statuses`]'s log line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Problems(Vec<String>);
+
 fn problems(status: StatusCode, problems: Vec<String>) -> Response {
-    (status, Json(json!({ "problems": problems }))).into_response()
+    let mut r = (status, Json(json!({ "problems": problems }))).into_response();
+    r.extensions_mut().insert(Problems(problems));
+    r
+}
+
+/// The log line for an answer other than `202`: the request, the status and the reasons the
+/// answer gave, if any. `None` for a `202`.
+fn answer_line(
+    status: StatusCode,
+    method: &str,
+    path: &str,
+    problems: Option<&Problems>,
+) -> Option<String> {
+    if status == StatusCode::ACCEPTED {
+        return None;
+    }
+    let mut line = format!("{method} {path} answered {}", status.as_u16());
+    if let Some(Problems(p)) = problems.filter(|p| !p.0.is_empty()) {
+        line.push_str(": ");
+        line.push_str(&p.join("; "));
+    }
+    Some(line)
 }
 
 fn bad_json(e: JsonRejection) -> Response {
@@ -328,5 +365,37 @@ async fn tsq_cancel(
             problems(StatusCode::CONFLICT, vec![format!("could not cancel: {m}")])
         }
         Err(CancelError::Db(e)) => internal(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_other_than_202_is_described_with_its_reasons() {
+        assert_eq!(
+            answer_line(StatusCode::ACCEPTED, "POST", "/accounts/1/deposits", None),
+            None
+        );
+        assert_eq!(
+            answer_line(
+                StatusCode::CONFLICT,
+                "POST",
+                "/accounts/7/deposits",
+                Some(&Problems(vec![
+                    "txn_id x was used for a different command".into()
+                ]))
+            ),
+            Some(
+                "POST /accounts/7/deposits answered 409: txn_id x was used for a different command"
+                    .into()
+            )
+        );
+        // an answer axum gives itself (no route, wrong method) has no reasons
+        assert_eq!(
+            answer_line(StatusCode::METHOD_NOT_ALLOWED, "GET", "/accounts", None),
+            Some("GET /accounts answered 405".into())
+        );
     }
 }

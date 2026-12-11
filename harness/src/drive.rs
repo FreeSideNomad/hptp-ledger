@@ -187,6 +187,38 @@ pub struct Answer {
     pub discarded: bool,
 }
 
+/// Every attempt's answer, counted by HTTP status (`"none"` for a transport error or a
+/// timeout), and the resends: attempts after a command's first.
+#[derive(Debug, Default)]
+pub struct Answers {
+    by_status: Mutex<BTreeMap<String, u64>>,
+    resends: AtomicU64,
+}
+
+impl Answers {
+    /// Count attempt number `attempt` (1 for the first) of a command, answered `status`.
+    pub fn add(&self, status: Option<u16>, attempt: usize) {
+        let key = status.map_or_else(|| "none".to_string(), |s| s.to_string());
+        *self
+            .by_status
+            .lock()
+            .expect("the answers")
+            .entry(key)
+            .or_default() += 1;
+        if attempt > 1 {
+            self.resends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The answers by status, and the resends.
+    pub fn counts(&self) -> (BTreeMap<String, u64>, u64) {
+        (
+            self.by_status.lock().expect("the answers").clone(),
+            self.resends.load(Ordering::SeqCst),
+        )
+    }
+}
+
 /// One command as sent: the record V3 reads, and every attempt. The driver holds a day's
 /// commands until that day's V3; only those sent more than once are kept in the outcome.
 #[derive(Clone, Debug)]
@@ -252,6 +284,10 @@ pub struct RunOutcome {
     pub answered_202: u64,
     /// `202` answers the hook discarded.
     pub discarded: u64,
+    /// Every attempt's answer by HTTP status (`"none"`: no answer), resends included.
+    pub answers: BTreeMap<String, u64>,
+    /// Attempts after a command's first (a `5xx`, a `429`, a timeout, a transport error).
+    pub resends: u64,
     /// What V4 to V9 read, when the driver keeps the events ([`Driver::keep_events`]).
     pub outputs: Option<Outputs>,
     /// The faults applied, in order: the day, what, and how long it took.
@@ -385,6 +421,7 @@ pub struct Driver {
     accepted: AtomicU64,
     answered_202: AtomicU64,
     discarded: AtomicU64,
+    answers: Answers,
     http: reqwest::Client,
     /// The sends' round-robin over the stack's intake addresses.
     spread: Spread,
@@ -440,6 +477,7 @@ impl Driver {
             accepted: AtomicU64::new(0),
             answered_202: AtomicU64::new(0),
             discarded: AtomicU64::new(0),
+            answers: Answers::default(),
             http: reqwest::Client::new(),
             spread: Spread::default(),
             hook: None,
@@ -621,6 +659,7 @@ impl Driver {
                 at_ms,
                 discarded,
             });
+            self.answers.add(status, answers.len());
             let again = |s: u16| s == 429 || (500..600).contains(&s);
             if let Some(s) = status.filter(|s| !discarded && !again(*s)) {
                 if s == 202
@@ -966,6 +1005,8 @@ impl Driver {
             queued,
             answered_202: self.answered_202.load(Ordering::SeqCst),
             discarded: self.discarded.load(Ordering::SeqCst),
+            answers: self.answers.counts().0,
+            resends: self.answers.counts().1,
             outputs: kept,
             faults: std::mem::take(&mut *self.applied.lock().expect("the faults")),
             rewritten,
@@ -2005,6 +2046,24 @@ fn rewritten(value: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_attempt_is_counted_by_its_answer_and_each_one_after_the_first_is_a_resend() {
+        let a = Answers::default();
+        // a command answered 202 at once; one answered 503, then not at all, then 202; a 409
+        a.add(Some(202), 1);
+        a.add(Some(503), 1);
+        a.add(None, 2);
+        a.add(Some(202), 3);
+        a.add(Some(409), 1);
+        let (by_status, resends) = a.counts();
+        let expected: BTreeMap<String, u64> = [("202", 2), ("409", 1), ("503", 1), ("none", 1)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(by_status, expected);
+        assert_eq!(resends, 2);
+    }
 
     #[test]
     fn open_loop_slots_follow_the_schedule_not_the_answers() {
