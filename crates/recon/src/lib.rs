@@ -3,14 +3,17 @@
 pub mod adapters;
 pub mod audit;
 pub mod check;
+pub mod compare;
 pub mod config;
 pub mod error;
+pub mod objects;
 pub mod posting;
 pub mod profile;
 pub mod reader;
 pub mod report;
 pub mod rules;
 pub mod runner;
+pub mod shapes;
 pub mod stamps;
 pub mod state;
 pub mod store;

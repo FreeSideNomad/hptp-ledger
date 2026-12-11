@@ -32,12 +32,12 @@ object_store.workspace = true
 bytes.workspace = true
 futures.workspace = true
 readstore.workspace = true
+gl.workspace = true
 mongodb.workspace = true
 parquet.workspace = true
 arrow-array.workspace = true
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true
-gl.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true

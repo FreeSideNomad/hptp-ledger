@@ -1,9 +1,10 @@
 //! Which positions reconciliation can recompute from posting events, and how a posting moves them.
 use crate::error::ReconError;
 use crate::posting::Posting;
+use ::readstore::body::REPORTABLE_POSITIONS;
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
-use transaction_rules::{AccountType, Op};
+use transaction_rules::{AccountType, Op, Timing};
 
 /// The position rules of one product.
 #[derive(Debug, Clone)]
@@ -13,6 +14,15 @@ pub struct PositionRules {
     moves: HashMap<String, Vec<(usize, Decimal)>>,
     checked: Vec<String>,
     checked_at: Vec<usize>,
+}
+
+/// The names of `product`'s positions that are both checked and reportable, in its order.
+pub fn checked_reportable(product: &AccountType) -> Vec<String> {
+    PositionRules::new(product)
+        .checked_reportable()
+        .into_iter()
+        .map(|(_, n)| n.to_string())
+        .collect()
 }
 
 impl PositionRules {
@@ -60,16 +70,66 @@ impl PositionRules {
         &self.checked
     }
 
-    /// Move `positions` by `p`'s amount, signed by its type's rules.
-    pub fn move_by(&self, positions: &mut [Decimal], p: &Posting) -> Result<(), ReconError> {
+    /// The rules recon by query runs with (spec "Positions at X", start check): refused for a
+    /// product with a `StartOfDay` schedule or instalment, whose start-of-day postings of X+1
+    /// are booked on X, and for a product with a reportable position that is not checked.
+    pub fn for_recon(product: &AccountType) -> Result<PositionRules, ReconError> {
+        let refused = |why: String| ReconError::Config(format!("product {}: {why}", product.name));
+        for s in &product.scheduled_transactions {
+            if s.timing == Timing::StartOfDay {
+                return Err(refused(format!(
+                    "scheduled {} is StartOfDay",
+                    s.transaction_type
+                )));
+            }
+        }
+        let instalment = product.instalment.as_ref();
+        if let Some(i) = instalment.filter(|i| i.timing == Timing::StartOfDay) {
+            return Err(refused(format!(
+                "instalment {} is StartOfDay",
+                i.transaction_type
+            )));
+        }
+        let rules = PositionRules::new(product);
+        for p in &product.positions {
+            if REPORTABLE_POSITIONS.contains(&p.as_str()) && !rules.checked.contains(p) {
+                return Err(refused(format!("reportable position {p} is not checked")));
+            }
+        }
+        Ok(rules)
+    }
+
+    /// The positions both checked and in `readstore`'s `REPORTABLE_POSITIONS`, in the
+    /// product's order, with their index.
+    pub fn checked_reportable(&self) -> Vec<(usize, &str)> {
+        self.checked_at
+            .iter()
+            .map(|i| (*i, self.positions[*i].as_str()))
+            .filter(|(_, n)| REPORTABLE_POSITIONS.contains(n))
+            .collect()
+    }
+
+    /// Move `positions` by `amount` of a posting of `posting_type`, signed by the type's
+    /// rules.
+    pub fn move_by_type(
+        &self,
+        positions: &mut [Decimal],
+        posting_type: &str,
+        amount: Decimal,
+    ) -> Result<(), ReconError> {
         let m = self
             .moves
-            .get(&p.posting_type)
-            .ok_or_else(|| ReconError::UnknownPostingType(p.posting_type.clone()))?;
+            .get(posting_type)
+            .ok_or_else(|| ReconError::UnknownPostingType(posting_type.to_string()))?;
         for (i, sign) in m {
-            positions[*i] += sign * p.amount;
+            positions[*i] += sign * amount;
         }
         Ok(())
+    }
+
+    /// Move `positions` by `p`'s amount, signed by its type's rules.
+    pub fn move_by(&self, positions: &mut [Decimal], p: &Posting) -> Result<(), ReconError> {
+        self.move_by_type(positions, &p.posting_type, p.amount)
     }
 
     /// Each checked position whose reported value is not the recomputed one: (position,
@@ -87,5 +147,93 @@ impl PositionRules {
                 (r != Some(recomputed[*i])).then(|| (name.clone(), r, recomputed[*i]))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use transaction_rules::InstalmentType;
+
+    pub(crate) fn savings() -> AccountType {
+        serde_json::from_str(include_str!("../../../products/everyday_savings.v2.json")).unwrap()
+    }
+
+    #[test]
+    fn the_savings_product_is_accepted_with_its_reportable_positions() {
+        let r = PositionRules::for_recon(&savings()).unwrap();
+        let names: Vec<&str> = r.checked_reportable().into_iter().map(|(_, n)| n).collect();
+        assert_eq!(
+            names,
+            [
+                "balance",
+                "interest_paid",
+                "tax_withheld",
+                "fees_charged",
+                "fees_waived"
+            ]
+        );
+        assert_eq!(r.checked_reportable()[1], (2, "interest_paid"));
+        assert_eq!(checked_reportable(&savings()), names);
+    }
+
+    #[test]
+    fn a_start_of_day_schedule_is_refused() {
+        let mut p = savings();
+        p.scheduled_transactions[0].timing = Timing::StartOfDay;
+        assert!(
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay"))
+        );
+        let mut p = savings();
+        p.instalment = Some(InstalmentType {
+            timing: Timing::StartOfDay,
+            schedule: "month_end".into(),
+            transaction_type: "withdrawal".into(),
+            solve_for_zero_position: "balance".into(),
+            solve_for_date: "end".into(),
+        });
+        assert!(
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("StartOfDay"))
+        );
+    }
+
+    #[test]
+    fn a_reportable_position_that_is_not_checked_is_refused() {
+        // An internal type that moves `fees_waived` makes it unchecked.
+        let mut p = savings();
+        let t = p
+            .transaction_types
+            .iter_mut()
+            .find(|t| t.name == "lower_min")
+            .unwrap();
+        t.rules.push((Op::Credit, "fees_waived".into()));
+        assert!(
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("fees_waived"))
+        );
+        // So does a `Set` of `balance` by a non-internal type.
+        let mut p = savings();
+        p.add_transaction_type("reset", false).set("balance");
+        assert!(
+            matches!(PositionRules::for_recon(&p), Err(ReconError::Config(m)) if m.contains("balance"))
+        );
+    }
+
+    #[test]
+    fn move_by_type_signs_by_the_rules_and_refuses_an_unknown_type() {
+        let r = PositionRules::new(&savings());
+        let mut pos = vec![Decimal::ZERO; r.positions().len()];
+        r.move_by_type(&mut pos, "deposit", dec!(100)).unwrap();
+        r.move_by_type(&mut pos, "fee", dec!(5)).unwrap();
+        r.move_by_type(&mut pos, "capitalise", dec!(2)).unwrap();
+        assert_eq!(pos[..5], [dec!(97), dec!(-2), dec!(2), dec!(0), dec!(5)]);
+        assert_eq!(
+            r.move_by_type(&mut pos, "lower_min", dec!(1)),
+            Err(ReconError::UnknownPostingType("lower_min".into()))
+        );
+        assert_eq!(
+            r.move_by_type(&mut pos, "invented", dec!(1)),
+            Err(ReconError::UnknownPostingType("invented".into()))
+        );
     }
 }
