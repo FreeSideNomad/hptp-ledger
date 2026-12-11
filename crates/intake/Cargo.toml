@@ -6,10 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-[features]
-# Test-only fault points in the batch pass (`ledger::faults`).
-test-hooks = ["ledger/test-hooks"]
-
 [dependencies]
 ledger.workspace = true
 reliable-command.workspace = true
@@ -37,5 +33,6 @@ testcontainers-modules.workspace = true
 tower.workspace = true
 http-body-util.workspace = true
 telemetry.workspace = true
+# arms `ledger::faults` in intake's own code too, for its tests (never in a normal build)
 ledger = { workspace = true, features = ["test-hooks"] }
 crc32c.workspace = true

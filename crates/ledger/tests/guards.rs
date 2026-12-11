@@ -163,6 +163,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/intake/src/direct.rs", "instant::now()"),
     // monotonic times for the pool watchdog, not a date
     ("crates/service/src/app.rs", "instant::now()"),
+    // the batch pass: a monotonic timer for the group metric, and the wall-clock profiling
+    // stamp handled_at, never turned into a date (the line's dates come from uploaded_at)
+    ("crates/intake/src/batch/pass.rs", "instant::now()"),
+    ("crates/intake/src/batch/pass.rs", "timestamp::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -230,6 +234,7 @@ fn the_clock_scan_sees_the_clock() {
     assert_eq!(
         files,
         BTreeSet::from([
+            "crates/intake/src/batch/pass.rs",
             "crates/intake/src/direct.rs",
             "crates/intake/src/handler.rs",
             "crates/intake/src/http.rs",

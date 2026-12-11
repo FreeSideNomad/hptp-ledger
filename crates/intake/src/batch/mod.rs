@@ -3,6 +3,9 @@
 pub mod http;
 pub mod line;
 pub mod load;
+pub mod metrics;
+pub mod park;
+pub mod pass;
 pub mod spool;
 
 use ledger::LedgerError;

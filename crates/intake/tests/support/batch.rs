@@ -169,3 +169,188 @@ pub async fn open_account(c: &mut Client, transit: i32) -> i64 {
     .unwrap()
     .account_id
 }
+
+use intake::batch::pass::{Conn, Decider, Ended, Leased, PassSettings, Stats, run_once};
+use intake::handler::LedgerHandler;
+use transaction_rules::AccountTypeRuntime;
+
+pub fn decider_with(rt: AccountTypeRuntime, settings: PassSettings) -> Arc<Decider> {
+    let handler = Arc::new(LedgerHandler {
+        rt,
+        clock: Clock::Simulated,
+    });
+    Arc::new(Decider { handler, settings })
+}
+
+pub fn decider(group: usize) -> Arc<Decider> {
+    decider_with(
+        super::v2(),
+        PassSettings {
+            group,
+            visibility_secs: 2,
+            ..PassSettings::default()
+        },
+    )
+}
+
+/// A worker connection named `name`.
+pub async fn conn(url: &str, name: &'static str) -> Conn {
+    let c = named(url, name)(1).await.unwrap();
+    Conn::new(c, false).await.unwrap()
+}
+
+pub async fn once(c: &mut Conn, d: &Decider) -> Ended {
+    run_once(c, d, &Leased::default(), &Stats::default()).await
+}
+
+pub async fn finished(c: &Client, id: Uuid) -> bool {
+    c.query_one(
+        "SELECT state = 'finished' FROM batches WHERE batch_id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Make every hidden batch message visible now; parked messages (in the TSQ) stay hidden.
+pub async fn visible(c: &Client) {
+    c.execute(
+        "UPDATE pgmq.q_batch SET vt = clock_timestamp() WHERE vt <> 'infinity'",
+        &[],
+    )
+    .await
+    .unwrap();
+}
+
+/// Passes on one connection until the batch is finished (30 s at most).
+pub async fn drain(url: &str, d: &Decider, id: Uuid, admin: &Client) {
+    let mut c = conn(url, "batch-worker-drain").await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !finished(admin, id).await {
+        assert!(Instant::now() < deadline, "batch {id} not finished");
+        let e = once(&mut c, d).await;
+        if !e.connection_ok {
+            c = conn(url, "batch-worker-drain").await;
+        }
+        if matches!(e.end, intake::batch::pass::PassEnd::Empty) {
+            visible(admin).await;
+        }
+    }
+}
+
+/// Each partition's `failed_passes`, in partition order.
+pub async fn failed_passes(c: &Client, id: Uuid) -> Vec<i32> {
+    c.query(
+        "SELECT failed_passes FROM batch_partition WHERE batch_id = $1 ORDER BY partition",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
+}
+
+/// Each partition's `state`, in partition order.
+pub async fn partition_states(c: &Client, id: Uuid) -> Vec<String> {
+    c.query(
+        "SELECT state FROM batch_partition WHERE batch_id = $1 ORDER BY partition",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
+}
+
+/// The open TSQ entries of the batch queue: `(message, fifo_group)`.
+pub async fn parked(c: &Client) -> Vec<(Value, Option<String>)> {
+    reliable_command::tsq::list(c, &intake::db::batch_queue())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.message, i.fifo_group))
+        .collect()
+}
+
+/// `(line, status, result)` of every line, in line order.
+pub async fn results(c: &Client, id: Uuid) -> Vec<(i64, Option<String>, Option<Value>)> {
+    c.query(
+        "SELECT line, status, result FROM batch_line WHERE batch_id = $1 ORDER BY line",
+        &[&id],
+    )
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| (r.get(0), r.get(1), r.get(2)))
+    .collect()
+}
+
+/// The ledger's and the batch's state, to compare before and after a fault.
+pub async fn snapshot(c: &Client) -> Value {
+    let q = |sql: &'static str| async move {
+        c.query_one(sql, &[])
+            .await
+            .unwrap()
+            .get::<_, Option<Value>>(0)
+            .unwrap_or(Value::Null)
+    };
+    serde_json::json!({
+        "account": q("SELECT jsonb_agg(a ORDER BY id) FROM account a").await,
+        "ledger_entry": q("SELECT jsonb_agg(l ORDER BY l) FROM (SELECT to_jsonb(e) l FROM ledger_entry e) x").await,
+        "outbox": q("SELECT jsonb_agg(o.payload ORDER BY o.payload) FROM test.outbox o").await,
+        "outcome": q("SELECT jsonb_agg(o ORDER BY txn_id) FROM command_outcome o").await,
+        "lines": q("SELECT jsonb_agg(jsonb_build_array(line, status, result) ORDER BY batch_id, line) FROM batch_line").await,
+    })
+}
+
+pub async fn backend_pid(c: &Client, app_name: &str) -> i32 {
+    c.query_one(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+        &[&app_name],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+pub async fn advisory_locks(c: &Client, pid: i32) -> i64 {
+    c.query_one(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = $1",
+        &[&pid],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+/// Upload `lines` as a new batch at the simulated clock; its id.
+pub async fn uploaded(url: &str, lines: &[String]) -> Uuid {
+    let (app, _) = app(url).await;
+    let id = Uuid::now_v7();
+    let (status, _, body) = put(&app, id, file(lines)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    id
+}
+
+/// Hold `account`'s row lock from another session for `hold`, starting now.
+pub async fn hold_account(url: &str, account: i64, hold: Duration) -> tokio::task::JoinHandle<()> {
+    let mut c = ledger::db::connect(url).await.unwrap();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let tx = c.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT id FROM account WHERE id = $1 FOR UPDATE",
+            &[&account],
+        )
+        .await
+        .unwrap();
+        held_tx.send(()).unwrap();
+        tokio::time::sleep(hold).await;
+        tx.commit().await.unwrap();
+    });
+    held_rx.await.unwrap();
+    task
+}
