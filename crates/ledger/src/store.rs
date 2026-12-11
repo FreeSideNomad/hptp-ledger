@@ -82,6 +82,47 @@ pub async fn lock_account(
     }))
 }
 
+/// Read the account row without a lock, with its `product_version`, or `None` if there is no
+/// such account: the account views and dry-runs (`crate::query`, `crate::preview`), in a
+/// read-only transaction. [`lock_account`]'s columns, then `product_version`.
+pub async fn read_account(
+    c: &impl GenericClient,
+    p: &Prepared,
+    id: i64,
+) -> Result<Option<(AccountRow, i32)>, LedgerError> {
+    let row = p
+        .query_opt(
+            c,
+            "SELECT a.transit_id, t.time_zone, a.product, a.opened_on::text, a.open_day::text,
+                    a.engine_state, a.pending, a.version, a.day_end_failed::text, a.failure_announced,
+                    a.last_hash, a.failed_through::text, a.product_version
+             FROM account a JOIN transit t ON t.id = a.transit_id
+             WHERE a.id = $1",
+            &[&id],
+        )
+        .await?;
+    Ok(row.map(|r| {
+        (
+            AccountRow {
+                id,
+                transit_id: r.get(0),
+                time_zone: r.get(1),
+                product: r.get(2),
+                opened_on: date(r.get(3)),
+                open_day: date(r.get(4)),
+                engine_state: r.get(5),
+                pending: r.get(6),
+                version: r.get(7),
+                day_end_failed: r.get::<_, Option<String>>(8).map(date),
+                failure_announced: r.get(9),
+                last_hash: r.get(10),
+                failed_through: r.get::<_, Option<String>>(11).map(date),
+            },
+            r.get(12),
+        )
+    }))
+}
+
 pub async fn update_account(
     c: &impl GenericClient,
     p: &Prepared,

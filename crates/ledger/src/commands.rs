@@ -10,7 +10,9 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{Client, GenericClient};
-use transaction_rules::{AccountTypeRuntime, ExternalTransaction, PostOutcome, Transaction};
+use transaction_rules::{
+    Account, AccountTypeRuntime, ExternalTransaction, PostOutcome, Transaction,
+};
 use uuid::Uuid;
 
 /// How many days before the accepted day a command may be value-dated
@@ -73,18 +75,18 @@ pub enum Outcome {
     UnderRepair { day: Date },
 }
 
-enum Step {
+pub(crate) enum Step {
     Posted(Vec<Transaction>),
     Rejected { reason: String, rule: String },
     UnderRepair(Date),
 }
 
-struct Decision {
-    rolled: Rolled,
+pub(crate) struct Decision {
+    pub(crate) rolled: Rolled,
     /// The `day_end_failed` to publish, after the rolled days.
-    announce: Option<dayend::Announce>,
-    step: Step,
-    update: AccountUpdate,
+    pub(crate) announce: Option<dayend::Announce>,
+    pub(crate) step: Step,
+    pub(crate) update: AccountUpdate,
 }
 
 /// The command as stored with its outcome: the amount normalised, so a retry of 10.0 as 10.00
@@ -327,15 +329,36 @@ pub async fn post_with(
     Ok(outcome)
 }
 
-/// The engine work of a command, between the reads and the writes.
+/// The engine work of a command, between the reads and the writes: [`roll_phase`], then
+/// [`post_phase`].
 fn decide(
     rt: &AccountTypeRuntime,
     row: &AccountRow,
     cmd: &Posting,
     business: Date,
     value_date: Date,
-    mut history: Vec<Transaction>,
+    history: Vec<Transaction>,
 ) -> Result<Decision, LedgerError> {
+    let rolled = roll_phase(rt, row, business)?;
+    post_phase(rt, row, cmd, business, value_date, history, rolled)
+}
+
+/// A command's first phase: the account loaded and rolled to the business date.
+pub(crate) struct RollPhase {
+    /// The account, rolled; its rolled days' postings taken.
+    pub(crate) acc: Account,
+    pub(crate) rolled: Rolled,
+    /// The new open day's pending day-end, as stored.
+    pub(crate) pending: Option<serde_json::Value>,
+    pub(crate) failed: Option<Date>,
+}
+
+/// Load the account and roll it to `business`, as a command does before it posts.
+pub(crate) fn roll_phase(
+    rt: &AccountTypeRuntime,
+    row: &AccountRow,
+    business: Date,
+) -> Result<RollPhase, LedgerError> {
     let (mut acc, pending) = dayend::load(rt, row)?;
     let rolled = dayend::roll_to(
         rt,
@@ -348,12 +371,37 @@ fn decide(
         row.failure_announced,
         business,
     )?;
-    let mut pending = rolled
+    let pending = rolled
         .pending
         .clone()
         .map(|p| dayend::store_pending(rt, p))
         .transpose()?;
-    let mut failed = rolled.failed;
+    let failed = rolled.failed;
+    Ok(RollPhase {
+        acc,
+        rolled,
+        pending,
+        failed,
+    })
+}
+
+/// A command's second phase, on the rolled account: check, post or reject, the next pending
+/// day-end, the announcement and the row's update.
+pub(crate) fn post_phase(
+    rt: &AccountTypeRuntime,
+    row: &AccountRow,
+    cmd: &Posting,
+    business: Date,
+    value_date: Date,
+    mut history: Vec<Transaction>,
+    phase: RollPhase,
+) -> Result<Decision, LedgerError> {
+    let RollPhase {
+        mut acc,
+        rolled,
+        mut pending,
+        mut failed,
+    } = phase;
     let step = if let Some(day) = failed.filter(|d| *d < business) {
         Step::UnderRepair(day)
     } else if let Some(reason) = invalid(rt, row, cmd, business, value_date) {
@@ -423,6 +471,18 @@ pub fn amount_is_valid(amount: Decimal) -> bool {
     amount > Decimal::ZERO && amount.normalize().scale() <= 2 && amount < MAX_AMOUNT
 }
 
+/// The earliest value date a command decided on `business` may carry for an account opened
+/// on `opened_on`: [`invalid`]'s windows for a command with no `accepted_on` (every API
+/// command), the request window and the product's back-value window, whichever is shorter.
+/// A test proves the two agree.
+pub fn earliest_value_date(rt: &AccountTypeRuntime, opened_on: Date, business: Date) -> Date {
+    let days = REQUEST_WINDOW_DAYS.min(i64::from(rt.product().max_back_value_days));
+    let earliest = business
+        .checked_sub(jiff::Span::new().days(days))
+        .unwrap_or(business);
+    earliest.max(opened_on)
+}
+
 /// The command's rejection reason, if it breaks a rule of docs/business/deposit-account.md.
 fn invalid(
     rt: &AccountTypeRuntime,
@@ -442,4 +502,69 @@ fn invalid(
         || value_date < row.opened_on
         || days_before(business, value_date) > max_back;
     bad.then_some("invalid_value_date")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(opened_on: Date) -> AccountRow {
+        AccountRow {
+            id: 1,
+            transit_id: 1,
+            time_zone: "America/Toronto".into(),
+            product: "everyday_savings".into(),
+            opened_on,
+            open_day: opened_on,
+            engine_state: serde_json::Value::Null,
+            pending: None,
+            version: 0,
+            day_end_failed: None,
+            failure_announced: false,
+            failed_through: None,
+            last_hash: None,
+        }
+    }
+
+    /// `earliest_value_date` is `invalid`'s value-date rule for an API command (no
+    /// `accepted_on`): every date from it to the business date passes, the day before fails.
+    #[test]
+    fn the_earliest_value_date_agrees_with_the_command_check() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../products/everyday_savings.v2.json"
+        );
+        let rt = crate::product::load(std::path::Path::new(path)).unwrap();
+        let base: Date = "2027-03-01".parse().unwrap();
+        for open_offset in 0..15i64 {
+            for business_offset in 0..15i64 {
+                let opened = base
+                    .checked_add(jiff::Span::new().days(open_offset))
+                    .unwrap();
+                let business = opened
+                    .checked_add(jiff::Span::new().days(business_offset))
+                    .unwrap();
+                let r = row(opened);
+                let earliest = earliest_value_date(&rt, opened, business);
+                let cmd = |value_date| Posting {
+                    txn_id: Uuid::nil(),
+                    account_id: 1,
+                    kind: Kind::Deposit,
+                    amount: Decimal::ONE,
+                    value_date,
+                    accepted_on: None,
+                };
+                let mut d = business.checked_sub(jiff::Span::new().days(20)).unwrap();
+                while d <= business {
+                    let ok = invalid(&rt, &r, &cmd(d), business, d).is_none();
+                    assert_eq!(
+                        ok,
+                        d >= earliest,
+                        "opened {opened} business {business} value {d}"
+                    );
+                    d = d.tomorrow().unwrap();
+                }
+            }
+        }
+    }
 }
