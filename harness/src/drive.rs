@@ -464,6 +464,8 @@ struct StairSlots<'a> {
     start: Instant,
     start_ms: i64,
     seqs: &'a [u64],
+    /// The run: a stop ends the stair at once (its steps stay incomplete).
+    control: &'a Run,
 }
 
 impl StairSlots<'_> {
@@ -479,7 +481,25 @@ impl StairSlots<'_> {
             errored: Cell::new(false),
         }
     }
+
+    /// Waits for `due`: true then, false as soon as the run is stopped. A stop gives way only
+    /// here, before a send, so no answer is ever abandoned.
+    async fn reach(&self, due: Instant) -> bool {
+        loop {
+            if self.control.stopped() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= due {
+                return true;
+            }
+            tokio::time::sleep_until((now + STOP_POLL).min(due).into()).await;
+        }
+    }
 }
+
+/// How often a wait for a stair slot looks for a stop.
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// Whether a stair send that returned with `last` (the last attempt's status), `final_` or not,
 /// is an error: no final answer (the resend limit, after no answer, a `5xx` or a `429`). A final
@@ -1755,6 +1775,7 @@ impl Driver {
                         start,
                         start_ms,
                         seqs: &seqs[k],
+                        control,
                     });
                     async move {
                         if let Err(e) = self.account_commands(p, &cmds, day, flagged, slots).await {
@@ -1851,11 +1872,13 @@ impl Driver {
         for (j, c) in cmds.iter().enumerate() {
             let status = match &slots {
                 Some(s) => {
-                    SLOT.scope(
-                        s.slot(j, prev_answered_ms),
-                        self.command(p, id, day, c, &answered),
-                    )
-                    .await?
+                    let slot = s.slot(j, prev_answered_ms);
+                    // a stop ends the stair: the rest of the account's commands are never sent
+                    if !s.reach(slot.due).await {
+                        break;
+                    }
+                    SLOT.scope(slot, self.command(p, id, day, c, &answered))
+                        .await?
                 }
                 None => self.command(p, id, day, c, &answered).await?,
             };
@@ -2524,11 +2547,13 @@ mod tests {
             history_c: 4,
         };
         let start = Instant::now();
+        let run = Run::new();
         let slots = StairSlots {
             plan: &plan,
             start,
             start_ms: 1_000_000,
             seqs: &[0, 2_001],
+            control: &run,
         };
         let a = slots.slot(0, None);
         assert_eq!((a.due, a.due_ms), (start, 1_000_000));
@@ -3080,6 +3105,35 @@ c = 1
             let step = &m.staircase(now_ms()).unwrap().steps[0];
             assert_eq!(step.order_late_share, Some(0.5));
             assert_eq!(step.driver_late_share, Some(0.5));
+        }
+
+        #[tokio::test]
+        async fn a_stop_ends_a_wait_for_a_stair_slot_at_once() {
+            let (run, plan, seqs) = (Run::new(), one_step(), [0u64]);
+            let slots = StairSlots {
+                plan: &plan,
+                start: Instant::now(),
+                start_ms: now_ms(),
+                seqs: &seqs,
+                control: &run,
+            };
+            // a slot that has come is reached
+            assert!(
+                slots
+                    .reach(Instant::now() + Duration::from_millis(20))
+                    .await
+            );
+            // a far slot gives way to a stop, well before it comes
+            let t = Instant::now();
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                run.stop();
+            };
+            let (reached, ()) = tokio::join!(slots.reach(t + Duration::from_secs(60)), stop);
+            assert!(!reached);
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+            // once stopped, even a slot that has come is not sent
+            assert!(!slots.reach(Instant::now()).await);
         }
 
         #[tokio::test]
