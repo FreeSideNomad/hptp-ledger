@@ -1,11 +1,16 @@
 import { DASH, fmt, fmtMs, fmtRate, fmtSeconds } from "../live/format";
 import { MAX_SELECTED } from "../../store/history";
 import { useHistory } from "../../store/history";
-import { fastestProbe, hasCompareFields, probeUs, selColor, slowMachines } from "./groups";
-import { workerShape } from "../../api/types";
+import { fastestProbe, hasCompareFields, probeUs, selColor, slowMachines, stepZeroProbe, volumeGroup, volumeLabel } from "./groups";
+import { workerShape, type RunListItem } from "../../api/types";
 
-/** One row per run of GET /runs, joined with the cached results; runs without the ask 3 fields show dashes. */
-export function RunTable() {
+/** The section of runs from before plan 13 (no staircase). */
+export const STEADY = "steady (before plan 13)";
+
+/** One row per run of GET /runs, joined with the cached results, in sections by data volume
+ *  (accounts and history per account; runs before plan 13 last); runs without the ask 3 fields show dashes.
+ *  `slow`: the staircase runs whose first step's CPU probe marks a slower machine. */
+export function RunTable({ slow: slowStep0 = new Set<string>() }: { slow?: Set<string> }) {
   const runs = useHistory((s) => s.runs);
   const results = useHistory((s) => s.results);
   const selected = useHistory((s) => s.selected);
@@ -15,16 +20,28 @@ export function RunTable() {
   const shownResults = Object.fromEntries(shown.map((r) => [r.run_id, results[r.run_id]]));
   const fastest = fastestProbe(shownResults);
   const slow = slowMachines(shownResults);
+  // sections: each data volume of the staircase runs, in order of first appearance; the rest last
+  const sections = new Map<string, { label: string; runs: RunListItem[] }>();
+  for (const r of shown) {
+    const res = results[r.run_id];
+    const key = res?.staircase ? volumeGroup(res) : STEADY;
+    const label = res?.staircase ? volumeLabel(res) : STEADY;
+    if (!sections.has(key)) sections.set(key, { label, runs: [] });
+    sections.get(key)!.runs.push(r);
+  }
+  const ordered = [...sections.entries()].sort(([a], [b]) => (a === STEADY ? 1 : 0) - (b === STEADY ? 1 : 0));
 
   return (
     <section className="card table-card" aria-label="Runs">
       <table>
         <thead><tr>
           <th className="l">sel</th><th className="l">run</th><th>profile</th><th>W</th><th>containers</th><th>accounts</th><th>k</th>
-          <th>ledger rows (end)</th><th>median /s</th><th>p5 /s</th><th>p99 accept</th><th>p99 publish</th><th>roll</th><th>CPU probe</th><th>metrics</th><th>result</th>
+          <th>ledger rows (end)</th><th>median /s</th><th>p5 /s</th><th>p99 accept</th><th>p99 publish</th><th>roll</th><th>CPU probe</th><th>max /s</th><th>knee</th><th>step-0 CPU</th><th>metrics</th><th>result</th>
         </tr></thead>
-        <tbody>
-          {shown.map((r) => {
+        {ordered.map(([key, sec]) => (
+        <tbody key={key} aria-label={sec.label}>
+          <tr className="section"><th colSpan={19} className="l">{sec.label}</th></tr>
+          {sec.runs.map((r) => {
             const res = results[r.run_id];
             const ok = hasCompareFields(res) ? res : null;
             const si = selected.indexOf(r.run_id);
@@ -49,12 +66,16 @@ export function RunTable() {
                 <td>{ok ? fmtMs(ok.headline.publish_p99_ms) : DASH}</td>
                 <td>{ok ? fmtSeconds(ok.headline.ordinary_roll_s) : DASH}</td>
                 <ProbeCell us={probeUs(res)} fastest={fastest} slow={slow.has(r.run_id)} />
+                <td className="hi">{res?.staircase ? fmtRate(res.staircase.max_sustained_per_s) : DASH}</td>
+                <td>{res?.staircase?.knee ? `${fmt(res.staircase.steps[res.staircase.knee.step]?.offered_per_s)}/s ${res.staircase.knee.reason}` : DASH}</td>
+                <td>{stepZeroProbe(res) === null ? DASH : <>{fmt(stepZeroProbe(res))} µs{slowStep0.has(r.run_id) ? <> <span className="res-failed">slow</span></> : null}</>}</td>
                 <td>{ok ? (ok.metrics.on ? "on" : "off") : DASH}</td>
-                <td><a href={`?run=${encodeURIComponent(r.run_id)}`} className={`res-${r.state}`}>{r.state}</a></td>
+                <td><a href={`?run=${encodeURIComponent(r.run_id)}`} className={`res-${r.state}`}>{r.state}</a>{res?.staircase && r.state !== "passed" ? <span className="hint"> not passed: not charted</span> : null}</td>
               </tr>
             );
           })}
         </tbody>
+        ))}
       </table>
     </section>
   );

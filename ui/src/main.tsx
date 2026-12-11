@@ -10,7 +10,7 @@ import { LiveRun } from "./ui/live/LiveRun";
 import { startLiveWiring } from "./ui/live/wiring";
 import { RunPicker } from "./ui/picker/RunPicker";
 import { runStore } from "./store/run";
-import { History } from "./ui/history/History";
+import { Compare } from "./ui/history/History";
 import { ProfileScreen } from "./ui/profile/ProfileScreen";
 
 type Screen = "live" | "history" | "profile";
@@ -22,8 +22,8 @@ function App() {
   );
   return (
     <div className="app">
-      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "History")}{nav("profile", "Profile")}</nav>
-      {screen === "live" ? <LiveRun panel={<RunPicker />} /> : screen === "history" ? <History /> : <ProfileScreen />}
+      <nav className="topnav" aria-label="Screens">{nav("live", "Live")}{nav("history", "Compare")}{nav("profile", "Profile")}</nav>
+      {screen === "live" ? <LiveRun panel={<RunPicker />} /> : screen === "history" ? <Compare /> : <ProfileScreen />}
     </div>
   );
 }

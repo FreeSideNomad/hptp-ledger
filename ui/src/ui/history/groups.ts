@@ -1,4 +1,4 @@
-import { shapeText, workerShape, type ProfileReport, type Results, type Series } from "../../api/types";
+import { shapeText, stairOf, workerShape, type ProfileReport, type Results, type Series } from "../../api/types";
 import { fmt, fmtMs } from "../live/format";
 
 export type Axis = "workers" | "volume";
@@ -143,3 +143,68 @@ export function groupLabel(run: Comparable, axis: Axis): string {
 }
 /** Colour of a dot that is in no selection: its group's. */
 export const GROUP_COLORS = ["#6f78c8", "#c88f6f", "#6fc8a2", "#c86fb0", "#a2c86f"] as const;
+
+// ---- plan 13: staircase runs compared by capacity ----
+
+/**
+ * The key two staircase runs share when they may be joined by a line: comparableKey's rules with
+ * the stair plan (start, step, step secs, warm-up, history concurrency) in place of the shape,
+ * the accounts and commands per day (those are what the capacity charts plot against).
+ */
+export function stairKey(run: Comparable): string {
+  const p = run.params;
+  const st = stairOf(p.shape);
+  const plan = st ? [st.start, st.step, st.step_secs, st.warmup_secs, st.history_c].join("/") : JSON.stringify(p.shape);
+  return [p.profile, plan, p.workers, workerShape(p).containers, run.metrics.on, ...switches(run), image(run)].join("|");
+}
+/** A staircase run's plan in words, for a legend: "stair 500+500 · 30 s". */
+export function stairLabel(run: Comparable): string {
+  const st = stairOf(run.params.shape);
+  return st ? `${run.params.profile} · stair ${fmt(st.start)}+${fmt(st.step)} · ${st.step_secs} s` : run.params.profile;
+}
+
+/** The data volume a run had: its accounts and the history commands per account before the stair. */
+export const volumeGroup = (r: Comparable): string => `${r.params.accounts}|${r.params.history_commands_per_account ?? 0}`;
+export const volumeLabel = (r: Comparable): string => `${fmt(r.params.accounts)} acc · history ${fmt(r.params.history_commands_per_account ?? 0)}/acc`;
+
+export type CapacityKey = "max_sustained" | "p99_at_max" | "p50_first";
+export const CAPACITY: ReadonlyArray<{ key: CapacityKey; label: string; format: (n: number) => string }> = [
+  { key: "max_sustained", label: "max sustained decided/s", format: (n) => `${fmt(n)}/s` },
+  { key: "p99_at_max", label: "p99 at max sustained (ms)", format: fmtMs },
+  { key: "p50_first", label: "p50 at the first step (ms)", format: fmtMs },
+];
+/**
+ * A staircase run's capacity figure, or null:
+ * - max_sustained: the highest offered rate sustained;
+ * - p99_at_max: the p99 of the step before the knee, the last step's when there is no knee, null when the knee is the first step;
+ * - p50_first: the first step's p50.
+ */
+export function capacityMetric(r: Results | undefined, key: CapacityKey): number | null {
+  const st = r?.staircase;
+  if (!st || st.steps.length === 0) return null;
+  const lat = (i: number, k: "p50" | "p99") => { const s = st.steps[i]; return s && s.latency_ms.count > 0 ? s.latency_ms[k] : null; };
+  if (key === "max_sustained") return st.max_sustained_per_s;
+  if (key === "p50_first") return lat(0, "p50");
+  if (!st.knee) return lat(st.steps.length - 1, "p99");
+  return st.knee.step === 0 ? null : lat(st.knee.step - 1, "p99");
+}
+
+/** The CPU probe of a staircase run's first step, µs, or null. */
+export const stepZeroProbe = (r: Results | undefined): number | null => r?.staircase?.steps[0]?.cpu_probe_p50_us ?? null;
+
+/** The staircase runs whose first step's CPU probe is more than SLOW_MACHINE_RATIO times the
+ *  fastest among the staircase runs with the same start rate (the same load on the probe). */
+export function slowStair(results: Record<string, Results | undefined>): Set<string> {
+  const byStart = new Map<number, Array<[string, number]>>();
+  for (const [id, r] of Object.entries(results)) {
+    const us = stepZeroProbe(r), start = r?.staircase?.plan.start;
+    if (us === null || start === undefined) continue;
+    byStart.set(start, [...(byStart.get(start) ?? []), [id, us]]);
+  }
+  const slow = new Set<string>();
+  for (const runs of byStart.values()) {
+    const min = Math.min(...runs.map(([, us]) => us));
+    for (const [id, us] of runs) if (us > min * SLOW_MACHINE_RATIO) slow.add(id);
+  }
+  return slow;
+}

@@ -25,7 +25,7 @@ mock.module("uplot", () => ({
 const { Diagram } = await import("../src/ui/live/Diagram");
 const { Kpis } = await import("../src/ui/live/Kpis");
 const { Findings } = await import("../src/ui/live/Findings");
-const { History } = await import("../src/ui/history/History");
+const { Compare } = await import("../src/ui/history/History");
 const { StartForm } = await import("../src/ui/control/ControlPanel");
 
 /** The profiling queries (stages, consume) postdate the recording: the UI sends them, the recording lacks them. */
@@ -238,17 +238,19 @@ for (const dir of recordings) describe(`recording ${dir}: replayed through the U
     expect(within(d.getByRole("region", { name: "KPI decided/s" })).queryByText("—")).toBeNull();
   });
 
-  test("the history screen lists every recorded run and charts the ones with comparison fields", async () => {
+  test("the compare screen lists every recorded run under steady, and its capacity charts wait for staircase runs", async () => {
     const h = createHistoryStore({ runs: () => harness.runs(), results: (id) => harness.results(id) });
     await h.getState().loadRuns();
     const runs = h.getState().runs;
     for (const r of runs) if (t.isEnded(r.state)) await h.getState().loadResults(r.run_id);
     expect(Object.keys(h.getState().results).length).toBe(runs.filter((r) => t.isEnded(r.state)).length);
     historyStore.setState({ runs, results: h.getState().results, selected: [], metric: "published_per_s_median", filters: {} });
-    const d = render(<History />);
+    const d = render(<Compare />);
     for (const r of runs) expect(d.getAllByText(r.run_id).length).toBeGreaterThan(0);
-    // the workers-4 run and the workers-2 runs sit on one comparable line
-    expect(d.getAllByRole("button", { name: new RegExp(`^${ended("passed").run_id}`) }).length).toBeGreaterThan(0);
+    // the recording is from before plan 13: no staircase run, so nothing for the capacity charts
+    expect(d.getAllByText("no staircase runs yet").length).toBe(2);
+    const steady = d.container.querySelector('tbody[aria-label="steady (before plan 13)"]')!;
+    expect(steady.querySelectorAll("tr").length).toBe(runs.length + 1);
   });
 
   test("the start form offers the recorded profiles and shows the stack state", async () => {
