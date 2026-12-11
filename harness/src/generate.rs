@@ -301,6 +301,18 @@ impl Generator {
         self.reserved.contains(&account)
     }
 
+    /// A staircase's eligible accounts: open on or before its stair day, and not reserved
+    /// (0 for any other load). The stair's draws are spread over them.
+    pub fn stair_eligible(&self) -> u32 {
+        let Some(stair) = self.profile.stair_day() else {
+            return 0;
+        };
+        self.plans
+            .iter()
+            .filter(|a| a.open_day <= stair && !self.reserved.contains(&a.number))
+            .count() as u32
+    }
+
     /// The account's random commands on `day`, in the order they are sent: none before its
     /// opening, on a day without commands, or for a reserved account.
     pub fn day(&self, account: u32, day: Date) -> Vec<Planned> {

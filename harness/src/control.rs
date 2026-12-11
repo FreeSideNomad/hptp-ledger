@@ -25,11 +25,14 @@ use serde_json::{Value, json};
 use crate::drive::Driver;
 use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
 use crate::observe::Observer;
-use crate::profile::{Load, Profile, Profiling, StackKind, Thresholds, Window, check_api};
+use crate::profile::{
+    FaultSet, Load, Profile, Profiling, StackKind, Thresholds, Window, check_api,
+};
 use crate::profiling::{self, Profiler};
 use crate::stack::Stack;
 use crate::stack::deployed::Deployed;
 use crate::stack::local::{self, Local};
+use crate::stair::{MAX_DAY_COMMANDS, StairPlan};
 use crate::verify::{Check, Finding};
 
 /// Where a run is (`Status.state`). The last three are ended.
@@ -93,13 +96,15 @@ pub struct Status {
     pub criteria: Criteria,
 }
 
-/// The load shape (`params.shape`, and the `shape` override): `{"closed": {"c": 32}}` or
-/// `{"open": {"rate": 500.0}}`.
+/// The load shape (`params.shape`, and the `shape` override): `{"closed": {"c": 32}}`,
+/// `{"open": {"rate": 500.0}}` or `{"staircase": {"start", "step", "steps", "step_secs",
+/// "warmup_secs", "history_c"}}` (plan 13; `max` is TOML only).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Shape {
     Closed { c: u32 },
     Open { rate: f64 },
+    Staircase(StairPlan),
 }
 
 impl From<Load> for Shape {
@@ -107,6 +112,7 @@ impl From<Load> for Shape {
         match l {
             Load::Closed { c } => Shape::Closed { c },
             Load::Open { rate } => Shape::Open { rate },
+            Load::Staircase(p) => Shape::Staircase(p),
         }
     }
 }
@@ -116,6 +122,7 @@ impl From<Shape> for Load {
         match s {
             Shape::Closed { c } => Load::Closed { c },
             Shape::Open { rate } => Load::Open { rate },
+            Shape::Staircase(p) => Load::Staircase(p),
         }
     }
 }
@@ -132,6 +139,10 @@ pub struct Overrides {
     pub accounts: Option<u32>,
     pub commands_per_day: Option<u32>,
     pub shape: Option<Shape>,
+    /// The history days' commands per account, 0–10,000 (plan 13): a staircase only, spread
+    /// over its history days (`commands_per_day = ceil(H / history_days)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_per_account: Option<u32>,
     /// The api's replicas, 1–8 (profiling spec; the deployed stack only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_replicas: Option<u32>,
@@ -203,6 +214,18 @@ impl Overrides {
         range("worker_containers", self.worker_containers, 1, 8)?;
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
+        // the shape it needs, and its history days: the start checks ([`staircase_checks`])
+        range(
+            "history_per_account",
+            self.history_per_account,
+            0,
+            MAX_HISTORY_PER_ACCOUNT,
+        )?;
+        if let (Some(c), Some(h)) = (self.commands_per_day, self.history_per_account) {
+            return Err(format!(
+                "commands_per_day {c} and history_per_account {h}: give one of them"
+            ));
+        }
         let (replicas, connections) = (
             self.api_replicas.unwrap_or(1),
             self.api_db_connections.unwrap_or(1),
@@ -227,6 +250,7 @@ impl Overrides {
             Some(Shape::Open { rate }) if !(rate.is_finite() && rate > 0.0) => {
                 Err(format!("shape open: rate {rate} must be above 0"))
             }
+            Some(Shape::Staircase(p)) => p.validate(),
             _ => Ok(()),
         }
     }
@@ -260,6 +284,15 @@ impl Overrides {
         if let Some(s) = self.shape {
             profile.load = s.into();
         }
+        if let Some(h) = self.history_per_account {
+            // with no history day the start checks refuse H > 0 ([`staircase_checks`])
+            let days = profile.history_days();
+            profile.commands_per_day = match (h, days) {
+                (0, _) => 0,
+                (_, 0) => profile.commands_per_day,
+                (h, d) => h.div_ceil(d),
+            };
+        }
         if let Some(n) = self.api_replicas {
             profile.api_replicas = n;
         }
@@ -285,6 +318,13 @@ impl Overrides {
             accounts: profile.accounts,
             commands_per_day: profile.commands_per_day,
             shape: profile.load.into(),
+            history_days: profile.history_days(),
+            history_commands_per_account: profile.commands_per_day as u64
+                * profile.history_days() as u64,
+            stair_draws: match profile.load {
+                Load::Staircase(p) => Some(p.total()),
+                _ => None,
+            },
             api_replicas: profile.api_replicas,
             api_db_connections: profile.api_db_connections,
             prepared_statements: profile.prepared_statements,
@@ -380,6 +420,63 @@ pub fn check_total(
     Ok(())
 }
 
+/// The most history commands per account (`history_per_account`), and the most stair draws per
+/// eligible account.
+pub const MAX_HISTORY_PER_ACCOUNT: u32 = 10_000;
+pub const MAX_STAIR_DRAWS_PER_ACCOUNT: u64 = 10_000;
+
+/// A run's staircase rules that need the effective profile (`profile`: overrides applied) and
+/// its accounts (plan 13 spec, "Shape and validation"; data-volume variables), or why not:
+/// - `history_per_account` (`history`) only with a staircase, and above 0 only when there is a
+///   history day;
+/// - the plan valid and faults none ([`Profile::check_staircase`]);
+/// - at most [`MAX_STAIR_DRAWS_PER_ACCOUNT`] stair draws per eligible account (open on or
+///   before the stair day, not reserved);
+/// - each history day at most [`MAX_DAY_COMMANDS`] commands (accounts × `commands_per_day`).
+///
+/// Builds the generator for the eligible accounts: CPU work, run it off the runtime's threads.
+pub fn staircase_checks(profile: &Profile, history: Option<u32>) -> Result<(), String> {
+    let Load::Staircase(plan) = profile.load else {
+        return match history {
+            Some(h) => Err(format!(
+                "history_per_account {h}: only with a staircase shape"
+            )),
+            None => Ok(()),
+        };
+    };
+    if let Some(h) = history
+        && h > 0
+        && profile.history_days() == 0
+    {
+        return Err(format!(
+            "history_per_account {h}: the profile has no history day before its stair day"
+        ));
+    }
+    profile.check_staircase()?;
+    let day = profile.accounts as u64 * profile.commands_per_day as u64;
+    if profile.history_days() > 0 && day > MAX_DAY_COMMANDS {
+        return Err(format!(
+            "a history day of {} accounts × {} commands = {day} commands, more than \
+             {MAX_DAY_COMMANDS} in a day",
+            profile.accounts, profile.commands_per_day
+        ));
+    }
+    let g = crate::generate::Generator::new(profile);
+    let eligible = g.stair_eligible() as u64;
+    let total = plan.total();
+    if eligible == 0 {
+        return Err("staircase: no account is open on the stair day".into());
+    }
+    let per = total.div_ceil(eligible);
+    if per > MAX_STAIR_DRAWS_PER_ACCOUNT {
+        return Err(format!(
+            "staircase: {total} draws over {eligible} accounts is {per} an account, more than \
+             {MAX_STAIR_DRAWS_PER_ACCOUNT} (more accounts, or a smaller stair)"
+        ));
+    }
+    Ok(())
+}
+
 /// A run's workers: `workers` per container, in `containers` worker containers (plan 11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerShape {
@@ -409,6 +506,16 @@ pub struct Params {
     pub accounts: u32,
     pub commands_per_day: u32,
     pub shape: Shape,
+    /// A staircase's history days (the command days before its stair day); 0 otherwise.
+    #[serde(default)]
+    pub history_days: u32,
+    /// The history's commands per account actually driven: `commands_per_day` ×
+    /// `history_days`.
+    #[serde(default)]
+    pub history_commands_per_account: u64,
+    /// A staircase's draws on its stair day ([`StairPlan::total`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stair_draws: Option<u64>,
     /// The api's replicas (profiling spec).
     #[serde(default = "one")]
     pub api_replicas: u32,
@@ -895,6 +1002,14 @@ pub struct ProfileInfo {
     pub accounts: u32,
     pub first_day: Date,
     pub last_day: Date,
+    /// The profile's load shape (plan 13).
+    pub load: Shape,
+    pub commands_per_day: u32,
+    /// `"none"` when the profile injects no fault, otherwise `"some"` (a staircase needs none).
+    pub faults: String,
+    /// The history days the profile has under a staircase shape: its command days but the
+    /// last.
+    pub history_days: u32,
 }
 
 /// `GET /runs`' entries.
@@ -1003,6 +1118,15 @@ impl RunControl {
                         accounts: p.accounts,
                         first_day: p.first_day,
                         last_day: p.last_day,
+                        load: p.load.into(),
+                        commands_per_day: p.commands_per_day,
+                        faults: if p.faults == FaultSet::none() {
+                            "none"
+                        } else {
+                            "some"
+                        }
+                        .into(),
+                        history_days: p.history_days_if_staircase(),
                     },
                     p,
                 )),
@@ -1070,6 +1194,16 @@ impl RunControl {
         {
             let (_, p) = overrides.apply(profile.clone(), seed, backend.default_shape());
             check_total(p.worker_shape(), p.api_replicas, p.api_db_connections)
+                .map_err(ControlError::BadOverride)?;
+        }
+        {
+            // the staircase's rules on the effective profile (building the generator is CPU
+            // work: off the runtime's threads)
+            let (p, _) = overrides.apply(profile.clone(), seed, backend.default_shape());
+            let history = overrides.history_per_account;
+            tokio::task::spawn_blocking(move || staircase_checks(&p, history))
+                .await
+                .map_err(|e| ControlError::Internal(e.to_string()))?
                 .map_err(ControlError::BadOverride)?;
         }
         let containers = overrides.worker_containers.filter(|n| *n != 1);
@@ -2267,6 +2401,202 @@ mod tests {
             (3, 16, true)
         );
         assert_eq!(params.profiling, want);
+    }
+
+    fn staircase() -> Profile {
+        Profile::load(crate::stack::profiles_dir().join("staircase.toml")).unwrap()
+    }
+
+    /// `staircase.toml` with two history days (2027-01-01 and 01-02) before the stair day
+    /// (01-03), and a last day that only rolls.
+    fn two_history_days() -> Profile {
+        let t = std::fs::read_to_string(crate::stack::profiles_dir().join("staircase.toml"))
+            .unwrap()
+            .replacen("to = \"2027-01-02\"", "to = \"2027-01-03\"", 1)
+            .replacen("last_day = \"2027-01-03\"", "last_day = \"2027-01-04\"", 1);
+        let p = Profile::parse(&t).unwrap();
+        assert_eq!(p.history_days(), 2);
+        p
+    }
+
+    fn plan(start: f64, step: f64, steps: u32) -> StairPlan {
+        StairPlan {
+            start,
+            step,
+            steps,
+            step_secs: 30,
+            warmup_secs: 10,
+            history_c: 256,
+        }
+    }
+
+    #[test]
+    fn the_staircase_shape_round_trips_as_json() {
+        let s = Shape::Staircase(plan(500.0, 500.0, 8));
+        let v = serde_json::to_value(s).unwrap();
+        assert_eq!(v["staircase"]["steps"], 8);
+        assert_eq!(v["staircase"]["history_c"], 256);
+        assert_eq!(serde_json::from_value::<Shape>(v).unwrap(), s);
+        // history_c and warmup_secs default; max is TOML only
+        let given: Shape = serde_json::from_value(json!({"staircase": {
+            "start": 100.0, "step": 50.0, "steps": 3, "step_secs": 20}}))
+        .unwrap();
+        let Shape::Staircase(p) = given else {
+            panic!("{given:?}")
+        };
+        assert_eq!((p.warmup_secs, p.history_c), (0, 256));
+        assert!(
+            serde_json::from_value::<Shape>(json!({"staircase": {
+                "start": 100.0, "step": 50.0, "max": 300.0, "step_secs": 20}}))
+            .is_err()
+        );
+        assert_eq!(Load::from(s), Load::Staircase(plan(500.0, 500.0, 8)));
+        assert_eq!(Shape::from(Load::from(s)), s);
+        // a broken plan is a bad override
+        let bad = Overrides {
+            shape: Some(Shape::Staircase(plan(500.0, 500.0, 51))),
+            ..Overrides::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn history_per_account_sets_the_history_days_commands() {
+        let o = Overrides {
+            history_per_account: Some(50),
+            ..Overrides::default()
+        };
+        assert!(o.validate().is_ok());
+        let (p, params) = o.apply(staircase(), None, SHAPE);
+        assert_eq!(p.commands_per_day, 50);
+        assert_eq!(params.commands_per_day, 50);
+        assert_eq!(params.history_days, 1);
+        assert_eq!(params.history_commands_per_account, 50);
+        assert_eq!(params.stair_draws, Some(545_000));
+        assert!(staircase_checks(&p, o.history_per_account).is_ok());
+        // two history days: 25 a day
+        let (p, params) = o.apply(two_history_days(), None, SHAPE);
+        assert_eq!(p.commands_per_day, 25);
+        assert_eq!(params.history_days, 2);
+        assert_eq!(params.history_commands_per_account, 50);
+        // ceil: 51 over 2 days is 26 a day, 52 driven
+        let o51 = Overrides {
+            history_per_account: Some(51),
+            ..Overrides::default()
+        };
+        let (p, params) = o51.apply(two_history_days(), None, SHAPE);
+        assert_eq!(p.commands_per_day, 26);
+        assert_eq!(params.history_commands_per_account, 52);
+        // 0: no history commands
+        let o0 = Overrides {
+            history_per_account: Some(0),
+            ..Overrides::default()
+        };
+        let (p, params) = o0.apply(two_history_days(), None, SHAPE);
+        assert_eq!(p.commands_per_day, 0);
+        assert_eq!(params.history_commands_per_account, 0);
+        // the params of a closed run: no stair, its history fields 0 and stair_draws left out
+        let (_, params) = Overrides::default().apply(
+            Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap(),
+            None,
+            SHAPE,
+        );
+        assert_eq!(
+            (params.history_days, params.history_commands_per_account),
+            (0, 0)
+        );
+        let v = serde_json::to_value(&params).unwrap();
+        assert!(v.get("stair_draws").is_none(), "{v}");
+        // read back without the new fields (an older results.json)
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("history_days");
+        old.as_object_mut()
+            .unwrap()
+            .remove("history_commands_per_account");
+        assert_eq!(serde_json::from_value::<Params>(old).unwrap(), params);
+        // out of range
+        let big = Overrides {
+            history_per_account: Some(10_001),
+            ..Overrides::default()
+        };
+        assert!(big.validate().is_err());
+    }
+
+    #[test]
+    fn the_staircase_start_checks_refuse_what_cannot_run() {
+        let bad = |profile: Profile, o: Overrides| {
+            let (p, _) = o.apply(profile, None, SHAPE);
+            staircase_checks(&p, o.history_per_account).unwrap_err()
+        };
+        // history_per_account needs a staircase
+        let e = bad(
+            Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap(),
+            Overrides {
+                history_per_account: Some(10),
+                ..Overrides::default()
+            },
+        );
+        assert!(e.contains("history_per_account"), "{e}");
+        // ... and a history day when it is above 0
+        let no_history = Profile::parse(
+            &std::fs::read_to_string(crate::stack::profiles_dir().join("staircase.toml"))
+                .unwrap()
+                .replacen("from = \"2027-01-01\"", "from = \"2027-01-02\"", 1),
+        )
+        .unwrap();
+        assert_eq!(no_history.history_days(), 0);
+        let e = bad(
+            no_history.clone(),
+            Overrides {
+                history_per_account: Some(10),
+                ..Overrides::default()
+            },
+        );
+        assert!(e.contains("history day"), "{e}");
+        let (p, _) = Overrides {
+            history_per_account: Some(0),
+            ..Overrides::default()
+        }
+        .apply(no_history, None, SHAPE);
+        assert!(staircase_checks(&p, Some(0)).is_ok());
+        // a staircase on a profile with faults
+        let e = bad(
+            Profile::load(crate::stack::profiles_dir().join("ci.toml")).unwrap(),
+            Overrides {
+                shape: Some(Shape::Staircase(plan(100.0, 100.0, 2))),
+                ..Overrides::default()
+            },
+        );
+        assert!(e.contains("faults"), "{e}");
+        // 545,000 draws over 10 accounts: far above 10,000 an account
+        let e = bad(
+            staircase(),
+            Overrides {
+                accounts: Some(10),
+                ..Overrides::default()
+            },
+        );
+        assert!(e.contains("10000") || e.contains("10,000"), "{e}");
+        // a history day of 100,000 accounts × 50 = 5,000,000 commands
+        let e = bad(
+            staircase(),
+            Overrides {
+                accounts: Some(100_000),
+                history_per_account: Some(50),
+                ..Overrides::default()
+            },
+        );
+        assert!(e.contains("3000000") || e.contains("3,000,000"), "{e}");
+        // the profile as it is passes
+        assert!(staircase_checks(&staircase(), None).is_ok());
+        // a closed profile has nothing to check
+        assert!(
+            staircase_checks(
+                &Profile::load(crate::stack::profiles_dir().join("ci.toml")).unwrap(),
+                None
+            )
+            .is_ok()
+        );
     }
 
     fn finding(check: Check, expected: bool) -> Finding {

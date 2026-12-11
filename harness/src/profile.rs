@@ -22,6 +22,8 @@
 //! zone = "America/Toronto"
 //! [load]                              # optional
 //! kind = "closed"                     # c = 32   |   kind = "open", rate = 500.0
+//!                                     #   |   kind = "staircase", start, step, steps (or max),
+//!                                     #       step_secs, warmup_secs, history_c (plan 13)
 //! [thresholds]                        # optional; none set in any profile yet
 //! [profiling]                         # optional; every field has a default (Profiling)
 //! enabled = false                     # the extras: auto_explain, track_planning, the waits
@@ -40,6 +42,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
+use crate::stair::{DEFAULT_HISTORY_C, StairPlan};
+
 /// The offset limit, in seconds: every transit's offset stays within UTC-11 and UTC+11 at every
 /// instant of the run, so 12:00 UTC is the same date in every transit (spec, "Transits").
 const MAX_OFFSET_SECS: i32 = 11 * 3600;
@@ -51,13 +55,80 @@ pub enum StackKind {
     Deployed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", try_from = "RawLoad")]
 pub enum Load {
     /// `c` accounts in flight at once.
     Closed { c: u32 },
     /// A target rate in commands per second.
     Open { rate: f64 },
+    /// A staircase of offered rates on the stair day (plan 13); closed loop at `history_c`
+    /// outside it.
+    Staircase(StairPlan),
+}
+
+/// `[load]` as written: a staircase may give `max` instead of `steps`.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum RawLoad {
+    Closed { c: u32 },
+    Open { rate: f64 },
+    Staircase(RawStair),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStair {
+    start: f64,
+    step: f64,
+    steps: Option<u32>,
+    /// The top rate: `steps = floor((max − start) / step) + 1`.
+    max: Option<f64>,
+    step_secs: u32,
+    #[serde(default)]
+    warmup_secs: u32,
+    #[serde(default = "default_history_c")]
+    history_c: u32,
+}
+
+fn default_history_c() -> u32 {
+    DEFAULT_HISTORY_C
+}
+
+impl TryFrom<RawLoad> for Load {
+    type Error = String;
+
+    fn try_from(raw: RawLoad) -> Result<Load, String> {
+        Ok(match raw {
+            RawLoad::Closed { c } => Load::Closed { c },
+            RawLoad::Open { rate } => Load::Open { rate },
+            RawLoad::Staircase(r) => {
+                let steps = match (r.steps, r.max) {
+                    (Some(n), None) => n,
+                    (None, Some(max)) => {
+                        let n = (max - r.start) / r.step;
+                        if !(n.is_finite() && n >= 0.0 && r.step > 0.0) {
+                            return Err(format!(
+                                "staircase max {max} must be at least start {} (step {} above 0)",
+                                r.start, r.step
+                            ));
+                        }
+                        // a hair over, so 4000 from 500 by 500 is 8 steps whatever the rounding
+                        (n + 1e-9).floor() as u32 + 1
+                    }
+                    _ => return Err("staircase: give steps or max, one of them".into()),
+                };
+                Load::Staircase(StairPlan {
+                    start: r.start,
+                    step: r.step,
+                    steps,
+                    step_secs: r.step_secs,
+                    warmup_secs: r.warmup_secs,
+                    history_c: r.history_c,
+                })
+            }
+        })
+    }
 }
 
 impl Default for Load {
@@ -484,6 +555,7 @@ impl Profile {
         }
         check_api(self.api_replicas, self.api_db_connections).map_err(ProfileError::Invalid)?;
         self.profiling.validate().map_err(ProfileError::Invalid)?;
+        self.check_staircase().map_err(ProfileError::Invalid)?;
         self.check_zones()
     }
 
@@ -514,6 +586,66 @@ impl Profile {
             }
         }
         Ok(())
+    }
+
+    /// A staircase's own rules (plan 13 spec, "Shape and validation"): its plan's ranges and
+    /// limits, and no faults (a kill on the stair day would be measured as capacity). The rules
+    /// that need the accounts are the run's start checks
+    /// ([`crate::control::staircase_checks`]).
+    pub fn check_staircase(&self) -> Result<(), String> {
+        let Load::Staircase(plan) = &self.load else {
+            return Ok(());
+        };
+        plan.validate()?;
+        if self.faults != FaultSet::none() {
+            return Err("a staircase runs with faults \"none\" only".into());
+        }
+        Ok(())
+    }
+
+    /// The days that carry generated commands, in order.
+    pub fn command_days(&self) -> impl Iterator<Item = Date> + '_ {
+        let mut d = Some(self.first_day);
+        std::iter::from_fn(move || {
+            let cur = d.filter(|c| *c <= self.last_day)?;
+            d = cur.checked_add(1.day()).ok();
+            Some(cur)
+        })
+        .filter(|d| self.has_commands(*d))
+    }
+
+    /// A staircase's stair day: the last day that carries commands. `None` for any other load
+    /// (or a staircase with no command day).
+    pub fn stair_day(&self) -> Option<Date> {
+        match self.load {
+            Load::Staircase(_) => self.command_days().last(),
+            _ => None,
+        }
+    }
+
+    /// The command days before the stair day (its history days); 0 when the load is not a
+    /// staircase.
+    pub fn history_days(&self) -> u32 {
+        if self.stair_day().is_some() {
+            self.history_days_if_staircase()
+        } else {
+            0
+        }
+    }
+
+    /// The history days the profile would have under a staircase: its command days but the
+    /// last (`GET /profiles`).
+    pub fn history_days_if_staircase(&self) -> u32 {
+        (self.command_days().count() as u32).saturating_sub(1)
+    }
+
+    /// Is `day` measured (the headline, the WAL window, the profiling window)? A staircase's
+    /// stair day only; otherwise every day that carries commands.
+    pub fn is_measured_day(&self, day: Date) -> bool {
+        match self.load {
+            Load::Staircase(_) => self.stair_day() == Some(day),
+            _ => self.has_commands(day),
+        }
     }
 
     /// Does `day` carry generated commands (every day, or only the full-volume days)?

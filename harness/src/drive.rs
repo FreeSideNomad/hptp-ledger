@@ -1872,6 +1872,9 @@ impl Driver {
         match self.profile.load {
             Load::Closed { c } => c.max(1) as usize,
             Load::Open { .. } => OPEN_LOOP_WORKERS,
+            // closed loop at history_c outside the stair (the stair's own schedule: plan 13,
+            // Task 5)
+            Load::Staircase(p) => p.history_c.max(1) as usize,
         }
     }
 
@@ -2129,7 +2132,7 @@ impl Arrivals {
     pub fn for_load(load: &Load, start: Instant) -> Option<Arrivals> {
         match load {
             Load::Open { rate } => Some(Arrivals::new(start, *rate)),
-            Load::Closed { .. } => None,
+            Load::Closed { .. } | Load::Staircase(_) => None,
         }
     }
 

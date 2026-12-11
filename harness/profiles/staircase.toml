@@ -1,0 +1,47 @@
+# Deployed stack: the UI's default (plan 13). A staircase of offered TPS on 2027-01-02, after a
+# history day (2027-01-01, `history_per_account` commands per account, 0 by default; POST /runs
+# with "overrides"). The accounts open on 2026-12-31; 2027-01-03 only rolls them.
+# Each step needs step_secs ≥ 20 and at least 200 commands (rate × step_secs).
+name = "staircase"
+stack = "deployed"
+seed = 20261311
+accounts = 10000
+later_share = 0.0
+commands_per_day = 0
+first_day = "2026-12-31"
+last_day = "2027-01-03"
+faults = "none"
+drain_timeout_secs = 1800
+# V4 and V6 compare the postings of a seeded 1% of the accounts (positions: all of them)
+postings_sample = 0.01
+
+# the history day, then the stair day
+full_volume_days = [
+    { from = "2027-01-01", to = "2027-01-02" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+# 500 to 4,000 TPS (`max = 4000.0` would say the same as `steps = 8`), 30 s a step, after 10 s
+# of warm-up at 500
+[load]
+kind = "staircase"
+start = 500.0
+step = 500.0
+steps = 8
+step_secs = 30
+warmup_secs = 10

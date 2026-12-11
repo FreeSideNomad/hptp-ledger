@@ -252,6 +252,21 @@ async fn profiles_are_listed() {
     assert_eq!(ci["first_day"], "2027-01-28");
     assert_eq!(ci["last_day"], "2027-03-03");
     assert!(ci["path"].as_str().unwrap().ends_with("ci.toml"));
+    // plan 13: each profile's load, commands per day, faults and history days
+    assert_eq!(ci["load"]["closed"]["c"], 32);
+    assert_eq!(ci["commands_per_day"], 10);
+    assert_eq!(ci["faults"], "some");
+    let s = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "staircase")
+        .expect("the staircase profile");
+    assert_eq!(s["load"]["staircase"]["steps"], 8);
+    assert_eq!(s["load"]["staircase"]["start"], 500.0);
+    assert_eq!(s["history_days"], 1);
+    assert_eq!(s["faults"], "none");
+    assert_eq!(s["commands_per_day"], 0);
 }
 
 #[tokio::test]
@@ -418,6 +433,7 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
             "profile": "ci", "seed": 7, "workers": 8, "worker_containers": 1,
             "workers_total": 8, "accounts": 50, "commands_per_day": 3,
             "shape": { "open": { "rate": 250.0 } },
+            "history_days": 0, "history_commands_per_account": 0,
             "api_replicas": 1, "api_db_connections": 1, "prepared_statements": false,
             "profiling": {
                 "enabled": false, "window": "full_volume", "auto_explain_ms": 5,
@@ -1459,4 +1475,28 @@ async fn a_runs_report_files_are_served_and_nothing_else() {
     assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "no_run"), "{v}");
     let (s, _) = a.get("/runs/..%2F/files/profile.md").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Plan 13: the staircase's start checks answer `bad_override`: too few accounts for the stair,
+/// a history on a closed shape, a staircase over a profile with faults.
+#[tokio::test]
+async fn a_staircase_that_cannot_run_is_refused() {
+    let a = api(StackKind::Deployed);
+    let stair = json!({ "staircase": { "start": 100.0, "step": 100.0, "steps": 2,
+                                       "step_secs": 20 } });
+    for (profile, o) in [
+        ("staircase", json!({ "accounts": 10 })),
+        ("smoke", json!({ "history_per_account": 10 })),
+        ("soak", json!({ "shape": stair })),
+        ("staircase", json!({ "history_per_account": 10_001 })),
+    ] {
+        let (s, v) = a
+            .post("/runs", json!({ "profile": profile, "overrides": o }))
+            .await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "bad_override"),
+            "{profile} {o}: {v}"
+        );
+    }
 }
