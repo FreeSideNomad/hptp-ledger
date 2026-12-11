@@ -9,6 +9,42 @@ stay in the harness.
 Bun, React 19, TypeScript (strict), Zustand 5, uPlot. The API types follow what plan 10's
 control API serializes at hptp-ledger commit 3c7bfe5 (see `src/api/types.ts`).
 
+## Screens
+
+- **Live** (plan 13): the **Runs** panel lists the runs that are going (Attach) and the ten
+  newest ended ones (Open, with their max sustained rate). **＋ New run** shows the start form.
+  While no run is followed, the newest running run is followed, and the URL carries the
+  followed run (`?run=<id>`). A running run shows:
+  - the header: state, the three criteria, and Stop;
+  - the KPIs (decided/s, p99 answer, published/s, p99 publish);
+  - the component diagram;
+  - the time chart: decided/s, published/s, and the plan's offered/s for a staircase;
+  - for a staircase, throughput and latency against offered load, filling step by step, with
+    the step table.
+
+  An ended run shows its report: what it ran, the knee, max sustained, the same charts and
+  table, and the findings.
+- **The start form.** It defaults to a **staircase** (a profile with `[load] kind =
+  "staircase"`, such as `harness/profiles/staircase.toml`):
+  - start TPS, step TPS, steps, step secs and warm-up;
+  - the history commands per account before the stair day;
+  - accounts.
+
+  Closed and open loops are still offered. A profile that injects faults cannot run a
+  staircase.
+- **Compare**: capacity against the data volume.
+  - It has two charts: one against accounts, and one against the ledger rows at the stair's
+    start (history).
+  - The metric is one of: max sustained decided/s, p99 at max sustained, or p50 at the first
+    step.
+  - Only passed staircase runs are charted. Runs on a slower machine (by the CPU probe of
+    step 0) are hidden until asked for.
+  - The selected runs' curves are shown against offered load, and their published/s over time.
+  - The runs table has sections by data volume; runs from before plan 13 come last.
+  - A chart with fewer than two x values says why instead of drawing a single column (the
+    single-x rule).
+- **Profile**: a run's profiling report.
+
 ## In the image
 
 The UI ships in the hptp-ledger image: the Dockerfile builds it with Bun (`bun install
