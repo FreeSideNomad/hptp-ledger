@@ -169,6 +169,8 @@ export interface Overrides {
   workers?: number;
   /** Worker containers, 1–8 (plan 11; the deployed stack only). */
   worker_containers?: number;
+  /** Each batch worker's group, 1–50 (`BATCH_GROUP`; the deployed stack only). */
+  batch_group?: number;
   accounts?: number;
   commands_per_day?: number;
   shape?: Shape;

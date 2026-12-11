@@ -15,6 +15,10 @@ export const WORKER_CONTAINERS = [1, 2, 4, 8];
 /** A deployed run's batch-worker containers when none is picked (control.rs `RUN_WORKER_CONTAINERS`:
  *  8 batch workers × 1 container). */
 export const DEFAULT_WORKER_CONTAINERS = 1;
+/** Each batch worker's group (`BATCH_GROUP`, 1–50), offered for the deployed stack only. */
+export const BATCH_GROUPS = [1, 5, 10, 20, 50];
+/** A run's group when none is picked (control.rs `BATCH_GROUP`). */
+export const DEFAULT_BATCH_GROUP = 10;
 export const ACCOUNTS: Array<[number, string]> = [[1000, "1k"], [10_000, "10k"], [100_000, "100k"], [1_000_000, "1M"]];
 export const COMMANDS = [10, 20, 50];
 export const CLOSED_C = [128, 256, 512, 1024];
@@ -99,6 +103,7 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
   const [profile, setProfile] = useState<string | null>(null);
   const [workers, setWorkers] = useState<number | null>(null);
   const [containers, setContainers] = useState<number | null>(null);
+  const [group, setGroup] = useState<number | null>(null);
   const [accounts, setAccounts] = useState<number | null>(null);
   const [cmds, setCmds] = useState<number | null>(null);
   const [shape, setShape] = useState<ShapeSel>(null);
@@ -163,6 +168,7 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
   // worker containers exist on the deployed stack only: not shown, and so never sent, otherwise
   const deployed = stack?.stack === "deployed";
   const pickedContainers = deployed ? containers : null;
+  const pickedGroup = deployed ? group : null;
   const totalBad = workersTotalError(workers, pickedContainers);
 
   const overrides = (): Overrides | undefined => {
@@ -170,6 +176,7 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
     const o: Overrides = {};
     if (workers !== null) o.workers = workers;
     if (pickedContainers !== null) o.worker_containers = pickedContainers;
+    if (pickedGroup !== null) o.batch_group = pickedGroup;
     if (accounts !== null) o.accounts = accounts;
     if (cmds !== null && !stair) o.commands_per_day = cmds;
     if (shape) o.shape = shape.kind === "staircase" ? { staircase: shape.plan } : shape.kind === "closed" ? { closed: { c: shape.value } } : { open: { rate: shape.value } };
@@ -248,6 +255,7 @@ export function StartForm({ api = harness, store = runStore, pollMs = 1000 }: { 
         <>
           <Pills label="batch workers" options={plain(WORKERS)} value={workers} onPick={setWorkers} disabled={lock} hint="profile" />
           {deployed && <Pills label="batch-worker containers" options={plain(WORKER_CONTAINERS)} value={containers} onPick={setContainers} disabled={lock} hint={String(DEFAULT_WORKER_CONTAINERS)} />}
+          {deployed && <Pills label="batch group" options={plain(BATCH_GROUPS)} value={group} onPick={setGroup} disabled={lock} hint={String(DEFAULT_BATCH_GROUP)} />}
           {totalBad && <div className="hint" role="alert" style={{ color: "var(--text-magenta)" }}>{totalBad}</div>}
           <Pills label="accounts" options={ACCOUNTS} value={accounts} onPick={setAccounts} disabled={lock} hint={`profile: ${prof ? fmt(prof.accounts) : "—"}`} />
           <KindPills value={shape?.kind ?? null} disabled={lock} noStair={noStair}

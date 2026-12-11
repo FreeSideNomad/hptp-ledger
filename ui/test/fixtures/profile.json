@@ -102,7 +102,7 @@
   "summary": [
     "gl: accept → applied 230.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
     "readstore: accept → applied 237.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
-    "batch-worker stages: lock_account 39%, write 29%, outcome_lookup 10%",
+    "posting steps by process: lock_account 39%, write 29%, outcome_lookup 10%",
     "api request time: execute 40%, prepare 20%, send 10%"
   ],
   "checks": [

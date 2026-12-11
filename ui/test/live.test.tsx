@@ -49,11 +49,17 @@ describe("edgeState", () => {
 });
 
 describe("busyShare", () => {
-  test("null is no share and not idle", () => expect(busyShare(null)).toEqual({ share: null, idle: false }));
-  test("below 0.05 is idle", () => {
-    expect(busyShare(0.03)).toEqual({ share: 0.03, idle: true });
-    expect(busyShare(0.05).idle).toBe(false);
-    expect(busyShare(0.8)).toEqual({ share: 0.8, idle: false });
+  test("null is no share and not idle", () => expect(busyShare(null, 8)).toEqual({ share: null, idle: false }));
+  test("the share is of the container's workers", () => {
+    expect(busyShare(5.6, 8).share).toBeCloseTo(0.7, 9);
+    expect(busyShare(0.8, 1)).toEqual({ share: 0.8, idle: false });
+  });
+  test("idle is below 0.05 of each worker", () => {
+    expect(busyShare(0.03, 1)).toEqual({ share: 0.03, idle: true });
+    expect(busyShare(0.05, 1).idle).toBe(false);
+    // 0.3 of 8 workers is under 0.05 each: idle; 0.4 is not
+    expect(busyShare(0.3, 8).idle).toBe(true);
+    expect(busyShare(0.4, 8).idle).toBe(false);
   });
 });
 
@@ -83,9 +89,35 @@ describe("Diagram", () => {
     expect(node.textContent).toContain("open partitions17");
     expect(node.textContent).toContain("parked partitions1");
     expect(node.textContent).toContain("lines/s942");
+    expect(node.textContent).toContain("failed/s2/s");
+    expect(node.textContent).toContain("top reasonlock_contention");
     expect(node.textContent).toContain("lock retries/s5");
     expect(node.textContent).toContain("pass restarts1");
     expect(node.textContent).toContain("stalled s0");
+  });
+  test("failed lines are amber with their top reason; none says none", () => {
+    promStore.getState().set({ ...promOn(), "batch.failed_per_s": [
+      { labels: { reason: "earlier_line_failed" }, value: 3 }, { labels: { reason: "lock_contention" }, value: 1 }] });
+    const n = within(render(<Diagram />).getByRole("region", { name: "batch queue" }));
+    expect(n.getByText("failed/s").nextElementSibling!.textContent).toBe("4/s");
+    expect(n.getByText("failed/s").nextElementSibling!.getAttribute("style") ?? "").toContain("amber");
+    expect(n.getByText("top reason").nextElementSibling!.textContent).toBe("earlier_line_failed");
+    cleanup();
+    promStore.getState().set({ ...promOn(), "batch.failed_per_s": [] });
+    const n2 = within(render(<Diagram />).getByRole("region", { name: "batch queue" }));
+    expect(n2.getByText("top reason").nextElementSibling!.textContent).toBe("none");
+  });
+  test("the queue node is amber above 2 batches of open partitions (128) and magenta above 8 (512)", () => {
+    const color = () => (render(<Diagram />).getByRole("region", { name: "batch queue" }).querySelector(".nt") as HTMLElement).style.color;
+    for (const [n, want] of [[128, "cyan"], [129, "amber"], [512, "amber"], [513, "magenta"]] as const) {
+      cleanup();
+      promStore.getState().set({ ...promOn(), "batch.partitions_open": [{ labels: {}, value: n }] });
+      expect(color(), String(n)).toContain(want);
+    }
+  });
+  test("the intake API shows the batch lines loaded per second", () => {
+    const api = within(render(<Diagram />).getByRole("region", { name: "intake API" }));
+    expect(api.getByText("batch lines in/s").nextElementSibling!.textContent).toBe("1,200/s");
   });
   test("a parked partition is magenta (it waits for an operator); none is not", () => {
     const style = (n: HTMLElement) => within(n).getByText("parked partitions").nextElementSibling!.getAttribute("style") ?? "";
@@ -109,12 +141,14 @@ describe("Diagram", () => {
     const node = render(<Diagram />).getByRole("region", { name: "batch queue" });
     expect(node.textContent).toContain("open partitions0"); // runs-id-metrics.json: queue.parked 0, read as partitions_open
   });
-  test("a batch-worker tile per instance, with its busy share and the group p99", () => {
+  test("a batch-worker tile per instance, with its busy share of its workers and its group p99", () => {
     const { getAllByRole } = render(<BatchTiles values={promOn()} />);
     const tiles = getAllByRole("listitem");
     expect(tiles).toHaveLength(1);
     expect(tiles[0]!.textContent).toContain("10.0.0.5:9100");
     expect(tiles[0]!.textContent).toContain("70%");
+    expect(tiles[0]!.textContent).toContain("5.6 of 8 busy");
+    expect(within(tiles[0]!).getByRole("meter").getAttribute("aria-valuenow")).toBe("0.7");
     expect(tiles[0]!.textContent).toContain("31 ms");
     expect(within(tiles[0]!).getByRole("meter")).toBeTruthy();
   });
@@ -123,8 +157,13 @@ describe("Diagram", () => {
     expect(w.getByText("batch-worker × 1")).toBeTruthy();
     expect(w.getAllByRole("listitem")).toHaveLength(1);
   });
-  test("a busy share below 0.05 is labelled idle in words", () => {
-    promStore.getState().set({ ...promOn(), "batch.busy": [{ labels: { instance: "10.0.0.5:9100" }, value: 0.01 }] });
+  test("without a worker count the share is of the default 8 workers", () => {
+    const { getByRole } = render(<BatchTiles values={{ ...promOn(), "batch.workers": null }} />);
+    expect(getByRole("listitem").textContent).toContain("5.6 of 8 busy");
+    expect(getByRole("listitem").getAttribute("title")).toContain("assumed");
+  });
+  test("a busy share below 0.05 of each worker is labelled idle in words", () => {
+    promStore.getState().set({ ...promOn(), "batch.busy": [{ labels: { instance: "10.0.0.5:9100" }, value: 0.3 }] });
     const w = within(render(<Diagram />).getByRole("region", { name: "batch workers" }));
     expect(within(w.getByRole("listitem")).getByText("idle")).toBeTruthy();
   });
@@ -203,15 +242,16 @@ describe("Diagram", () => {
     expect(intake.getByText("830/s")).toBeTruthy();
     expect(intake.queryByText("202/s")).toBeNull();
   });
-  test("the API's outgoing edge runs at the decided rate, and a 202 alone leaves it still", () => {
+  test("the API to batch queue edge runs at the uploaded lines per second; no upload leaves it still", () => {
     const { container } = render(<Diagram />);
     const edge = container.querySelector<SVGPathElement>('path.flow[d="M420 90 L460 90"]')!;
     expect(edge.classList.contains("paused")).toBe(false);
-    expect(edge.style.animationDuration).toBe(`${edgeState(830).durationS.toFixed(2)}s`);
+    expect(edge.style.animationDuration).toBe(`${edgeState(1200).durationS.toFixed(2)}s`);
     cleanup();
-    promStore.getState().set({ ...promOn(), "intake.by_status": [{ labels: { status: "202" }, value: 500 }] });
-    const queued = render(<Diagram />).container.querySelector<SVGPathElement>('path.flow[d="M420 90 L460 90"]')!;
-    expect(queued.classList.contains("paused")).toBe(true);
+    // online answers alone do not go through the batch queue
+    promStore.getState().set({ ...promOn(), "batch.uploaded_per_s": [{ labels: {}, value: 0 }] });
+    const still = render(<Diagram />).container.querySelector<SVGPathElement>('path.flow[d="M420 90 L460 90"]')!;
+    expect(still.classList.contains("paused")).toBe(true);
   });
   test("with metrics on there is no 'metrics off'", () => {
     const { queryAllByText } = render(<Diagram />);
@@ -280,6 +320,9 @@ describe("Diagram with several batch-worker containers", () => {
     expect(tiles.map((t) => t.getAttribute("aria-label"))).toEqual(["batch-worker 172.18.0.9:9100", "batch-worker 172.18.0.12:9100"]);
     expect(tiles[0]!.textContent).toContain("60%"); // 172.18.0.9 is the fixture's second instance: 0.6
     expect(tiles[1]!.textContent).toContain("50%");
+    // each tile its own p99: the fixture's second instance 11 ms, the first 10 ms
+    expect(tiles[0]!.textContent).toContain("11 ms");
+    expect(tiles[1]!.textContent).toContain("10 ms");
     expect(w.getAllByRole("meter")).toHaveLength(2);
   });
   test("batchInstances reads the busy query's instances in address order", () => {
@@ -332,6 +375,15 @@ describe("Kpis", () => {
     runStore.setState({ snapshots: [] });
     const { getByRole } = render(<Kpis />);
     expect(within(getByRole("region", { name: "KPI p99 answer" })).getByText("—")).toBeTruthy();
+  });
+  test("the queue depth is amber above 128 messages (2 batches) and magenta above 512 (8)", async () => {
+    const b = await baseSnapshot();
+    for (const [depth, want] of [[128, "cyan"], [129, "amber"], [512, "amber"], [513, "magenta"]] as const) {
+      cleanup();
+      runStore.setState({ snapshots: [{ ...b, queue: { ...b.queue, depth } }] });
+      const v = within(render(<Kpis />).getByRole("region", { name: "KPI queue depth" })).getByText(String(depth));
+      expect(v.getAttribute("style") ?? "", String(depth)).toContain(want);
+    }
   });
   test("a staircase snapshot shows the step's offered rate in place of the queue depth", async () => {
     const b = await baseSnapshot();

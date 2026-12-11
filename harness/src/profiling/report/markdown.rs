@@ -267,7 +267,7 @@ pub fn render(r: &Report) -> String {
         let _ = writeln!(o, "| {} | {ok} | {} |", c.name, c.detail);
     }
 
-    o.push_str("\n## batch-worker stages (Q1)\n\n");
+    o.push_str("\n## posting steps by process (Q1)\n\n");
     let _ = writeln!(o, "Round trips per command: {}\n", worker_trips(r));
     if let Some(cs) = section(&mut o, &r.workers) {
         for c in cs {

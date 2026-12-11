@@ -1,9 +1,15 @@
 import type { PollResult } from "../../prom/queries";
-import { fmtMs, sum } from "./format";
+import { fmtMs } from "./format";
 
-/** A busy share and whether it is idle (below 0.05). */
-export function busyShare(rate: number | null): { share: number | null; idle: boolean } {
-  return rate === null ? { share: null, idle: false } : { share: rate, idle: rate < 0.05 };
+/** A container's batch workers when it reports none (`BATCH_WORKERS`'s default, service `BatchConfig`). */
+export const DEFAULT_BATCH_WORKERS = 8;
+
+/** A container's busy share: its group seconds per second (`busy`, workers in groups) over its
+ *  `workers`; idle below 0.05 of each worker. */
+export function busyShare(busy: number | null, workers: number): { share: number | null; idle: boolean } {
+  if (busy === null) return { share: null, idle: false };
+  const share = busy / Math.max(1, workers);
+  return { share, idle: share < 0.05 };
 }
 
 /** More tiles than this in all and the tiles are compact. */
@@ -41,37 +47,53 @@ export function tilesHeight(tiles: number): number {
   return Math.max(TILE_GRID.regular.pitch, Math.ceil(tiles / g.cols) * g.pitch);
 }
 
+/** Each instance's value of `key`; a sample with no `instance` label (an older query) counts for every instance. */
+function perInstance(values: PollResult, key: string): { of: (instance: string) => number | null } {
+  const by = new Map<string, number>();
+  let any: number | null = null;
+  for (const x of values[key] ?? []) {
+    const k = x.labels.instance;
+    if (k === undefined) any = (any ?? 0) + x.value;
+    else by.set(k, (by.get(k) ?? 0) + x.value);
+  }
+  return { of: (instance) => by.get(instance) ?? any };
+}
+
 /**
- * One tile per batch-worker container: its instance, its busy share (group seconds per second,
- * summed over the container's workers: 100% is one worker in groups all the time, so 8 workers
- * reach 800%) with a meter capped at one worker, and the p99 group time of all containers.
+ * One tile per batch-worker container: its instance, its busy share of its own workers (group
+ * seconds per second over `hptp_batch_workers`, else [`DEFAULT_BATCH_WORKERS`]) with a meter, the
+ * workers busy ("5.6 of 8"), and its own p99 group time.
  */
 export function BatchTiles({ values }: { values: PollResult }) {
   const instances = batchInstances(values);
   if (instances.length === 0) return <div className="workers none">no batch-worker samples yet</div>;
-  const busy = new Map<string, number>();
-  for (const x of values["batch.busy"] ?? []) {
-    const k = x.labels.instance ?? "";
-    busy.set(k, (busy.get(k) ?? 0) + x.value);
-  }
-  const p99 = sum(values["batch.group_p99_s"]);
+  const busy = perInstance(values, "batch.busy");
+  const workersOf = perInstance(values, "batch.workers");
+  const p99Of = perInstance(values, "batch.group_p99_s");
   const compact = instances.length > COMPACT_ABOVE;
   return (
     <ul className={compact ? "workers btiles compact" : "workers btiles"}>
       {instances.map((instance) => {
-        const { share, idle } = busyShare(busy.get(instance) ?? null);
+        const reported = workersOf.of(instance);
+        const workers = reported !== null && reported > 0 ? reported : DEFAULT_BATCH_WORKERS;
+        const b = busy.of(instance);
+        const { share, idle } = busyShare(b, workers);
         const color = idle ? "var(--text-muted)" : "var(--text-cyan)";
         const pct = share === null ? 0 : Math.round(share * 100);
         const meter = share === null ? 0 : Math.min(1, share);
+        const of = `${b === null ? "—" : b.toFixed(1)} of ${workers}`;
+        const p99 = p99Of.of(instance);
         const name = `batch-worker ${instance}`;
+        const assumed = reported === null || reported <= 0 ? " (assumed: no worker count reported)" : "";
         return (
-          <li key={instance} aria-label={name} title={instance} className={compact ? "wtile compact" : "wtile"} style={{ borderColor: color, color: "var(--text-main)" }}>
+          <li key={instance} aria-label={name} title={`${instance}: ${of} workers busy${assumed}`} className={compact ? "wtile compact" : "wtile"} style={{ borderColor: color, color: "var(--text-main)" }}>
             <div className="inst" style={{ color, fontWeight: 700 }}>{instance}</div>
             <div>{pct}%{idle && !compact ? <> <span>idle</span></> : null}</div>
+            {compact ? null : <div className="num">{of} busy</div>}
             {compact ? null : <div className="k">p99 {fmtMs(p99 === null ? null : p99 * 1000)}</div>}
             <div className="bar" style={{ color }}>
               <div role="meter" aria-label={`${name} busy share`} aria-valuemin={0} aria-valuemax={1} aria-valuenow={meter}
-                aria-valuetext={idle ? `${pct}% idle` : `${pct}%`} style={{ width: `${Math.round(meter * 100)}%` }} />
+                aria-valuetext={`${pct}% of ${workers} workers${idle ? ", idle" : ""}`} style={{ width: `${Math.round(meter * 100)}%` }} />
             </div>
           </li>
         );

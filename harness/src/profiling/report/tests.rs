@@ -355,7 +355,7 @@ async fn the_window_and_settings_and_series_are_stated() {
 #[tokio::test]
 async fn the_batch_worker_stages_are_the_posting_steps_by_container() {
     let r = report().await;
-    let cs = r.workers.taken().expect("batch-worker stages");
+    let cs = r.workers.taken().expect("posting steps by process");
     assert_eq!(cs.len(), 1);
     let c = &cs[0];
     assert_eq!(c.instance, "10.0.0.5:9100");
@@ -390,13 +390,13 @@ async fn the_batch_worker_stages_are_the_posting_steps_by_container() {
         assert!(!r.checks.iter().any(|c| c.name == gone), "{gone}");
     }
     let md = markdown::render(&r);
-    assert!(md.contains("## batch-worker stages"), "{md}");
+    assert!(md.contains("## posting steps by process"), "{md}");
     assert!(md.contains("102 s over 1,000 postings"), "{md}");
     assert!(!md.contains("unaccounted"), "{md}");
     assert!(
         r.summary
             .iter()
-            .any(|l| l.starts_with("batch-worker stages: lock_account 39%")),
+            .any(|l| l.starts_with("posting steps by process: lock_account 39%")),
         "{:?}",
         r.summary
     );

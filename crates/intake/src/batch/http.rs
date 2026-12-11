@@ -3,7 +3,7 @@
 use crate::batch::load::{self, Committed, Loaded};
 use crate::batch::park::{self, Resume};
 use crate::batch::spool::{self, Spooler, UploadError};
-use crate::batch::{Limits, PARTITIONS, read};
+use crate::batch::{Limits, PARTITIONS, metrics, read};
 use crate::direct::{Lease, Pool};
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
@@ -223,7 +223,10 @@ async fn upload(
     let sha = spooled.sha256;
     drop(spooled);
     match loaded {
-        Ok(Loaded::New(c)) => (StatusCode::ACCEPTED, Json(committed_body(&c))).into_response(),
+        Ok(Loaded::New(c)) => {
+            metrics::uploaded(c.lines);
+            (StatusCode::ACCEPTED, Json(committed_body(&c))).into_response()
+        }
         Ok(Loaded::Existing(c)) => already(&c, sha),
         Err(e) => internal(format!("{e:?}")),
     }

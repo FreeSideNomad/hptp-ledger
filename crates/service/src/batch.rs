@@ -47,6 +47,7 @@ pub fn spawn(
     stop: &watch::Receiver<bool>,
 ) {
     metrics::counter!(intake::batch::metrics::WORKER_RESTARTS).increment(1);
+    metrics::gauge!(intake::batch::metrics::WORKERS).set(cfg.workers as f64);
     let d = Arc::new(Decider {
         handler,
         settings: cfg.pass(),

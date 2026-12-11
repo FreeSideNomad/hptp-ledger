@@ -70,7 +70,7 @@ a { color: var(--cyan); }
 .workers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .wtile { border: 1px solid; border-radius: 6px; padding: 4px 5px; font-size: 10px; line-height: 1.35; background: var(--panel); }
 ul.btiles { list-style: none; margin: 0; padding: 0; }
-.wtile .inst { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wtile .inst, .wtile .num { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wtile .bar { height: 4px; background: var(--bar-bg); border-radius: 2px; margin-top: 3px; }
 .wtile .bar > div { height: 4px; border-radius: 2px; background: currentColor; box-shadow: 0 0 6px currentColor; }
 

@@ -13,7 +13,11 @@ use uuid::Uuid;
 /// The sum of every series of `name` in `text` whose line holds `label`.
 fn sum(text: &str, name: &str, label: &str) -> f64 {
     text.lines()
-        .filter(|l| l.starts_with(name) && l[name.len()..].starts_with('{') && l.contains(label))
+        .filter(|l| {
+            l.starts_with(name)
+                && (l[name.len()..].starts_with('{') || l[name.len()..].starts_with(' '))
+                && l.contains(label)
+        })
         .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
         .sum()
 }
@@ -142,13 +146,26 @@ async fn metrics_count_requests_batches_and_rolls() {
             )
         })
         .collect();
+    let batch = Uuid::now_v7();
     let r = http
-        .put(format!("{base}/batches/{}", Uuid::now_v7()))
-        .body(lines)
+        .put(format!("{base}/batches/{batch}"))
+        .body(lines.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 202);
+    // the same file again is a 200 and loads nothing: the uploaded lines count once
+    let r = http
+        .put(format!("{base}/batches/{batch}"))
+        .body(lines)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let t = scrape(&http, &metrics).await;
+    assert_eq!(sum(&t, "hptp_batch_lines_uploaded_total", ""), 3.0, "{t}");
+    // the process's batch workers, for the UI's busy share
+    assert!(sum(&t, "hptp_batch_workers", "") >= 1.0, "{t}");
     eventually(|| async {
         let t = scrape(&http, &metrics).await;
         (sum(&t, "hptp_batch_lines_total", "status=\"accepted\"") == 3.0).then_some(())

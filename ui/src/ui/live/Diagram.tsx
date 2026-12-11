@@ -5,7 +5,7 @@ import { answered, decidedSeries, type Snapshot } from "../../api/types";
 import { Edge } from "./Edge";
 import { Node, Row, type Box } from "./Node";
 import { BatchTiles, TILE_GRID, batchInstances, tilesHeight } from "./BatchTiles";
-import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, recentRate, sum, where, type Samples } from "./format";
+import { DASH, byLabel, fmt, fmtBytes, fmtMs, fmtRate, fmtSeconds, queueLevel, recentRate, sum, topLabel, where, type Samples } from "./format";
 
 const C = { cyan: "var(--cyan)", lime: "var(--lime)", magenta: "var(--magenta)", amber: "var(--amber)" };
 const T = { cyan: "var(--text-cyan)", lime: "var(--text-lime)", magenta: "var(--text-magenta)", amber: "var(--text-amber)", muted: "var(--text-muted)" };
@@ -44,6 +44,8 @@ export function Diagram() {
   const decided = status ? DECIDED.reduce((a, c) => a + (where(status, "status", c) ?? 0), 0) : null;
   // lines decided per second by the batch workers, every status
   const workerRate = sum(v["batch.lines_per_s"]);
+  // lines loaded into batches per second (new uploads only): the API to batch queue edge
+  const uploadedRate = sum(v["batch.uploaded_per_s"]);
   const rolls = sum(v["rolls.by"]);
   // events/s into the topic: Prometheus when it answers, the harness's published/s otherwise
   const kafkaIn = sum(v["kafka.in_per_s"]) ?? publishedRate;
@@ -56,7 +58,7 @@ export function Diagram() {
 
   const edges: Array<{ d: string; color: string; rate: number | null }> = [
     { d: "M210 90 L250 90", color: C.cyan, rate: decidedRate },
-    { d: "M420 90 L460 90", color: C.cyan, rate: decided },
+    { d: "M420 90 L460 90", color: C.cyan, rate: uploadedRate },
     { d: "M650 90 L690 90", color: C.cyan, rate: workerRate },
     { d: "M970 110 L1010 110", color: C.lime, rate: workerRate },
     { d: `M970 ${278 + dy} L1010 ${278 + dy}`, color: C.lime, rate: rolls },
@@ -86,10 +88,12 @@ export function Diagram() {
   const byRoll = (by: string) => fmtRate(where(v["rolls.by"], "by", by));
   const bad = status ? status.filter((x) => ["400", "404", "409"].includes(x.labels.status ?? "")).reduce((a, x) => a + x.value, 0) : null;
   const parked = sum(q("batch.partitions_parked"));
+  const failed = sum(q("batch.failed_per_s"));
+  const failedTop = topLabel(q("batch.failed_per_s"), "reason");
   const stalled = sum(q("batch.stalled_s"));
   // the gauge when Prometheus answers; the harness's own sample of the database otherwise
   const open = sum(q("batch.partitions_open")) ?? snap?.queue.partitions_open ?? null;
-  const BATCH_KEYS = ["batch.lines_per_s", "batch.lock_retries_per_s", "batch.pass_restarts", "batch.batches",
+  const BATCH_KEYS = ["batch.lines_per_s", "batch.failed_per_s", "batch.uploaded_per_s", "batch.lock_retries_per_s", "batch.pass_restarts", "batch.batches",
     "batch.partitions_open", "batch.partitions_parked", "batch.stalled_s"];
   const serverErr = status ? status.filter((x) => (x.labels.status ?? "").startsWith("5")).reduce((a, x) => a + x.value, 0) : null;
 
@@ -113,20 +117,24 @@ export function Diagram() {
           <Row k="p99 answer" v={fmtMs(snap ? answered(snap).p99 : undefined)} />
         </Node>
 
-        <Node name="intake API" title="intake API" sub="hptp-ledger :8080" color={T.cyan} box={{ x: 250, y: 20, w: 170, h: 140 }} off={off("intake.by_status")}>
+        <Node name="intake API" title="intake API" sub="hptp-ledger :8080" color={T.cyan} box={{ x: 250, y: 20, w: 170, h: storeH(4) }} off={off("intake.by_status", "batch.uploaded_per_s")}>
           <Row k="decided/s" v={fmtRate(decided)} />
+          <Row k="batch lines in/s" v={val("batch.uploaded_per_s", fmtRate)} />
           <Row k="400/404/409" v={bad === null ? DASH : fmtRate(bad)} />
           <Row k="5xx/s" v={serverErr === null ? DASH : fmtRate(serverErr)} />
         </Node>
 
-        <Node name="batch queue" title="batch queue" sub="batch" color={(open ?? 0) > 2000 ? T.magenta : (open ?? 0) > 300 ? T.amber : T.cyan} glow
-          box={{ x: 460, y: 20, w: 190, h: storeH(8) }} off={off(...BATCH_KEYS)}>
+        <Node name="batch queue" title="batch queue" sub="batch" color={T[queueLevel(open)]} glow
+          box={{ x: 460, y: 20, w: 190, h: storeH(10) }} off={off(...BATCH_KEYS)}>
           <Row k="messages" v={snap ? fmt(snap.queue.depth) : DASH} />
           <Row k="queued batches" v={fmt(where(q("batch.batches"), "state", "queued"))} />
           <Row k="open partitions" v={fmt(open)} bold />
           {/* each parked partition waits for an operator's resume */}
           <Row k="parked partitions" v={fmt(parked)} color={parked !== null && parked > 0 ? T.magenta : undefined} bold={parked !== null && parked > 0} />
           <Row k="lines/s" v={fmtRate(workerRate)} />
+          {/* failed lines per second, and the most frequent reason among them */}
+          <Row k="failed/s" v={fmtRate(failed)} color={failed !== null && failed > 0 ? T.amber : undefined} />
+          <Row k="top reason" v={failed === null ? DASH : failedTop ?? "none"} color={failedTop ? T.amber : undefined} />
           <Row k="lock retries/s" v={val("batch.lock_retries_per_s", fmtRate)} />
           <Row k="pass restarts" v={val("batch.pass_restarts", fmt)} />
           <Row k="stalled s" v={fmt(stalled)} color={stalled !== null && stalled > 300 ? T.magenta : stalled !== null && stalled > 60 ? T.amber : undefined} />

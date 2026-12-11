@@ -51,7 +51,12 @@ export const QUERIES: readonly Query[] = [
   q("batch", "failed_per_s", "sum by (reason) (rate(hptp_batch_failed_lines_total[10s]))"),
   q("batch", "lock_retries_per_s", "sum(rate(hptp_batch_lock_retries_total[10s]))"),
   q("batch", "pass_restarts", (d) => `sum by (cause) (increase(hptp_batch_pass_restarts_total[${d}s]))`),
-  q("batch", "group_p99_s", "histogram_quantile(0.99, sum by (le) (rate(hptp_batch_group_seconds_bucket[30s])))"),
+  // lines loaded by new uploads (each counted once its load commits): the API to batch queue edge
+  q("batch", "uploaded_per_s", "sum(rate(hptp_batch_lines_uploaded_total[10s]))"),
+  // each batch-worker container's own p99 group time, on its tile
+  q("batch", "group_p99_s", "histogram_quantile(0.99, sum by (instance, le) (rate(hptp_batch_group_seconds_bucket[30s])))"),
+  // each container's batch workers (BATCH_WORKERS), which its busy share divides by
+  q("batch", "workers", "max by (instance) (hptp_batch_workers)"),
   // gauges every batch-worker container's monitor sets alike (from the database): max, not sum
   q("batch", "batches", "max by (state) (hptp_batches)"),
   q("batch", "partitions_open", "max(hptp_batch_partitions_open)"),

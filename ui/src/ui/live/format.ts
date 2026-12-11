@@ -48,3 +48,21 @@ export function byLabel(s: Samples, label: string): Map<string, number> {
   for (const x of s ?? []) { const k = x.labels[label]; if (k !== undefined) m.set(k, (m.get(k) ?? 0) + x.value); }
   return m;
 }
+
+/** The batch queue's colour thresholds, for its open partitions (the diagram's node) and its
+ *  messages (the queue-depth KPI): a batch has at most 64 partitions, each one message
+ *  (crates/intake `PARTITIONS`), so amber above 2 batches' worth in flight (128) and magenta
+ *  above 8 (512). */
+export const BATCH_PARTITIONS = 64;
+export const QUEUE_AMBER = 2 * BATCH_PARTITIONS;
+export const QUEUE_MAGENTA = 8 * BATCH_PARTITIONS;
+/** A queue figure's colour token (`cyan`, `amber` or `magenta`) by those thresholds. */
+export const queueLevel = (n: number | null): "cyan" | "amber" | "magenta" =>
+  n !== null && n > QUEUE_MAGENTA ? "magenta" : n !== null && n > QUEUE_AMBER ? "amber" : "cyan";
+
+/** The reason with the most samples' value (the top failure reason), or null. */
+export function topLabel(s: Samples, label: string): string | null {
+  let best: { k: string; v: number } | null = null;
+  for (const [k, v] of byLabel(s, label)) if (v > 0 && (best === null || v > best.v)) best = { k, v };
+  return best?.k ?? null;
+}

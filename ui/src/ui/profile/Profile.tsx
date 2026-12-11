@@ -103,7 +103,7 @@ export function ProfileView({ report: r }: { report: ProfileReport }) {
         {r.checks.length ? <ul>{r.checks.map((c) => <li key={c.name}>{c.ok === null ? "–" : c.ok ? "✓" : "✗"} {c.name}: {c.detail}</li>)}</ul> : <p className="mono-muted">no checks</p>}
       </Plain>
 
-      <Part name="Batch-worker stages" of={r.workers}>
+      <Part name="Posting steps by process" of={r.workers}>
         {(cs) => cs.map((c) => {
           const workers = c.workers ?? [];
           // a report from before batch intake has the per-command workers' outer stages

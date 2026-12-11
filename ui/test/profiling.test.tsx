@@ -156,7 +156,7 @@ describe("consumer rates on the diagram", () => {
 
 describe("Profile", () => {
   const report = () => fixture<ProfileReport>("profile.json");
-  const sections = ["Window and settings", "Summary", "Checks", "Batch-worker stages", "Worker round trips", "Api", "Event legs", "Drain",
+  const sections = ["Window and settings", "Summary", "Checks", "Posting steps by process", "Worker round trips", "Api", "Event legs", "Drain",
     "Consumers", "Read store over the run", "Database waits", "Top statements", "Slow plans", "Containers", "Flame graphs", "Harness", "Notes"];
   test("the fixture is what the guard accepts", async () => expect(isProfileReport(await report())).toBe(true));
   test("every section of the fixture profile.json is rendered", async () => {
@@ -167,7 +167,7 @@ describe("Profile", () => {
     const r = await report();
     const { getByRole } = render(<ProfileView report={r} />);
     expect(within(getByRole("region", { name: "Window and settings" })).getByText(/api_replicas/)).toBeTruthy();
-    const w = within(getByRole("region", { name: "Batch-worker stages" }));
+    const w = within(getByRole("region", { name: "Posting steps by process" }));
     expect(w.getByText(/10\.0\.0\.5:9100 \(abc123\) · 1,000 postings, 102 s in posting steps/)).toBeTruthy();
     expect(w.getAllByText("lock_account").length).toBeGreaterThan(0);
     expect(w.getByText("39.2%")).toBeTruthy(); // lock_account's share of the steps' sum
@@ -199,13 +199,13 @@ describe("Profile", () => {
     const r = await report();
     r.workers = { off: "Prometheus was off" };
     const { getByRole } = render(<ProfileView report={r} />);
-    expect(within(getByRole("region", { name: "Batch-worker stages" })).getByText(/Prometheus was off/)).toBeTruthy();
+    expect(within(getByRole("region", { name: "Posting steps by process" })).getByText(/Prometheus was off/)).toBeTruthy();
   });
   test("a profile.json from before batch intake (per-worker outer stages) still renders, with its workers' tables", async () => {
     const old = await fixture<ProfileReport>("profile-pre-batch.json");
     expect(isProfileReport(old)).toBe(true);
     const { getByRole } = render(<ProfileView report={old} />);
-    const w = within(getByRole("region", { name: "Batch-worker stages" }));
+    const w = within(getByRole("region", { name: "Posting steps by process" }));
     expect(w.getByText(/handle 1,000 commands/)).toBeTruthy();
     expect(w.getByRole("table", { name: "worker 1" })).toBeTruthy();
     expect(w.getAllByText("read").length).toBeGreaterThan(0);

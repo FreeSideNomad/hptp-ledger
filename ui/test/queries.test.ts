@@ -15,6 +15,7 @@ describe("queries", () => {
       "hptp_batch_lines_total", "hptp_batch_failed_lines_total", "hptp_batch_lock_retries_total",
       "hptp_batch_pass_restarts_total", "hptp_batch_group_seconds_bucket", "hptp_batch_group_seconds_sum", "hptp_batches",
       "hptp_batch_partitions_open", "hptp_batch_partitions_parked", "hptp_batch_partition_stalled_seconds",
+      "hptp_batch_lines_uploaded_total", "hptp_batch_workers",
       "hptp_intake_requests_total", "hptp_rolls_total", "kafka_topic_partition_current_offset",
       "pg_stat_user_tables_n_live_tup", "pg_stat_database_xact_commit",
       // postgres_exporter v0.21.1 names the collector replication_slots (plural)
@@ -47,7 +48,9 @@ describe("queries", () => {
     expect(q("batch.failed_per_s")).toBe("sum by (reason) (rate(hptp_batch_failed_lines_total[10s]))");
     expect(q("batch.lock_retries_per_s")).toBe("sum(rate(hptp_batch_lock_retries_total[10s]))");
     expect(q("batch.pass_restarts")).toBe("sum by (cause) (increase(hptp_batch_pass_restarts_total[60s]))");
-    expect(q("batch.group_p99_s")).toBe("histogram_quantile(0.99, sum by (le) (rate(hptp_batch_group_seconds_bucket[30s])))");
+    expect(q("batch.group_p99_s")).toBe("histogram_quantile(0.99, sum by (instance, le) (rate(hptp_batch_group_seconds_bucket[30s])))");
+    expect(q("batch.uploaded_per_s")).toBe("sum(rate(hptp_batch_lines_uploaded_total[10s]))");
+    expect(q("batch.workers")).toBe("max by (instance) (hptp_batch_workers)");
     expect(q("batch.batches")).toBe("max by (state) (hptp_batches)");
     expect(q("batch.partitions_open")).toBe("max(hptp_batch_partitions_open)");
     expect(q("batch.partitions_parked")).toBe("max(hptp_batch_partitions_parked)");
@@ -60,7 +63,7 @@ describe("queries", () => {
     const keys = QUERIES.map(keyOf);
     for (const k of ["batch.lines_per_s", "batch.failed_per_s", "batch.lock_retries_per_s", "batch.pass_restarts",
                      "batch.group_p99_s", "batch.batches", "batch.partitions_open", "batch.partitions_parked",
-                     "batch.stalled_s", "batch.busy"])
+                     "batch.stalled_s", "batch.busy", "batch.uploaded_per_s", "batch.workers"])
       expect(keys).toContain(k);
     for (const k of ["workers.commands_per_s", "workers.busy", "workers.p99_s", "stages.worker", "stages.worker_p99", "stages.worker_count"])
       expect(keys).not.toContain(k);

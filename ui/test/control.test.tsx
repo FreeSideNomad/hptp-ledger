@@ -109,6 +109,17 @@ describe("StartForm worker containers (plan 11)", () => {
     const r = await mount();
     await r.findByText(/local stack/);
     expect(r.queryByRole("group", { name: "batch-worker containers" })).toBeNull();
+    expect(r.queryByRole("group", { name: "batch group" })).toBeNull();
+  });
+  test("the deployed stack offers the batch group, 10 when none is picked, and Start sends the one picked", async () => {
+    const r = await mount();
+    const g = await r.findByRole("group", { name: "batch group" });
+    expect(within(g).getAllByRole("button").map((b) => b.textContent)).toEqual(["1", "5", "10", "20", "50"]);
+    expect(g.querySelector(".lbl .hint")?.textContent).toBe("10");
+    pick(r, "batch group", "50");
+    fireEvent.click(r.getByRole("button", { name: /start run/i }));
+    await waitFor(() => expect(api.start).toHaveBeenCalled());
+    expect(api.start.mock.calls[0]).toEqual(["smoke", undefined, { batch_group: 50 }]);
   });
   test("workers × worker containers above 128 is refused with the reason; 128 and below pass", () => {
     expect(workersTotalError(16, 8)).toBeNull();

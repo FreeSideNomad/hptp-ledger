@@ -880,7 +880,7 @@ pub fn summary(r: &Report) -> Vec<String> {
             .map(|(s, x)| format!("{s} {:.0}%", x * 100.0))
             .collect();
         if !top.is_empty() {
-            out.push(format!("batch-worker stages: {}", top.join(", ")));
+            out.push(format!("posting steps by process: {}", top.join(", ")));
         }
     }
     if let Some(a) = r.api.stages.taken() {

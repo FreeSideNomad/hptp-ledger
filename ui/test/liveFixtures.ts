@@ -22,7 +22,7 @@ const s = (value: number, labels: Record<string, string> = {}): Sample => ({ lab
 /** Every query key null: Prometheus unreachable or the metrics profile off. */
 export const promOff = (): PollResult => Object.fromEntries(QUERIES.map((q) => [keyOf(q), null]));
 
-/** A plausible answer for every key; one batch-worker container, 70% busy. */
+/** A plausible answer for every key; one batch-worker container of 8 workers, 5.6 busy (70%). */
 export const promOn = (): PollResult => ({
   ...promOff(),
   "intake.by_status": [s(780, { status: "200" }), s(20, { status: "201" }), s(30, { status: "422" }), s(1.5, { status: "400" }), s(0.5, { status: "409" }), s(0.25, { status: "500" })],
@@ -30,12 +30,14 @@ export const promOn = (): PollResult => ({
   "batch.failed_per_s": [s(2, { reason: "lock_contention" })],
   "batch.lock_retries_per_s": [s(5, {})],
   "batch.pass_restarts": [s(1, { cause: "global" })],
-  "batch.group_p99_s": [s(0.031, {})],
+  "batch.group_p99_s": [s(0.031, { instance: "10.0.0.5:9100" })],
+  "batch.uploaded_per_s": [s(1200, {})],
+  "batch.workers": [s(8, { instance: "10.0.0.5:9100" })],
   "batch.batches": [s(1, { state: "queued" }), s(3, { state: "finished" })],
   "batch.partitions_open": [s(17, {})],
   "batch.partitions_parked": [s(1, {})],
   "batch.stalled_s": [s(0, {})],
-  "batch.busy": [s(0.7, { instance: "10.0.0.5:9100" })],
+  "batch.busy": [s(5.6, { instance: "10.0.0.5:9100" })],
   "rolls.by": [s(0.2, { by: "catch_up" }), s(1.5, { by: "command" })],
   "postgres.commits_per_s": [s(1700)],
   "postgres.live_rows": [s(1000, { relname: "account" }), s(52000, { relname: "ledger_entry" }), s(26000, { relname: "command_outcome" })],
@@ -74,8 +76,11 @@ export const promOn = (): PollResult => ({
   "consume.archiver": [s(410)], "consume.gl": [s(820)], "consume.readstore": [s(1234)],
 });
 
-/** promOn with one batch-worker container per instance, busy 0.5 + 0.1 × its index. */
+/** promOn with one batch-worker container of 8 workers per instance, a share of 0.5 + 0.1 × its
+ *  index busy, and a p99 of (10 + its index) ms. */
 export const promContainers = (instances: string[]): PollResult => ({
   ...promOn(),
-  "batch.busy": instances.map((instance, i) => s(0.5 + 0.1 * i, { instance, job: "ledger" })),
+  "batch.busy": instances.map((instance, i) => s(8 * (0.5 + 0.1 * i), { instance, job: "ledger" })),
+  "batch.workers": instances.map((instance) => s(8, { instance, job: "ledger" })),
+  "batch.group_p99_s": instances.map((instance, i) => s((10 + i) / 1000, { instance })),
 });
