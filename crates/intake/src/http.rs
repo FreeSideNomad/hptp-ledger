@@ -196,12 +196,12 @@ struct OpenBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PostBody {
-    txn_id: Uuid,
+pub(crate) struct PostBody {
+    pub(crate) txn_id: Uuid,
     /// A decimal string only: a JSON number would pass through a binary float.
     #[serde(deserialize_with = "strict_amount")]
-    amount: Decimal,
-    value_date: Date,
+    pub(crate) amount: Decimal,
+    pub(crate) value_date: Date,
 }
 
 #[derive(Deserialize)]

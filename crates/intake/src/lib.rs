@@ -7,4 +7,5 @@ pub mod db;
 pub mod direct;
 pub mod handler;
 pub mod http;
+pub mod query;
 pub mod submit;
