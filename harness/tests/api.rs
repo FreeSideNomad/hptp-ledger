@@ -976,21 +976,21 @@ async fn stub_prometheus() -> String {
     use axum::http::{HeaderMap, Method};
     let app = Router::new().fallback(
         |method: Method, uri: OriginalUri, headers: HeaderMap, body: String| async move {
-        let h = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
-        axum::Json(json!({
-            "method": method.as_str(),
-            "body": body,
-            "content-type": h("content-type"),
-            "path": uri.path(),
-            "query": uri.query(),
-            "host": h("host"),
-            "origin": h("origin"),
-            "authorization": h("authorization"),
-            "x-hop": h("x-hop"),
-            "x-kept": h("x-kept"),
-            "expect": h("expect"),
-        }))
-    },
+            let h = |n: &str| headers.get(n).map(|v| v.to_str().unwrap().to_string());
+            axum::Json(json!({
+                "method": method.as_str(),
+                "body": body,
+                "content-type": h("content-type"),
+                "path": uri.path(),
+                "query": uri.query(),
+                "host": h("host"),
+                "origin": h("origin"),
+                "authorization": h("authorization"),
+                "x-hop": h("x-hop"),
+                "x-kept": h("x-kept"),
+                "expect": h("expect"),
+            }))
+        },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1072,8 +1072,16 @@ async fn the_ledger_is_proxied_with_its_prefix_stripped_and_the_body_forwarded()
             .unwrap()
     };
     for (path, upstream, expected) in [
-        ("/ledger/accounts/3/deposits/preview", &ledger, "/accounts/3/deposits/preview"),
-        ("/ledger-commands/accounts/3/deposits", &commands, "/accounts/3/deposits"),
+        (
+            "/ledger/accounts/3/deposits/preview",
+            &ledger,
+            "/accounts/3/deposits/preview",
+        ),
+        (
+            "/ledger-commands/accounts/3/deposits",
+            &commands,
+            "/accounts/3/deposits",
+        ),
     ] {
         let (s, _, body) = send(&app, post(path)).await;
         assert_eq!(s, StatusCode::OK, "{path}: {body}");
