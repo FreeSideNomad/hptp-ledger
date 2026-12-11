@@ -7,138 +7,6 @@
     "metric": {
      "instance": "10.0.0.5:9100",
      "job": "ledger",
-     "worker": "1",
-     "stage": "read"
-    },
-    "value": [
-     1798797700,
-     "600"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "1",
-     "stage": "handle"
-    },
-    "value": [
-     1798797700,
-     "600"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "1",
-     "stage": "ack"
-    },
-    "value": [
-     1798797700,
-     "600"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "1",
-     "stage": "read_empty"
-    },
-    "value": [
-     1798797700,
-     "50"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "1",
-     "stage": "idle"
-    },
-    "value": [
-     1798797700,
-     "50"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "1",
-     "stage": "queue_wait"
-    },
-    "value": [
-     1798797700,
-     "600"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "2",
-     "stage": "read"
-    },
-    "value": [
-     1798797700,
-     "400"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "2",
-     "stage": "handle"
-    },
-    "value": [
-     1798797700,
-     "400"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "2",
-     "stage": "ack"
-    },
-    "value": [
-     1798797700,
-     "400"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "2",
-     "stage": "idle"
-    },
-    "value": [
-     1798797700,
-     "100"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
-     "worker": "2",
-     "stage": "queue_wait"
-    },
-    "value": [
-     1798797700,
-     "400"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "job": "ledger",
      "stage": "begin"
     },
     "value": [
@@ -232,6 +100,18 @@
     "value": [
      1798797700,
      "1000"
+    ]
+   },
+   {
+    "metric": {
+     "instance": "10.0.0.5:9100",
+     "job": "ledger",
+     "worker": "1",
+     "stage": "read"
+    },
+    "value": [
+     1798797700,
+     "600"
     ]
    }
   ]

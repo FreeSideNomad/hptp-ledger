@@ -1,5 +1,5 @@
-//! The report's Prometheus sections: each role's stages over the window, the workers' split
-//! (Q1), the api's (Q2), the event legs and the drain (Q3), the read store over the run, and
+//! The report's Prometheus sections: each role's stages over the window, the batch workers'
+//! posting steps (Q1), the api's (Q2), the event legs and the drain (Q3), the read store over the run, and
 //! the series count. Each reads the window's `increase` of a histogram family
 //! ([`super::super::prom::histograms`]); an empty answer is a section with no series.
 
@@ -13,18 +13,7 @@ use stages::{
 
 use super::super::prom::{self, Histogram, Histograms, Prom, Quantile};
 
-/// The worker's outer stages: per worker, they cover its wall time.
-pub const OUTER: [&str; 7] = [
-    "read",
-    "handle",
-    "ack",
-    "tsq_unread",
-    "read_empty",
-    "idle",
-    "reconnect",
-];
-
-/// The posting transaction's steps (per container, no `worker` label).
+/// The posting transaction's steps (`ledger::laps`: per process, no `worker` label).
 pub const INNER: [&str; 10] = [
     "begin",
     "lock_command",
@@ -89,9 +78,9 @@ pub struct StageRow {
     pub mean_s: Option<f64>,
     pub p50_s: Option<Quantile>,
     pub p99_s: Option<Quantile>,
-    /// The stage's time over the role's whole: a worker's wall time, the api's `request`, the
-    /// handle time for the inner stages, the interval for a consumer (which may run stages
-    /// concurrently, so its shares may add up past 1).
+    /// The stage's time over the role's whole: the api's `request`, the posting steps' sum for
+    /// the inner stages, the interval for a consumer (which may run stages concurrently, so its
+    /// shares may add up past 1).
     pub share: Option<f64>,
 }
 
@@ -167,58 +156,40 @@ pub fn depth_at(depth_per_s: &BTreeMap<i64, i64>, s: i64) -> Option<i64> {
         .map(|(_, d)| *d)
 }
 
-/// One worker's wall time over the window.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkerSplit {
-    pub worker: String,
-    pub wall_s: f64,
-    /// The outer stages, each a share of `wall_s`.
-    pub stages: Vec<StageRow>,
-    /// `accepted_at` to `handle()`: not part of the wall time.
-    pub queue_wait: Option<StageRow>,
-    /// 1 − the outer stages' time over the wall time (the spec's check: at most 2%).
-    pub unaccounted: f64,
-}
-
 /// One step of a container's series over time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DepthStep {
     /// The step's end, a Unix second: it covers the [`STEP_S`] seconds before.
     pub t: i64,
-    /// The command queue's depth then (the harness's samples).
+    /// The batch queue's depth then (the harness's samples).
     pub depth: Option<i64>,
-    /// Outer stages: share of the workers' time in the step, and mean.
-    pub outer: Vec<StepStage>,
-    /// Inner stages: mean.
+    /// The posting steps: mean.
     pub inner: Vec<StepStage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepStage {
     pub stage: String,
-    pub share: Option<f64>,
     pub mean_s: Option<f64>,
 }
 
-/// One worker container (Q1's table).
+/// One process's posting steps (Q1's table): a batch-worker container's, or an api's (which
+/// decides each command it is sent through the same steps).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerContainer {
     pub instance: String,
     pub host: Option<String>,
-    pub workers: Vec<WorkerSplit>,
-    /// The inner stages, each a share of the container's `handle` time.
+    /// The posting steps, each a share of their sum (`inner_s`).
     pub inner: Vec<StageRow>,
-    pub handle_s: f64,
-    pub handle_count: f64,
-    /// The inner stages' time over `handle`'s (the spec's check: at least 90%).
-    pub inner_coverage: Option<f64>,
-    /// `handle` less the inner stages: the JSON decode and the rest, as a share.
-    pub decode_remainder: Option<f64>,
+    pub inner_s: f64,
+    /// The postings decided: `lock_command`'s count (one per posting).
+    pub postings: f64,
     pub over_depth: Vec<DepthStep>,
 }
 
-/// The workers over `span`: each worker's split, each container's inner stages, and both
-/// against the queue's depth in [`STEP_S`] steps.
+/// The posting steps over `span`, per process (`instance`), and against the batch queue's
+/// depth in [`STEP_S`] steps. Only the series without a `worker` label: an older binary's
+/// per-worker outer stages are left out.
 pub async fn workers(
     prom: &dyn Prom,
     span: Span,
@@ -234,80 +205,35 @@ pub async fn workers(
         span.secs,
     )
     .await?;
-    let mut by: BTreeMap<String, (BTreeMap<String, Histograms>, Histograms)> = BTreeMap::new();
+    let mut by: BTreeMap<String, Histograms> = BTreeMap::new();
     for (k, h) in hs {
-        let (instance, worker, stage) = (k[0].clone(), k[1].clone(), k[2].clone());
-        let c = by.entry(instance).or_default();
-        if worker.is_empty() {
-            c.1.insert(vec![stage], h);
-        } else {
-            c.0.entry(worker).or_default().insert(vec![stage], h);
+        let (instance, worker, stage) = (k[0].clone(), &k[1], k[2].clone());
+        if worker.is_empty() && INNER.contains(&stage.as_str()) {
+            by.entry(instance).or_default().insert(vec![stage], h);
         }
     }
     let steps = over_depth(prom, span, depth_per_s).await?;
-    let wall = span.secs as f64;
     let mut out = vec![];
-    for (instance, (workers, inner)) in by {
-        let mut handle = Histogram::default();
-        let mut splits = vec![];
-        let mut ws: Vec<(String, Histograms)> = workers.into_iter().collect();
-        ws.sort_by_key(|(w, _)| (w.parse::<u64>().unwrap_or(u64::MAX), w.clone()));
-        for (worker, stages) in &ws {
-            if let Some(h) = stages.get(&vec!["handle".to_string()]) {
-                merge(&mut handle, h);
-            }
-            let outer: Vec<StageRow> = rows_of(
-                stages
-                    .iter()
-                    .filter(|(k, _)| OUTER.contains(&k[0].as_str()))
-                    .map(|(k, h)| (k[0].as_str(), h)),
-                |_| Some(wall),
-            );
-            let covered: f64 = outer.iter().map(|r| r.sum_s).sum();
-            splits.push(WorkerSplit {
-                worker: worker.clone(),
-                wall_s: wall,
-                unaccounted: 1.0 - covered / wall,
-                stages: outer,
-                queue_wait: stages
-                    .get(&vec!["queue_wait".to_string()])
-                    .map(|h| row("queue_wait", h, None)),
-            });
-        }
-        let inner_rows = rows_of(
-            inner
-                .iter()
-                .filter(|(k, _)| INNER.contains(&k[0].as_str()))
-                .map(|(k, h)| (k[0].as_str(), h)),
-            |_| Some(handle.sum),
-        );
-        let inner_s: f64 = inner_rows.iter().map(|r| r.sum_s).sum();
-        let coverage = (handle.sum > 0.0).then(|| inner_s / handle.sum);
+    for (instance, inner) in by {
+        let inner_s: f64 = inner.values().map(|h| h.sum).sum();
+        let postings = inner
+            .get(&vec!["lock_command".to_string()])
+            .map_or(0.0, |h| h.count);
         out.push(WorkerContainer {
             host: host_of(&instance, hosts),
             over_depth: steps.get(&instance).cloned().unwrap_or_default(),
             instance,
-            workers: splits,
-            inner: inner_rows,
-            handle_s: handle.sum,
-            handle_count: handle.count,
-            inner_coverage: coverage,
-            decode_remainder: coverage.map(|c| 1.0 - c),
+            inner: rows_of(inner.iter().map(|(k, h)| (k[0].as_str(), h)), |_| {
+                Some(inner_s)
+            }),
+            inner_s,
+            postings,
         });
-    }
-    // the step shares need each container's workers
-    for c in &mut out {
-        let n = c.workers.len().max(1) as f64;
-        for s in &mut c.over_depth {
-            for o in &mut s.outer {
-                o.share = o.share.map(|sum| sum / (STEP_S as f64 * n));
-            }
-        }
     }
     Ok(out)
 }
 
-/// Each container's steps over `span` (outer shares still as sums: [`workers`] divides them).
+/// Each container's posting steps over `span`, in [`STEP_S`] steps.
 async fn over_depth(
     prom: &dyn Prom,
     span: Span,
@@ -327,52 +253,38 @@ async fn over_depth(
         )
     };
     let by = ["instance", "stage"];
-    let outer_sum = prom::ranges(prom, &q("_sum", "{worker!=\"\"}"), &by, range).await?;
-    let outer_count = prom::ranges(prom, &q("_count", "{worker!=\"\"}"), &by, range).await?;
     let inner_sum = prom::ranges(prom, &q("_sum", "{worker=\"\"}"), &by, range).await?;
     let inner_count = prom::ranges(prom, &q("_count", "{worker=\"\"}"), &by, range).await?;
     let mut steps: BTreeMap<String, BTreeMap<i64, DepthStep>> = BTreeMap::new();
-    let mut add = |sums: &BTreeMap<Vec<String>, BTreeMap<i64, f64>>,
-                   counts: &BTreeMap<Vec<String>, BTreeMap<i64, f64>>,
-                   outer: bool| {
-        for (k, points) in sums {
-            let (instance, stage) = (&k[0], &k[1]);
-            if outer && !OUTER.contains(&stage.as_str()) {
-                continue;
-            }
-            for (t, sum) in points {
-                let count = counts.get(k).and_then(|c| c.get(t)).copied().unwrap_or(0.0);
-                let step = steps
-                    .entry(instance.clone())
-                    .or_default()
-                    .entry(*t)
-                    .or_insert_with(|| DepthStep {
-                        t: *t,
-                        depth: depth_at(depth_per_s, *t),
-                        outer: vec![],
-                        inner: vec![],
-                    });
-                let s = StepStage {
+    for (k, points) in &inner_sum {
+        let (instance, stage) = (&k[0], &k[1]);
+        for (t, sum) in points {
+            let count = inner_count
+                .get(k)
+                .and_then(|c| c.get(t))
+                .copied()
+                .unwrap_or(0.0);
+            steps
+                .entry(instance.clone())
+                .or_default()
+                .entry(*t)
+                .or_insert_with(|| DepthStep {
+                    t: *t,
+                    depth: depth_at(depth_per_s, *t),
+                    inner: vec![],
+                })
+                .inner
+                .push(StepStage {
                     stage: stage.clone(),
-                    share: outer.then_some(*sum),
                     mean_s: (count > 0.0).then(|| sum / count),
-                };
-                if outer {
-                    step.outer.push(s);
-                } else {
-                    step.inner.push(s);
-                }
-            }
+                });
         }
-    };
-    add(&outer_sum, &outer_count, true);
-    add(&inner_sum, &inner_count, false);
+    }
     Ok(steps
         .into_iter()
         .map(|(i, by_t)| {
             let mut v: Vec<DepthStep> = by_t.into_values().collect();
             for s in &mut v {
-                s.outer.sort_by_key(|x| order(&x.stage));
                 s.inner.sort_by_key(|x| order(&x.stage));
             }
             (i, v)
@@ -534,8 +446,7 @@ pub async fn legs(prom: &dyn Prom, span: Span) -> Result<Vec<ConsumerLegs>, Stri
 pub struct Split {
     /// Every consumer's `ledger_to_kafka` mean.
     pub ledger_to_kafka_mean_s: f64,
-    /// The mean `handle` time after `handled_at`: the inner stages through `commit`, per
-    /// handle.
+    /// The posting steps through `commit`, per posting.
     pub ledger_part_s: f64,
     /// The rest: Debezium and the produce.
     pub debezium_and_produce_s: f64,
@@ -546,7 +457,7 @@ pub struct Split {
     pub estimate: bool,
 }
 
-/// The split of `legs`' `ledger_to_kafka` with `workers`' inner stages, over `span`.
+/// The split of `legs`' `ledger_to_kafka` with the posting steps (`workers`), over `span`.
 pub async fn split(
     prom: &dyn Prom,
     span: Span,
@@ -557,12 +468,9 @@ pub async fn split(
         .iter()
         .flat_map(|c| c.legs.iter().filter(|r| r.stage == "ledger_to_kafka"))
         .fold((0.0, 0.0), |(n, s), r| (n + r.count, s + r.sum_s));
-    let handles: f64 = workers.iter().map(|w| w.handle_count).sum();
-    let inner: f64 = workers
-        .iter()
-        .flat_map(|w| w.inner.iter().map(|r| r.sum_s))
-        .sum();
-    if n <= 0.0 || handles <= 0.0 {
+    let postings: f64 = workers.iter().map(|w| w.postings).sum();
+    let inner: f64 = workers.iter().map(|w| w.inner_s).sum();
+    if n <= 0.0 || postings <= 0.0 {
         return Ok(None);
     }
     let behind = |f: &str| {
@@ -575,7 +483,7 @@ pub async fn split(
     let mean = one(prom::values(prom, &behind("avg"), &[], span.at_s).await?);
     let max = one(prom::values(prom, &behind("max"), &[], span.at_s).await?);
     let l2k = sum / n;
-    let ledger = inner / handles;
+    let ledger = inner / postings;
     Ok(Some(Split {
         ledger_to_kafka_mean_s: l2k,
         ledger_part_s: ledger,
@@ -800,8 +708,8 @@ pub async fn series(prom: &dyn Prom, at_s: i64) -> Result<SeriesCount, String> {
     })
 }
 
-/// Over `span`: the commands the workers handled (`handle` counts), the sweep's rolls
-/// (`roll`) and its passes (`catch_up`).
+/// Over `span`: the postings decided (`lock_command` counts, one per posting, in any process),
+/// the sweep's rolls (`roll`) and its passes (`catch_up`).
 pub async fn run_counts(
     prom: &dyn Prom,
     span: Span,
@@ -819,7 +727,7 @@ pub async fn run_counts(
         )
     };
     Ok((
-        count(WORKER_STAGE, "handle").await?,
+        count(WORKER_STAGE, "lock_command").await?,
         count(SWEEP_STAGE, "roll").await?,
         count(SWEEP_STAGE, "catch_up").await?,
     ))

@@ -206,7 +206,7 @@ pub struct Thresholds {
 /// The roles whose CPU a run may flame-graph (`[profiling].cpu_roles`).
 pub const CPU_ROLES: [&str; 7] = [
     "api",
-    "worker",
+    "batch-worker",
     "sweep",
     "gl",
     "readstore",

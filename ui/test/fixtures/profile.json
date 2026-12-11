@@ -27,7 +27,7 @@
       "wait_sample_hz": 10,
       "cpu_roles": [
         "api",
-        "worker"
+        "batch-worker"
       ],
       "cpu_seconds": 30
     },
@@ -102,20 +102,10 @@
   "summary": [
     "gl: accept → applied 230.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
     "readstore: accept → applied 237.00 ms mean = queue_wait 50.00 ms + ledger_to_kafka 150.00 ms + kafka_to_consumer 5.00 ms + receive_to_durable 25.00 ms",
-    "workers' wall time: handle 55%, read 25%, idle 12%",
+    "batch-worker stages: lock_account 39%, write 29%, outcome_lookup 10%",
     "api request time: execute 40%, prepare 20%, send 10%"
   ],
   "checks": [
-    {
-      "name": "workers_unaccounted",
-      "ok": false,
-      "detail": "over 3.00% (2% + 1 s scrape / 100 s window) unaccounted: 10.0.0.5:9100 worker 2: 4.0%"
-    },
-    {
-      "name": "inner_stages",
-      "ok": true,
-      "detail": "1 container(s), each at least 90% of handle"
-    },
     {
       "name": "legs_sum",
       "ok": false,
@@ -124,7 +114,7 @@
     {
       "name": "quantiles",
       "ok": true,
-      "detail": "2 quantile(s) past the top bucket, each marked \"> 3,600 s\": worker 1 queue_wait p99, gl accept_to_applied p99"
+      "detail": "1 quantile(s) past the top bucket, each marked \"> 3,600 s\": gl accept_to_applied p99"
     }
   ],
   "workers": {
@@ -132,123 +122,6 @@
       {
         "instance": "10.0.0.5:9100",
         "host": "abc123",
-        "workers": [
-          {
-            "worker": "1",
-            "wall_s": 100.0,
-            "stages": [
-              {
-                "stage": "read",
-                "count": 600.0,
-                "sum_s": 30.0,
-                "mean_s": 0.05,
-                "p50_s": 0.05,
-                "p99_s": 0.099,
-                "share": 0.3
-              },
-              {
-                "stage": "handle",
-                "count": 600.0,
-                "sum_s": 60.0,
-                "mean_s": 0.1,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.6
-              },
-              {
-                "stage": "ack",
-                "count": 600.0,
-                "sum_s": 5.0,
-                "mean_s": 0.008333333333333333,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.05
-              },
-              {
-                "stage": "read_empty",
-                "count": 50.0,
-                "sum_s": 1.0,
-                "mean_s": 0.02,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.01
-              },
-              {
-                "stage": "idle",
-                "count": 50.0,
-                "sum_s": 3.5,
-                "mean_s": 0.07,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.035
-              }
-            ],
-            "queue_wait": {
-              "stage": "queue_wait",
-              "count": 600.0,
-              "sum_s": 4000.0,
-              "mean_s": 6.666666666666667,
-              "p50_s": 3600.0,
-              "p99_s": {
-                "above": 3600.0
-              },
-              "share": null
-            },
-            "unaccounted": 0.0050000000000000044
-          },
-          {
-            "worker": "2",
-            "wall_s": 100.0,
-            "stages": [
-              {
-                "stage": "read",
-                "count": 400.0,
-                "sum_s": 20.0,
-                "mean_s": 0.05,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.2
-              },
-              {
-                "stage": "handle",
-                "count": 400.0,
-                "sum_s": 50.0,
-                "mean_s": 0.125,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.5
-              },
-              {
-                "stage": "ack",
-                "count": 400.0,
-                "sum_s": 5.0,
-                "mean_s": 0.0125,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.05
-              },
-              {
-                "stage": "idle",
-                "count": 100.0,
-                "sum_s": 21.0,
-                "mean_s": 0.21,
-                "p50_s": null,
-                "p99_s": null,
-                "share": 0.21
-              }
-            ],
-            "queue_wait": {
-              "stage": "queue_wait",
-              "count": 400.0,
-              "sum_s": 3000.0,
-              "mean_s": 7.5,
-              "p50_s": null,
-              "p99_s": null,
-              "share": null
-            },
-            "unaccounted": 0.040000000000000036
-          }
-        ],
         "inner": [
           {
             "stage": "begin",
@@ -257,7 +130,7 @@
             "mean_s": 0.002,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.01818181818181818
+            "share": 0.0196078431372549
           },
           {
             "stage": "lock_command",
@@ -266,7 +139,7 @@
             "mean_s": 0.005,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.045454545454545456
+            "share": 0.049019607843137254
           },
           {
             "stage": "outcome_lookup",
@@ -275,16 +148,16 @@
             "mean_s": 0.01,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.09090909090909091
+            "share": 0.09803921568627451
           },
           {
             "stage": "lock_account",
             "count": 1000.0,
             "sum_s": 40.0,
             "mean_s": 0.04,
-            "p50_s": null,
-            "p99_s": null,
-            "share": 0.36363636363636365
+            "p50_s": 0.03571428571428571,
+            "p99_s": 0.095,
+            "share": 0.39215686274509803
           },
           {
             "stage": "clock",
@@ -293,7 +166,7 @@
             "mean_s": 0.005,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.045454545454545456
+            "share": 0.049019607843137254
           },
           {
             "stage": "decide",
@@ -302,7 +175,7 @@
             "mean_s": 0.001,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.00909090909090909
+            "share": 0.00980392156862745
           },
           {
             "stage": "roll",
@@ -311,7 +184,7 @@
             "mean_s": 0.002,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.01818181818181818
+            "share": 0.0196078431372549
           },
           {
             "stage": "write",
@@ -320,7 +193,7 @@
             "mean_s": 0.03,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.2727272727272727
+            "share": 0.29411764705882354
           },
           {
             "stage": "commit",
@@ -329,28 +202,18 @@
             "mean_s": 0.007,
             "p50_s": null,
             "p99_s": null,
-            "share": 0.06363636363636363
+            "share": 0.06862745098039216
           }
         ],
-        "handle_s": 110.0,
-        "handle_count": 1000.0,
-        "inner_coverage": 0.9272727272727272,
-        "decode_remainder": 0.07272727272727275,
+        "inner_s": 102.0,
+        "postings": 1000.0,
         "over_depth": [
           {
             "t": 1798797610,
             "depth": 1000,
-            "outer": [
-              {
-                "stage": "read",
-                "share": 0.2,
-                "mean_s": 0.05
-              }
-            ],
             "inner": [
               {
                 "stage": "lock_account",
-                "share": null,
                 "mean_s": 0.03
               }
             ]
@@ -358,17 +221,9 @@
           {
             "t": 1798797620,
             "depth": 78000,
-            "outer": [
-              {
-                "stage": "read",
-                "share": 0.3,
-                "mean_s": 0.1
-              }
-            ],
             "inner": [
               {
                 "stage": "lock_account",
-                "share": null,
                 "mean_s": 0.05
               }
             ]
@@ -586,14 +441,14 @@
       }
     },
     "statements": {
-      "off": "the intake's statements are not among the top 20"
+      "off": "the api runs only the ledger's statements (shared with the batch workers and the sweep): none of its own to time on the server"
     },
     "residual": {
       "label": "client time less server time: the wait behind other submissions on the connection, the server's parse and analysis (which pg_stat_statements does not count), the network, and the api's tokio scheduling",
       "client_ms_per_statement": 60.0,
       "server_ms_per_statement": null,
       "residual_ms": null,
-      "why_not": "the intake's statements are not among the top 20 of pg_stat_statements"
+      "why_not": "the api runs only the ledger's statements (shared with the batch workers and the sweep): none of its own to time on the server"
     },
     "accept": {
       "harness_mean_ms": 320.0,
@@ -1093,32 +948,7 @@
         ]
       },
       {
-        "name": "ledger backends (api-* and worker-*)",
-        "instances": [],
-        "samples": 30,
-        "rows": [
-          {
-            "state": "active",
-            "wait_event_type": null,
-            "wait_event": null,
-            "share": 0.7666666666666667
-          },
-          {
-            "state": "active",
-            "wait_event_type": "Lock",
-            "wait_event": "tuple",
-            "share": 0.13333333333333333
-          },
-          {
-            "state": "idle",
-            "wait_event_type": null,
-            "wait_event": null,
-            "share": 0.1
-          }
-        ]
-      },
-      {
-        "name": "worker-abc123 (all workers)",
+        "name": "batch-worker-abc123 (all workers)",
         "instances": [
           "10.0.0.4:9100",
           "10.0.0.5:9100"
@@ -1140,7 +970,7 @@
         ]
       },
       {
-        "name": "worker-abc123-1",
+        "name": "batch-worker-abc123-1",
         "instances": [
           "10.0.0.4:9100",
           "10.0.0.5:9100"
@@ -1162,7 +992,7 @@
         ]
       },
       {
-        "name": "worker-abc123-2",
+        "name": "batch-worker-abc123-2",
         "instances": [
           "10.0.0.4:9100",
           "10.0.0.5:9100"
@@ -1174,6 +1004,31 @@
             "wait_event_type": null,
             "wait_event": null,
             "share": 1.0
+          }
+        ]
+      },
+      {
+        "name": "ledger backends (api-* and batch-worker-*)",
+        "instances": [],
+        "samples": 30,
+        "rows": [
+          {
+            "state": "active",
+            "wait_event_type": null,
+            "wait_event": null,
+            "share": 0.7666666666666667
+          },
+          {
+            "state": "active",
+            "wait_event_type": "Lock",
+            "wait_event": "tuple",
+            "share": 0.13333333333333333
+          },
+          {
+            "state": "idle",
+            "wait_event_type": null,
+            "wait_event": null,
+            "share": 0.1
           }
         ]
       }
@@ -1373,7 +1228,7 @@
         "file": "flame-api-def456.svg"
       },
       {
-        "role": "worker",
+        "role": "batch-worker",
         "host": "abc123",
         "status": "off",
         "why": "404: no profile route",

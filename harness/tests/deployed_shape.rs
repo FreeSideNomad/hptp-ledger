@@ -203,8 +203,8 @@ impl Runner for Fake {
     }
 }
 
-/// A stack directory: the repository's `.env` with one worker container (the fakes' stacks
-/// run one; the repository's default is 8), and a product in its `products/`.
+/// A stack directory: the repository's `.env` with one batch-worker container (the fakes'
+/// stacks run one, as the repository's default does), and a product in its `products/`.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -214,8 +214,11 @@ impl Dir {
         let env = std::fs::read_to_string(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/stack/.env"),
         )
-        .unwrap()
-        .replace("WORKER_CONTAINERS=8", "WORKER_CONTAINERS=1");
+        .unwrap();
+        assert!(
+            env.contains("\nWORKER_CONTAINERS=1\n"),
+            "the repository's default"
+        );
         std::fs::write(d.join(".env"), env).unwrap();
         std::fs::write(d.join("products/corrected.json"), "{}").unwrap();
         Dir(d)
@@ -237,7 +240,7 @@ const CORRECTED: &str = "/app/stack-products/corrected.json";
 
 fn env_of(workers: &str, product: &str) -> Vec<String> {
     vec![
-        format!("WORKERS={workers}"),
+        format!("BATCH_WORKERS={workers}"),
         format!("PRODUCT_PATH={product}"),
     ]
 }
@@ -252,6 +255,7 @@ fn shape(workers: u32, containers: u32) -> WorkerShape {
     WorkerShape {
         workers,
         containers,
+        group: 10,
     }
 }
 
@@ -261,8 +265,8 @@ async fn every_compose_call_carries_the_worker_shape() {
     let e = env_of("4", PRODUCT);
     let fake = Fake::new(&[
         ("api", "a1", &e),
-        ("worker", "w1", &e),
-        ("worker", "w2", &e),
+        ("batch-worker", "w1", &e),
+        ("batch-worker", "w2", &e),
         ("sweep", "s1", &e),
     ]);
     let d = dir.deployed(&fake);
@@ -273,19 +277,59 @@ async fn every_compose_call_carries_the_worker_shape() {
     for (args, env) in compose {
         assert_eq!(get(&env, "WORKERS"), Some("4"), "{args:?}");
         assert_eq!(get(&env, "WORKER_CONTAINERS"), Some("2"), "{args:?}");
+        assert_eq!(get(&env, "BATCH_GROUP"), Some("10"), "{args:?}");
         assert_eq!(get(&env, "PRODUCT_PATH"), Some(PRODUCT), "{args:?}");
     }
+}
+
+/// Batch intake, Task 10: the `batch_group` override reaches compose as `BATCH_GROUP`.
+#[tokio::test]
+async fn the_batch_group_reaches_compose() {
+    let dir = Dir::new();
+    let e = env_of("8", PRODUCT);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("batch-worker", "b1", &e),
+        ("sweep", "s1", &e),
+    ]);
+    let d = dir.deployed(&fake);
+    d.apply_shape(WorkerShape {
+        group: 20,
+        ..shape(8, 1)
+    })
+    .await
+    .unwrap();
+    let compose = fake.compose_calls();
+    let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
+    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "batch-worker"]);
+    assert_eq!(get(&ups[0].1, "BATCH_GROUP"), Some("20"));
+    assert_eq!(get(&ups[0].1, "WORKERS"), Some("8"));
+}
+
+#[tokio::test]
+async fn the_shape_check_reads_batch_workers_from_the_batch_worker_containers() {
+    let dir = Dir::new();
+    let e = env_of("8", PRODUCT);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("batch-worker", "b1", &env_of("8", PRODUCT)),
+        ("sweep", "s1", &e),
+    ]);
+    let stack = dir.deployed(&fake);
+    stack.check_shape(8, 1).await.unwrap();
+    let err = stack.check_shape(4, 1).await.unwrap_err();
+    assert!(err.contains("BATCH_WORKERS=8"), "{err}");
 }
 
 #[tokio::test]
 async fn the_shape_check_names_the_container_count() {
     let dir = Dir::new();
     let e = env_of("4", PRODUCT);
-    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e)]);
+    let fake = Fake::new(&[("api", "a1", &e), ("batch-worker", "w1", &e)]);
     let d = dir.deployed(&fake);
     let err = d.check_shape(4, 2).await.unwrap_err();
     assert!(
-        err.contains("1 worker container") && err.contains("not 2"),
+        err.contains("1 batch-worker container") && err.contains("not 2"),
         "{err}"
     );
 }
@@ -294,26 +338,33 @@ async fn the_shape_check_names_the_container_count() {
 async fn the_shape_check_fails_when_one_container_runs_other_workers() {
     let dir = Dir::new();
     let fake = Fake::new(&[
-        ("worker", "w1", &env_of("4", PRODUCT)),
-        ("worker", "w2", &env_of("8", PRODUCT)),
+        ("batch-worker", "w1", &env_of("4", PRODUCT)),
+        ("batch-worker", "w2", &env_of("8", PRODUCT)),
     ]);
     let d = dir.deployed(&fake);
     let err = d.check_shape(4, 2).await.unwrap_err();
-    assert!(err.contains("w2") && err.contains("WORKERS=8"), "{err}");
+    assert!(
+        err.contains("w2") && err.contains("BATCH_WORKERS=8"),
+        "{err}"
+    );
     // the same containers, each as asked: no difference
     let fake = Fake::new(&[
-        ("worker", "w1", &env_of("4", PRODUCT)),
-        ("worker", "w2", &env_of("4", PRODUCT)),
+        ("batch-worker", "w1", &env_of("4", PRODUCT)),
+        ("batch-worker", "w2", &env_of("4", PRODUCT)),
     ]);
     dir.deployed(&fake).check_shape(4, 2).await.unwrap();
 }
 
 #[tokio::test]
-async fn a_ledger_restart_stops_and_starts_api_worker_and_sweep() {
+async fn a_ledger_restart_stops_and_starts_api_batch_worker_and_sweep() {
     let dir = Dir::new();
-    let e = env_of("4", CORRECTED);
+    let e = env_of("8", CORRECTED);
     for graceful in [true, false] {
-        let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
+        let fake = Fake::new(&[
+            ("api", "a1", &e),
+            ("batch-worker", "w1", &e),
+            ("sweep", "s1", &e),
+        ]);
         let d = dir.deployed(&fake);
         d.faults()
             .restart_ledger(Some(&dir.0.join("products/corrected.json")), graceful)
@@ -327,7 +378,7 @@ async fn a_ledger_restart_stops_and_starts_api_worker_and_sweep() {
             .unwrap_or_else(|| panic!("no {first}: {compose:?}"));
         assert_eq!(
             compose[stop].0,
-            [first, "api", "api-extra", "worker", "sweep"]
+            [first, "api", "api-extra", "batch-worker", "sweep"]
         );
         let up = compose
             .iter()
@@ -342,7 +393,7 @@ async fn a_ledger_restart_stops_and_starts_api_worker_and_sweep() {
                 "--no-deps",
                 "api",
                 "api-extra",
-                "worker",
+                "batch-worker",
                 "sweep"
             ]
         );
@@ -358,16 +409,16 @@ async fn applying_the_shape_never_starts_the_one_shot_services() {
     let dir = Dir::new();
     let e = env_of("16", PRODUCT);
     let fake = Fake::new(&[
-        ("worker", "w1", &e),
-        ("worker", "w2", &e),
-        ("worker", "w3", &e),
+        ("batch-worker", "w1", &e),
+        ("batch-worker", "w2", &e),
+        ("batch-worker", "w3", &e),
     ]);
     let d = dir.deployed(&fake);
     d.apply_shape(shape(16, 3)).await.unwrap();
     let compose = fake.compose_calls();
     let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
     assert_eq!(ups.len(), 1, "{compose:?}");
-    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "worker"]);
+    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "batch-worker"]);
     assert_eq!(get(&ups[0].1, "WORKERS"), Some("16"));
     assert_eq!(get(&ups[0].1, "WORKER_CONTAINERS"), Some("3"));
     assert_eq!(d.workers(), 16);
@@ -404,7 +455,11 @@ async fn the_stack_is_ready_once_api_and_sweep_are_healthy() {
 async fn every_compose_call_carries_the_compose_project() {
     let dir = Dir::new();
     let e = env_of("4", PRODUCT);
-    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("batch-worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ]);
     let d = dir
         .deployed(&fake)
         .with_project(Some("hptp-prof".to_string()));
@@ -468,7 +523,7 @@ async fn too_few_api_extra_containers_are_not_ready() {
 
 /// Profiling plan, Task 10: the api's settings as the service reads them.
 fn api_env(connections: &str, prepared: &str) -> Vec<String> {
-    let mut e = env_of("4", PRODUCT);
+    let mut e = env_of("8", PRODUCT);
     e.push(format!("API_DB_CONNECTIONS={connections}"));
     e.push(format!("PREPARED_STATEMENTS={prepared}"));
     e
@@ -481,7 +536,11 @@ fn api_env(connections: &str, prepared: &str) -> Vec<String> {
 async fn every_compose_call_carries_the_api_settings() {
     let dir = Dir::new();
     let e = api_env("16", "off");
-    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e), ("sweep", "s1", &e)]);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("batch-worker", "w1", &e),
+        ("sweep", "s1", &e),
+    ]);
     let d = dir.deployed(&fake);
     assert_eq!(d.api_settings(), (8, true));
     d.apply_api_settings(16, false).await.unwrap();
@@ -490,7 +549,7 @@ async fn every_compose_call_carries_the_api_settings() {
     let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
     assert_eq!(ups.len(), 1, "{compose:?}");
     assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "api", "sweep"]);
-    d.apply_shape(shape(4, 1)).await.unwrap();
+    d.apply_shape(shape(8, 1)).await.unwrap();
     d.faults().restart_ledger(None, true).await.unwrap();
     for (args, env) in fake.compose_calls() {
         assert_eq!(get(&env, "API_DB_CONNECTIONS"), Some("16"), "{args:?}");
@@ -505,7 +564,7 @@ async fn the_api_settings_check_reads_the_containers_environment() {
     let fake = Fake::new(&[
         ("api", "a1", &api_env("8", "on")),
         ("api-extra", "x1", &api_env("8", "on")),
-        ("worker", "w1", &api_env("8", "off")),
+        ("batch-worker", "w1", &api_env("8", "off")),
         ("sweep", "s1", &api_env("8", "on")),
     ]);
     let d = dir.deployed(&fake);
@@ -516,7 +575,7 @@ async fn the_api_settings_check_reads_the_containers_environment() {
     );
     let fake = Fake::new(&[
         ("api", "a1", &api_env("1", "on")),
-        ("worker", "w1", &api_env("8", "on")),
+        ("batch-worker", "w1", &api_env("8", "on")),
     ]);
     let err = dir
         .deployed(&fake)
@@ -540,7 +599,7 @@ async fn the_api_settings_check_reads_the_containers_environment() {
     let fake = Fake::new(&[
         ("api", "a1", &e),
         ("api-extra", "x1", &e),
-        ("worker", "w1", &e),
+        ("batch-worker", "w1", &e),
         ("sweep", "s1", &e),
     ]);
     dir.deployed(&fake)
@@ -555,7 +614,7 @@ async fn docker_stats_are_read_for_the_projects_containers() {
     use harness::profiling::sampler::StatsSource;
     let dir = Dir::new();
     let e = env_of("4", PRODUCT);
-    let fake = Fake::new(&[("api", "a1", &e), ("worker", "w1", &e)]);
+    let fake = Fake::new(&[("api", "a1", &e), ("batch-worker", "w1", &e)]);
     let d = dir
         .deployed(&fake)
         .with_project(Some("hptp-prof".to_string()));
@@ -580,7 +639,7 @@ fn replicas_fake(extra: usize) -> Arc<Fake> {
     let e = api_env("1", "off");
     let mut list: Vec<(&str, String, &[String])> = vec![
         ("api", "a1".into(), &e),
-        ("worker", "w1".into(), &e),
+        ("batch-worker", "w1".into(), &e),
         ("sweep", "s1".into(), &e),
     ];
     for i in 0..extra {
@@ -607,7 +666,7 @@ async fn the_start_sets_the_api_extra_first_and_runs_the_replicas_after_the_sett
     let dir = Dir::new();
     let fake = replicas_fake(2);
     let d = network(&dir, &fake);
-    d.start_ledger(3, 1, false, shape(4, 1)).await.unwrap();
+    d.start_ledger(3, 1, false, shape(8, 1)).await.unwrap();
     let compose = fake.compose_calls();
     let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
     let names: Vec<&[String]> = ups.iter().map(|(a, _)| a.as_slice()).collect();
@@ -620,7 +679,7 @@ async fn the_start_sets_the_api_extra_first_and_runs_the_replicas_after_the_sett
             ["up", "-d", "--no-deps", "api-extra"]
                 .map(String::from)
                 .as_slice(),
-            ["up", "-d", "--no-deps", "worker"]
+            ["up", "-d", "--no-deps", "batch-worker"]
                 .map(String::from)
                 .as_slice(),
         ]
@@ -646,7 +705,7 @@ async fn one_api_keeps_its_one_address_and_still_runs_apply_api_replicas_to_clea
     let dir = Dir::new();
     let fake = replicas_fake(0);
     let d = dir.deployed(&fake);
-    d.start_ledger(1, 1, false, shape(4, 1)).await.unwrap();
+    d.start_ledger(1, 1, false, shape(8, 1)).await.unwrap();
     let compose = fake.compose_calls();
     let up = compose
         .iter()
@@ -690,7 +749,7 @@ async fn a_ledger_restart_restarts_api_extra_checks_its_product_and_resolves_aga
     let fake = Fake::new(&[
         ("api", "a1", &e),
         ("api-extra", "x0", &stale),
-        ("worker", "w1", &e),
+        ("batch-worker", "w1", &e),
         ("sweep", "s1", &e),
     ])
     .host("a1", "api1 172.20.0.2 ")
@@ -719,7 +778,7 @@ async fn a_ledger_restart_restarts_api_extra_checks_its_product_and_resolves_aga
     let fake = Fake::new(&[
         ("api", "a1", &e),
         ("api-extra", "x0", &e),
-        ("worker", "w1", &e),
+        ("batch-worker", "w1", &e),
         ("sweep", "s1", &e),
     ])
     .host("a1", "api1 172.20.0.2 ")
@@ -824,7 +883,7 @@ async fn the_hostnames_are_read_again_after_a_restart_and_keep_every_address() {
     let fake = Fake::new(&[
         ("api", "a1", &e),
         ("api-extra", "x0", &e),
-        ("worker", "w1", &e),
+        ("batch-worker", "w1", &e),
         ("sweep", "s1", &e),
     ])
     .host("a1", "api1 172.20.0.2 ")

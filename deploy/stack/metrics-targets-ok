@@ -4,7 +4,7 @@
 # MIN_TARGETS (default 10) are reported and every one is `up`; otherwise exits 1, naming the
 # targets that are not up ("down", or "unknown": not scraped yet). Needs jq.
 # EXPECT_LEDGER (default unset: not checked): exactly this many targets in job `ledger` (the api,
-# every `api-extra` replica, sweep and every worker container: WORKER_CONTAINERS + 1 + API_EXTRA
+# every `api-extra` replica, sweep and every batch-worker container: WORKER_CONTAINERS + 1 + API_EXTRA
 # + 1), so a missing replica, or one scraped twice, fails.
 #
 # metrics-up calls it until it passes. It reads the active targets, not the `up` series: a

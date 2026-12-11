@@ -58,7 +58,7 @@ curl -fs http://$prom/-/ready >/dev/null || { echo "Prometheus is not ready on $
 # prometheus-data volume kept from an earlier stack still holds that stack's dns_sd workers
 # (container IPs), whose last `up` is 0 for the 5-minute lookback. Retry about 30 s until at
 # least 10 targets are active, every one is up, and the ledger job has exactly its expected count
-# (eight jobs; the ledger's has api, each api-extra, sweep and each worker container).
+# (eight jobs; the ledger's has api, each api-extra, sweep and each batch-worker container).
 echo "active targets (every one should be up):"
 targets() { curl -s "http://$prom/api/v1/targets?state=active"; }
 if command -v jq >/dev/null; then

@@ -3,8 +3,8 @@
 //! [`write`]), and served by `GET /runs/{id}/profile`.
 //!
 //! Its parts:
-//! - from Prometheus over the window ([`sections`]): each role's stages, the workers' split
-//!   (Q1), the api's (Q2), the event legs and the drain (Q3), the consumers' own stages, the
+//! - from Prometheus over the window ([`sections`]): each role's stages, the posting steps
+//!   per process (Q1), the api's (Q2), the event legs and the drain (Q3), the consumers' own stages, the
 //!   read store over the run, the series count;
 //! - from the database: the wait sampler, the top statements, `auto_explain`'s plans;
 //! - from the harness: its accept latency, the drain's timeline, `docker stats`, the flame
@@ -58,10 +58,6 @@ impl<T> Section<T> {
         }
     }
 }
-
-/// A container of the workers' section with no worker: sync-posting A decides each command in
-/// the api, which records the ledger's inner stages without a `worker` label (and no `handle`).
-pub const NO_WORKERS: &str = "no workers on this mechanism";
 
 /// A list, or off when empty (no section is left empty without saying why).
 fn listed<T>(r: Result<Vec<T>, String>, empty: &str) -> Section<Vec<T>> {
@@ -132,6 +128,10 @@ pub struct Check {
 /// statements, which the workers and the sweep share, so it has none of its own: the list is
 /// empty, and the section says so.
 pub const API_STATEMENTS: [(&str, &str); 0] = [];
+
+/// Why the api's statements and its server time are off while [`API_STATEMENTS`] is empty.
+pub const API_ONLY_LEDGER: &str = "the api runs only the ledger's statements (shared with the batch workers and the sweep): \
+     none of its own to time on the server";
 
 /// Whether `query`, as `pg_stat_statements` holds it, is the statement `text`: the same words
 /// whatever the whitespace between them.
@@ -536,17 +536,20 @@ fn ms_of(v: &Value) -> Option<i64> {
         .map(|t| t.as_millisecond())
 }
 
-/// The aggregate wait row over the ledger's backends: A's pool (`api-*`) and the workers
-/// (`worker-*`) together. The `LWLock:WALWrite` share of this row is the spec's.
-pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and worker-*)";
+/// The aggregate wait row over the ledger's backends: A's pool (`api-*`) and the batch workers
+/// (`batch-worker-*`) together. The `LWLock:WALWrite` share of this row is the spec's.
+pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and batch-worker-*)";
+
+/// The batch workers' connections: `batch-worker-<host>-<n>` (`service::db::batch_worker`).
+const BATCH_WORKER_PREFIX: &str = "batch-worker-";
 
 /// Whether `name` is one of the ledger's backends for [`LEDGER_BACKENDS`].
 fn is_ledger_backend(name: &str) -> bool {
-    name.starts_with("api-") || name.starts_with("worker-")
+    name.starts_with("api-") || name.starts_with(BATCH_WORKER_PREFIX)
 }
 
-/// The database waits by `application_name`, and each worker container's workers together
-/// (`worker-<host>`), each joined to its Prometheus instance through `hosts`.
+/// The database waits by `application_name`, and each batch-worker container's workers
+/// together (`batch-worker-<host>`), each joined to its Prometheus instance through `hosts`.
 pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
     type Key = (Option<String>, Option<String>, Option<String>);
     let mut by: BTreeMap<String, BTreeMap<Key, u64>> = BTreeMap::new();
@@ -566,13 +569,13 @@ pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
                 .entry(key.clone())
                 .or_default() += c.count;
         }
-        // `worker-<host>-<n>`: the container's group too
+        // `batch-worker-<host>-<n>`: the container's group too
         if let Some(container) = c
             .name
-            .strip_prefix("worker-")
+            .strip_prefix(BATCH_WORKER_PREFIX)
             .and_then(|r| r.rsplit_once('-'))
             .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
-            .map(|(host, _)| format!("worker-{host} (all workers)"))
+            .map(|(host, _)| format!("{BATCH_WORKER_PREFIX}{host} (all workers)"))
         {
             *by.entry(container).or_default().entry(key).or_default() += c.count;
         }
@@ -582,11 +585,11 @@ pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
             let all: u64 = keys.values().sum();
             let host = match name
                 .strip_suffix(" (all workers)")
-                .and_then(|n| n.strip_prefix("worker-"))
+                .and_then(|n| n.strip_prefix(BATCH_WORKER_PREFIX))
             {
                 Some(h) => Some(h.to_string()),
                 None if name == LEDGER_BACKENDS => None,
-                None => ["worker-", "api-"]
+                None => [BATCH_WORKER_PREFIX, "api-"]
                     .iter()
                     .find_map(|p| name.strip_prefix(p))
                     .and_then(|r| r.rsplit_once('-'))
@@ -653,9 +656,7 @@ pub fn residual(all: Option<&[StageRow]>, statements: &[ApiStatement]) -> Residu
     });
     let why_not = match (client, server) {
         (None, _) => Some("no api execute stage in the window".to_string()),
-        (_, None) => Some(
-            "the intake's statements are not among the top 20 of pg_stat_statements".to_string(),
-        ),
+        (_, None) => Some(API_ONLY_LEDGER.to_string()),
         _ => None,
     };
     Residual {
@@ -670,9 +671,6 @@ pub fn residual(all: Option<&[StageRow]>, statements: &[ApiStatement]) -> Residu
 /// Prometheus's scrape interval in seconds: `deploy/stack/prometheus.yml`'s `scrape_interval`
 /// (1s). Change both together.
 pub const SCRAPE_INTERVAL_S: f64 = 1.0;
-
-/// The `workers_unaccounted` check's base limit: the spec's 2%.
-pub const UNACCOUNTED_BASE: f64 = 0.02;
 
 /// The `legs_sum` check's base limit: the spec's 1%.
 pub const LEGS_BASE: f64 = 0.01;
@@ -693,7 +691,7 @@ pub fn window_limit(base: f64, window_seconds: i64) -> f64 {
     base + scrape_slack(window_seconds)
 }
 
-/// How a limit is stated in a check's detail: `4.44% (2% + 1 s scrape / 41 s window)`.
+/// How a limit is stated in a check's detail: `3.44% (1% + 1 s scrape / 41 s window)`.
 fn limit_text(base: f64, window_seconds: i64) -> String {
     format!(
         "{:.2}% ({}% + {} s scrape / {} s window)",
@@ -704,92 +702,11 @@ fn limit_text(base: f64, window_seconds: i64) -> String {
     )
 }
 
-/// The spec's "Done" checks, from the report's sections. `workers_unaccounted` and `legs_sum`
-/// allow their base (2%, 1%) plus the scrape interval over the window ([`window_limit`]).
+/// The spec's "Done" checks, from the report's sections. `legs_sum` allows its base (1%) plus
+/// the scrape interval over the window ([`window_limit`]).
 pub fn checks(r: &Report) -> Vec<Check> {
     let mut out = vec![];
     let secs = r.window.seconds;
-    // workers: at most 2% (+ the scrape's share of the window) unaccounted, each
-    let unaccounted = window_limit(UNACCOUNTED_BASE, secs);
-    out.push(match r.workers.taken() {
-        Some(cs) => {
-            let bad: Vec<String> = cs
-                .iter()
-                .flat_map(|c| {
-                    c.workers
-                        .iter()
-                        .filter(|w| w.unaccounted.abs() > unaccounted)
-                        .map(move |w| {
-                            format!(
-                                "{} worker {}: {:.1}%",
-                                c.instance,
-                                w.worker,
-                                w.unaccounted * 100.0
-                            )
-                        })
-                })
-                .collect();
-            let n: usize = cs.iter().map(|c| c.workers.len()).sum();
-            Check {
-                name: "workers_unaccounted".into(),
-                ok: (n > 0).then_some(bad.is_empty()),
-                detail: if bad.is_empty() {
-                    format!(
-                        "{n} worker(s), each within {} unaccounted",
-                        limit_text(UNACCOUNTED_BASE, secs)
-                    )
-                } else {
-                    format!(
-                        "over {} unaccounted: {}",
-                        limit_text(UNACCOUNTED_BASE, secs),
-                        bad.join("; ")
-                    )
-                },
-            }
-        }
-        None => Check {
-            name: "workers_unaccounted".into(),
-            ok: None,
-            detail: "the workers' section is off".into(),
-        },
-    });
-    // inner stages: at least 90% of handle
-    out.push(match r.workers.taken() {
-        Some(cs) => {
-            let known: Vec<(&str, f64)> = cs
-                .iter()
-                .filter_map(|c| c.inner_coverage.map(|v| (c.instance.as_str(), v)))
-                .collect();
-            let bad: Vec<String> = known
-                .iter()
-                .filter(|(_, v)| *v < 0.9)
-                .map(|(i, v)| format!("{i}: {:.1}%", v * 100.0))
-                .collect();
-            let from_api = cs
-                .iter()
-                .filter(|c| c.workers.is_empty() && !c.inner.is_empty())
-                .count();
-            Check {
-                name: "inner_stages".into(),
-                ok: (!known.is_empty()).then_some(bad.is_empty()),
-                detail: if known.is_empty() && from_api > 0 {
-                    format!(
-                        "{from_api} container(s) with the inner stages from the api ({NO_WORKERS}): \
-                         no handle to compare them with"
-                    )
-                } else if bad.is_empty() {
-                    format!("{} container(s), each at least 90% of handle", known.len())
-                } else {
-                    format!("under 90% of handle: {}", bad.join("; "))
-                },
-            }
-        }
-        None => Check {
-            name: "inner_stages".into(),
-            ok: None,
-            detail: "the workers' section is off".into(),
-        },
-    });
     // legs: the means add up within 1% (+ the scrape's share of the window)
     let legs = window_limit(LEGS_BASE, secs);
     let mut gaps: Vec<(String, f64)> = vec![];
@@ -884,17 +801,7 @@ fn all_rows(r: &Report) -> Vec<(String, &StageRow)> {
     }
     if let Some(cs) = r.workers.taken() {
         for c in cs {
-            for w in &c.workers {
-                push(&mut out, format!("worker {}", w.worker), &w.stages);
-                if let Some(q) = &w.queue_wait {
-                    push(
-                        &mut out,
-                        format!("worker {}", w.worker),
-                        std::slice::from_ref(q),
-                    );
-                }
-            }
-            push(&mut out, "inner".into(), &c.inner);
+            push(&mut out, format!("posting steps {}", c.instance), &c.inner);
         }
     }
     if let Some(a) = r.api.stages.taken() {
@@ -918,8 +825,8 @@ fn all_rows(r: &Report) -> Vec<(String, &StageRow)> {
     out
 }
 
-/// "Where the time went": each consumer's mean accept → applied by leg, and the workers' and
-/// the api's top stages.
+/// "Where the time went": each consumer's mean accept → applied by leg, and the posting
+/// steps' and the api's top stages.
 pub fn summary(r: &Report) -> Vec<String> {
     let mut out = vec![];
     if let Some(cs) = r.legs.consumers.taken() {
@@ -949,15 +856,17 @@ pub fn summary(r: &Report) -> Vec<String> {
         ));
     }
     if let Some(cs) = r.workers.taken() {
+        // each step's time over all processes' posting time
+        let all: f64 = cs.iter().map(|c| c.inner_s).sum();
         let mut by: BTreeMap<String, f64> = BTreeMap::new();
-        let mut n = 0.0;
-        for w in cs.iter().flat_map(|c| &c.workers) {
-            n += 1.0;
-            for s in &w.stages {
-                *by.entry(s.stage.clone()).or_default() += s.share.unwrap_or(0.0);
-            }
+        for s in cs.iter().flat_map(|c| &c.inner) {
+            *by.entry(s.stage.clone()).or_default() += s.sum_s;
         }
-        let mut v: Vec<(String, f64)> = by.into_iter().map(|(s, x)| (s, x / n)).collect();
+        let mut v: Vec<(String, f64)> = by
+            .into_iter()
+            .filter(|_| all > 0.0)
+            .map(|(s, x)| (s, x / all))
+            .collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1));
         let top: Vec<String> = v
             .iter()
@@ -965,7 +874,7 @@ pub fn summary(r: &Report) -> Vec<String> {
             .map(|(s, x)| format!("{s} {:.0}%", x * 100.0))
             .collect();
         if !top.is_empty() {
-            out.push(format!("workers' wall time: {}", top.join(", ")));
+            out.push(format!("batch-worker stages: {}", top.join(", ")));
         }
     }
     if let Some(a) = r.api.stages.taken() {
@@ -1038,21 +947,21 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         Some(p) => sections::series(p, span.at_s).await.ok(),
         None => None,
     };
-    // with no worker (A), a container's only rows are the ledger's inner stages, from the api
+    // the posting steps of each process that decided: the batch workers' and the api's
     let workers: Section<Vec<WorkerContainer>> = from_prom!(
         p => sections::workers(p, span, &depth, &hosts),
-        "no worker stages in the window"
+        "no posting steps in the window"
     );
     let consumer_legs: Section<Vec<ConsumerLegs>> =
         from_prom!(p => sections::legs(p, span), "no event legs in the window");
     let split = match (prom, consumer_legs.taken(), workers.taken()) {
         (Some(p), Some(l), Some(w)) => match sections::split(p, span, l, w).await {
             Ok(Some(s)) => Section::Taken(s),
-            Ok(None) => Section::Off("no ledger_to_kafka leg or no handle in the window".into()),
+            Ok(None) => Section::Off("no ledger_to_kafka leg or no posting in the window".into()),
             Err(e) => Section::Off(e),
         },
         (None, ..) => Section::Off(off("")),
-        _ => Section::Off("needs both the event legs and the workers' inner stages".into()),
+        _ => Section::Off("needs both the event legs and the posting steps".into()),
     };
     let observer = match profiler.legs() {
         Some(l) => Section::Taken(observer_legs(&l)),
@@ -1112,7 +1021,7 @@ pub async fn build(src: Sources<'_>, run: &Run, results: &Value) -> Report {
         statements: if !taken(super::PG_STAT_STATEMENTS) {
             Section::Off("pg_stat_statements was off".into())
         } else if api_statements.is_empty() {
-            Section::Off("the intake's statements are not among the top 20".into())
+            Section::Off(API_ONLY_LEDGER.into())
         } else {
             Section::Taken(api_statements)
         },

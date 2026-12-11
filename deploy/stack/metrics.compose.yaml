@@ -5,7 +5,7 @@
 #       --profile metrics up -d        (deploy/stack/metrics-up does this and the checks)
 #
 # What it relies on in compose.yaml (plan 10's, checked against it as built):
-#   services   api, api-extra, worker, sweep (plan 11's ledger roles), archiver, gl, readstore, recon, connect,
+#   services   api, api-extra, batch-worker, sweep (the ledger's roles), archiver, gl, readstore, recon, connect,
 #              postgres, kafka-1, kafka-2, kafka-3
 #   Kafka      each broker's internal listener is kafka-N:9092
 #   PostgreSQL the superuser is $POSTGRES_USER (default postgres), the ledger's database is
@@ -23,7 +23,7 @@ services:
     environment: *metrics-env
   api-extra:
     environment: *metrics-env
-  worker:
+  batch-worker:
     environment: *metrics-env
   sweep:
     environment: *metrics-env

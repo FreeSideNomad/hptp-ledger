@@ -248,10 +248,12 @@ mod tests {
         let busy = endpoint(StatusCode::CONFLICT).await;
         let targets = At(vec![
             ("api".into(), ok),
-            ("worker".into(), missing),
+            ("batch-worker".into(), missing),
             ("gl".into(), busy),
         ]);
-        let roles: Vec<String> = ["api", "worker", "gl", "recon"].map(String::from).to_vec();
+        let roles: Vec<String> = ["api", "batch-worker", "gl", "recon"]
+            .map(String::from)
+            .to_vec();
         let f = fetch_all(&targets, &roles, 1).await;
         assert_eq!(f[0].outcome, Outcome::Taken);
         assert_eq!(f[0].svg, b"<svg>flame</svg>");

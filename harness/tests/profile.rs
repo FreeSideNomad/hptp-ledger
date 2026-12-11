@@ -193,7 +193,7 @@ fn the_profiling_settings_are_read() {
     let t = format!(
         "api_replicas = 3\napi_db_connections = 16\nprepared_statements = true\n{}\
          [profiling]\nenabled = true\nwindow = \"run\"\nauto_explain_ms = 20\n\
-         auto_explain_sample = 0.5\nwait_sample_hz = 5\ncpu_roles = [\"api\", \"worker\"]\n\
+         auto_explain_sample = 0.5\nwait_sample_hz = 5\ncpu_roles = [\"api\", \"batch-worker\"]\n\
          cpu_seconds = 10\n",
         text("America/Toronto", "2027-01-05", "2027-01-20")
     );
@@ -208,10 +208,17 @@ fn the_profiling_settings_are_read() {
             auto_explain_ms: 20,
             auto_explain_sample: 0.5,
             wait_sample_hz: 5,
-            cpu_roles: vec!["api".into(), "worker".into()],
+            cpu_roles: vec!["api".into(), "batch-worker".into()],
             cpu_seconds: 10,
         }
     );
+}
+
+/// Batch intake, Task 10: the flame-graphable roles name `batch-worker`, not `worker`.
+#[test]
+fn the_cpu_roles_name_the_batch_worker() {
+    assert!(harness::profile::CPU_ROLES.contains(&"batch-worker"));
+    assert!(!harness::profile::CPU_ROLES.contains(&"worker"));
 }
 
 #[test]
@@ -231,6 +238,8 @@ fn profiling_settings_out_of_range_are_refused() {
         table("cpu_seconds = 0"),
         table("auto_explain_ms = 3600001"),
         table("cpu_roles = [\"nope\"]"),
+        // the per-command worker role is gone (batch intake, Task 10)
+        table("cpu_roles = [\"worker\"]"),
         table("window = \"sometimes\""),
         table("colour = \"blue\""),
     ] {

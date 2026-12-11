@@ -437,6 +437,7 @@ fn with_history(profile: Profile, h: u32) -> Profile {
     let shape = WorkerShape {
         workers: 4,
         containers: 8,
+        group: 10,
     };
     o.apply(profile, None, shape).0
 }

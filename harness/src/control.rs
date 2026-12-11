@@ -133,9 +133,13 @@ impl From<Shape> for Load {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
+    /// The batch workers per batch-worker container (`BATCH_WORKERS`).
     pub workers: Option<u32>,
-    /// The worker containers (plan 11; the deployed stack only).
+    /// The batch-worker containers (the deployed stack only).
     pub worker_containers: Option<u32>,
+    /// Each batch worker's group, 1–50 (`BATCH_GROUP`; the deployed stack only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_group: Option<u32>,
     pub accounts: Option<u32>,
     pub commands_per_day: Option<u32>,
     pub shape: Option<Shape>,
@@ -200,7 +204,8 @@ impl ProfilingOverrides {
 
 impl Overrides {
     /// Each override within its range (design, "The control API"): workers 1–64,
-    /// worker_containers 1–8 and their product at most [`MAX_WORKERS_TOTAL`], the database
+    /// worker_containers 1–8 and their product at most [`MAX_WORKERS_TOTAL`], batch_group
+    /// 1–50, the database
     /// connections within [`MAX_CONNECTIONS`] ([`check_total`]), accounts 1–1,000,000,
     /// commands_per_day 1–1,000, c ≥ 1, rate > 0.
     pub fn validate(&self) -> Result<(), String> {
@@ -212,6 +217,7 @@ impl Overrides {
         };
         range("workers", self.workers, 1, 64)?;
         range("worker_containers", self.worker_containers, 1, 8)?;
+        range("batch_group", self.batch_group, 1, MAX_BATCH_GROUP)?;
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
         // the shape it needs, and its history days: the start checks ([`staircase_checks`])
@@ -237,6 +243,7 @@ impl Overrides {
             WorkerShape {
                 workers: self.workers.unwrap_or(1),
                 containers: self.worker_containers.unwrap_or(1),
+                group: self.batch_group.unwrap_or(BATCH_GROUP),
             },
             replicas,
             connections,
@@ -256,11 +263,12 @@ impl Overrides {
     }
 
     /// The run's worker shape: the overrides over the stack's default (`default`: its workers
-    /// per container, and [`Backend::default_worker_containers`]).
+    /// per container, [`Backend::default_worker_containers`] and [`BATCH_GROUP`]).
     pub fn worker_shape(&self, default: WorkerShape) -> WorkerShape {
         WorkerShape {
             workers: self.workers.unwrap_or(default.workers),
             containers: self.worker_containers.unwrap_or(default.containers),
+            group: self.batch_group.unwrap_or(default.group),
         }
     }
 
@@ -308,6 +316,7 @@ impl Overrides {
         let WorkerShape {
             workers,
             containers: worker_containers,
+            group: batch_group,
         } = self.worker_shape(default);
         let params = Params {
             profile: profile.name.clone(),
@@ -315,6 +324,7 @@ impl Overrides {
             workers,
             worker_containers,
             workers_total: workers * worker_containers,
+            batch_group,
             accounts: profile.accounts,
             commands_per_day: profile.commands_per_day,
             shape: profile.load.into(),
@@ -357,16 +367,21 @@ pub fn report_file_type(name: &str) -> Option<&'static str> {
     ok.then_some("image/svg+xml")
 }
 
-/// A deployed run's worker containers unless it overrides `worker_containers`: the profiling
-/// runs' winner, 4 workers × 8 containers (a third of 4 × 4's queue depth). Not `.env`'s
+/// A deployed run's batch-worker containers unless it overrides `worker_containers`: one
+/// container of 8 batch workers (docs/design/batch-intake.md). Not `.env`'s
 /// `WORKER_CONTAINERS`, which is only what `make up` starts.
-pub const RUN_WORKER_CONTAINERS: u32 = 8;
+pub const RUN_WORKER_CONTAINERS: u32 = 1;
+
+/// Each batch worker's group unless a run overrides `batch_group` (`BATCH_GROUP`'s default in
+/// the service and in compose.yaml), and its most.
+pub const BATCH_GROUP: u32 = 10;
+pub const MAX_BATCH_GROUP: u32 = 50;
 
 /// The most pool connections (`api_db_connections`) a local run's in-process api may have
 /// (mechanism A: the local stack's one api decides each command on its pool).
 pub const LOCAL_MAX_API_DB_CONNECTIONS: u32 = 8;
 
-/// The most intake workers a run may have in all (`workers` × `worker_containers`).
+/// The most batch workers a run may have in all (`workers` × `worker_containers`).
 pub const MAX_WORKERS_TOTAL: u32 = 128;
 
 /// The deployed PostgreSQL's `max_connections`: `deploy/stack/compose.yaml`, the `postgres`
@@ -390,16 +405,25 @@ pub const MAX_CONNECTIONS: u32 = 300;
 /// [`API_FIXED_CONNECTIONS`] in [`check_total`]'s api term, not counted here.
 pub const HEADROOM_CONNECTIONS: u32 = 16;
 
+/// Each api's batch upload pool: `BATCH_UPLOAD_CONNECTIONS`, which compose.yaml sets to this
+/// value on every api (the service's default too; it accepts up to 16, which this budget
+/// would not count). Change both together.
+pub const BATCH_UPLOAD_CONNECTIONS: u32 = 2;
+
 /// Each api's connections besides its pool (`API_DB_CONNECTIONS`): the operator one, the query
 /// one (`QUERY_ADDR`: the account UI's read-only connection, opened on first use), the batch
-/// upload pool (`BATCH_UPLOAD_CONNECTIONS`, default 2) and the batch read pool
+/// upload pool ([`BATCH_UPLOAD_CONNECTIONS`]) and the batch read pool
 /// (`service::app::BATCH_READ_CONNECTIONS`, 2).
-pub const API_FIXED_CONNECTIONS: u32 = 6;
+pub const API_FIXED_CONNECTIONS: u32 = 2 + BATCH_UPLOAD_CONNECTIONS + 2;
+
+/// Each batch-worker container's connections besides its workers' (one each): the batch
+/// monitor's, and at most one transient one that counts a failed pass
+/// (`intake::batch::worker`).
+pub const BATCH_WORKER_CONTAINER_EXTRA: u32 = 2;
 
 /// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
-/// `workers × worker_containers` (one connection per batch worker; no per-command worker is
-/// left) `+ api_replicas × (api_db_connections +` [`API_FIXED_CONNECTIONS`]`) +`
-/// [`HEADROOM_CONNECTIONS`]. Or why not.
+/// `worker_containers × (workers +` [`BATCH_WORKER_CONTAINER_EXTRA`]`) + api_replicas ×
+/// (api_db_connections +` [`API_FIXED_CONNECTIONS`]`) +` [`HEADROOM_CONNECTIONS`]. Or why not.
 pub fn check_total(
     shape: WorkerShape,
     api_replicas: u32,
@@ -408,6 +432,7 @@ pub fn check_total(
     let WorkerShape {
         workers: w,
         containers: n,
+        ..
     } = shape;
     let total = w * n;
     if total > MAX_WORKERS_TOTAL {
@@ -416,13 +441,15 @@ pub fn check_total(
         ));
     }
     let (r, c) = (api_replicas, api_db_connections);
-    let connections = total + r * (c + API_FIXED_CONNECTIONS) + HEADROOM_CONNECTIONS;
+    let extra = n * BATCH_WORKER_CONTAINER_EXTRA;
+    let connections = total + extra + r * (c + API_FIXED_CONNECTIONS) + HEADROOM_CONNECTIONS;
     if connections > MAX_CONNECTIONS {
         return Err(format!(
-            "batch workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator + 1 query \
-             + 2 batch upload + 2 batch read) + \
-             {HEADROOM_CONNECTIONS} for the rest of the stack = {connections} database \
-             connections, above PostgreSQL's max_connections {MAX_CONNECTIONS}"
+            "workers {w} × worker_containers {n} + {n} × (1 monitor + 1 failed-pass count) + \
+             api_replicas {r} × (api_db_connections {c} + 1 operator + 1 query + \
+             {BATCH_UPLOAD_CONNECTIONS} batch upload + 2 batch read) + {HEADROOM_CONNECTIONS} \
+             for the rest of the stack = {connections} database connections, above \
+             PostgreSQL's max_connections {MAX_CONNECTIONS}"
         ));
     }
     Ok(())
@@ -485,11 +512,18 @@ pub fn staircase_checks(profile: &Profile, history: Option<u32>) -> Result<(), S
     Ok(())
 }
 
-/// A run's workers: `workers` per container, in `containers` worker containers (plan 11).
+/// A run's batch workers: `workers` per container, in `containers` batch-worker containers,
+/// each deciding `group` lines a transaction (`BATCH_GROUP`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerShape {
     pub workers: u32,
     pub containers: u32,
+    #[serde(default = "batch_group")]
+    pub group: u32,
+}
+
+fn batch_group() -> u32 {
+    BATCH_GROUP
 }
 
 impl Params {
@@ -497,6 +531,7 @@ impl Params {
         WorkerShape {
             workers: self.workers,
             containers: self.worker_containers,
+            group: self.batch_group,
         }
     }
 }
@@ -506,11 +541,14 @@ impl Params {
 pub struct Params {
     pub profile: String,
     pub seed: u64,
-    /// Intake workers per worker container.
+    /// Batch workers per batch-worker container (`BATCH_WORKERS`).
     pub workers: u32,
     pub worker_containers: u32,
     /// `workers` × `worker_containers`.
     pub workers_total: u32,
+    /// Each batch worker's group (`BATCH_GROUP`); 10 in an older `results.json`.
+    #[serde(default = "batch_group")]
+    pub batch_group: u32,
     pub accounts: u32,
     pub commands_per_day: u32,
     pub shape: Shape,
@@ -891,10 +929,10 @@ pub struct StackStatus {
 /// What runs a profile on a stack.
 pub trait Backend: Send + Sync + 'static {
     fn kind(&self) -> StackKind;
-    /// The service's intake workers when no override sets them.
+    /// The service's batch workers when no override sets them.
     fn default_workers(&self) -> u32;
-    /// The worker containers when no override sets them: one on the local stack (the ledger
-    /// runs in-process), [`RUN_WORKER_CONTAINERS`] on the deployed one.
+    /// The batch-worker containers when no override sets them: one on the local stack (the
+    /// ledger runs in-process), [`RUN_WORKER_CONTAINERS`] on the deployed one.
     fn default_worker_containers(&self) -> u32 {
         match self.kind() {
             StackKind::Local => 1,
@@ -906,6 +944,7 @@ pub trait Backend: Send + Sync + 'static {
         WorkerShape {
             workers: self.default_workers(),
             containers: self.default_worker_containers(),
+            group: BATCH_GROUP,
         }
     }
     /// The stack's container limits, as recorded with a run (`"none"` in `Local`).
@@ -1236,6 +1275,11 @@ impl RunControl {
             return Err(ControlError::BadOverride(format!(
                 "worker_containers {n}: the local stack runs the ledger in-process, one worker \
                  container only"
+            )));
+        }
+        if let (StackKind::Local, Some(g)) = (backend.kind(), overrides.batch_group) {
+            return Err(ControlError::BadOverride(format!(
+                "batch_group {g}: the deployed stack only"
             )));
         }
         if backend.kind() == StackKind::Local {
@@ -2201,24 +2245,26 @@ mod tests {
         run.until_stopped().await;
     }
 
-    /// The deployed stack's default shape: 4 workers × [`RUN_WORKER_CONTAINERS`].
+    /// The deployed stack's default shape: 8 batch workers × [`RUN_WORKER_CONTAINERS`] (1).
     const SHAPE: WorkerShape = WorkerShape {
-        workers: 4,
+        workers: 8,
         containers: RUN_WORKER_CONTAINERS,
+        group: BATCH_GROUP,
     };
 
     #[test]
-    fn a_runs_default_shape_is_4_by_8_and_fits_the_connection_budget() {
+    fn a_runs_default_shape_is_8_by_1_and_fits_the_connection_budget() {
         let o = Overrides::default();
         assert_eq!(
             o.worker_shape(SHAPE),
             WorkerShape {
-                workers: 4,
-                containers: 8
+                workers: 8,
+                containers: 1,
+                group: 10,
             }
         );
-        // the stack's defaults: 4 × 8 workers, one api with API_DB_CONNECTIONS 8:
-        // 32 + 1 × (8 + 6 fixed) + 16 = 62
+        // the stack's defaults: 8 batch workers + 2 in one container, one api with
+        // API_DB_CONNECTIONS 8: 10 + 1 × (8 + 6 fixed) + 16 = 40
         assert!(check_total(SHAPE, 1, 8).is_ok());
         let given: Overrides = serde_json::from_value(json!({ "worker_containers": 2 })).unwrap();
         assert_eq!(given.worker_shape(SHAPE).containers, 2);
@@ -2332,33 +2378,41 @@ mod tests {
         assert!(ok.validate().is_ok());
     }
 
-    /// Final review A, I1: workers × containers + api_replicas × (api_db_connections + 1) +
-    /// the stack's fixed connections must fit PostgreSQL's `max_connections`.
+    /// Batch intake, Task 10: each batch-worker container opens `workers` pass connections, 1
+    /// monitor and at most 1 transient one (a failed pass's count); each api its pool and
+    /// [`API_FIXED_CONNECTIONS`]; the rest of the stack [`HEADROOM_CONNECTIONS`]. Together at
+    /// most PostgreSQL's `max_connections`.
     #[test]
-    fn the_connection_budget_refuses_a_stack_past_max_connections() {
+    fn the_connection_budget_counts_batch_workers_monitors_and_upload_connections() {
         let shape = |workers, containers| WorkerShape {
             workers,
             containers,
+            group: BATCH_GROUP,
         };
         assert_eq!(MAX_CONNECTIONS, 300);
         assert_eq!(HEADROOM_CONNECTIONS, 16);
         // each api: 1 operator + 1 query + 2 batch upload + 2 batch read
         assert_eq!(API_FIXED_CONNECTIONS, 6);
-        // today's largest worker shape with one api and one connection fits
-        assert!(check_total(shape(64, 2), 1, 1).is_ok());
-        // 4 + 4 × (64 + 6 fixed) + 16 = 300 fits; one more worker does not
-        assert!(check_total(shape(4, 1), 4, 64).is_ok());
-        let e = check_total(shape(5, 1), 4, 64).unwrap_err();
+        assert_eq!(BATCH_UPLOAD_CONNECTIONS, 2);
+        // each batch-worker container: its workers + 1 monitor + 1 transient
+        assert_eq!(BATCH_WORKER_CONTAINER_EXTRA, 2);
+        // 8 × 1 + 2 + 1 × (8 + 6) + 16 = 40
+        assert!(check_total(shape(8, 1), 1, 8).is_ok());
+        // exactly 300: 10 × 1 + 2 + 4 × (62 + 6) + 16 = 12 + 272 + 16
+        assert!(check_total(shape(10, 1), 4, 62).is_ok());
+        // one more batch worker: 301
+        let e = check_total(shape(11, 1), 4, 62).unwrap_err();
         assert!(e.contains("301") && e.contains("300"), "{e}");
-        assert!(!e.contains("listener"), "{e}");
-        // the review's P3 case: 64 workers and 4 apis of 64 connections each
-        assert!(check_total(shape(64, 1), 4, 64).is_err());
+        assert!(e.contains("monitor"), "{e}");
+        // one more container of 10 is 12 more: 16 × 8 + 16 + 4 × (34 + 6) + 16 = 320
+        assert!(check_total(shape(16, 8), 4, 34).is_err());
+        // 16 × 8 + 16 + 2 × (34 + 6) + 16 = 240
+        assert!(check_total(shape(16, 8), 2, 34).is_ok());
         // the workers' own limit still holds
-        assert!(check_total(shape(64, 3), 1, 1).is_err());
-        // sync-posting's shapes (one api): 32 idle workers + 32 + 6 fixed + 16, and the
-        // default 32 workers + 8 + 6 + 16
-        assert!(check_total(shape(8, 4), 1, 32).is_ok());
-        assert!(check_total(shape(4, 8), 1, 8).is_ok());
+        assert!(
+            check_total(shape(64, 3), 1, 1).is_err(),
+            "over MAX_WORKERS_TOTAL"
+        );
         // the overrides alone refuse a combination that cannot fit even with one worker
         let o = Overrides {
             api_replicas: Some(8),
@@ -2366,6 +2420,29 @@ mod tests {
             ..Overrides::default()
         };
         assert!(o.validate().is_err());
+    }
+
+    /// Batch intake, Task 10: `batch_group` 1–50 (`BATCH_GROUP`), 10 unless overridden.
+    #[test]
+    fn the_batch_group_override_is_validated_and_reaches_the_params() {
+        let o = |v: Value| serde_json::from_value::<Overrides>(v).unwrap();
+        for bad in [json!({ "batch_group": 0 }), json!({ "batch_group": 51 })] {
+            let e = o(bad.clone()).validate().unwrap_err();
+            assert!(e.contains("batch_group"), "{bad}: {e}");
+        }
+        let profile = Profile::load(crate::stack::profiles_dir().join("baseline.toml")).unwrap();
+        let (_, params) = Overrides::default().apply(profile.clone(), None, SHAPE);
+        assert_eq!(params.batch_group, 10);
+        let given = o(json!({ "batch_group": 20 }));
+        assert!(given.validate().is_ok());
+        let (_, params) = given.apply(profile, None, SHAPE);
+        assert_eq!(params.batch_group, 20);
+        assert_eq!(params.worker_shape().group, 20);
+        // an older results.json has none: the default
+        let mut v = serde_json::to_value(&params).unwrap();
+        v.as_object_mut().unwrap().remove("batch_group");
+        let back: Params = serde_json::from_value(v).unwrap();
+        assert_eq!(back.batch_group, 10);
     }
 
     /// Profiling plan, Task 10: `api_replicas` 1–8, `api_db_connections` 1–64,

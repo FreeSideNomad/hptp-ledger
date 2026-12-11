@@ -1,6 +1,6 @@
 # Metrics for the load harness UI (plan 10b, Task 3)
 
-Prometheus scrapes the ledger (its `api`, `worker` and `sweep` containers), the four consumers, PostgreSQL, Kafka and Kafka Connect at one
+Prometheus scrapes the ledger (its `api`, `batch-worker` and `sweep` containers), the four consumers, PostgreSQL, Kafka and Kafka Connect at one
 second, for the UI's queries (`ui/src/prom/queries.ts`). The UI, served by the `load` service on
 `http://127.0.0.1:8090/`, reaches Prometheus through its own `/prom/*` (`PROM_URL`,
 `http://prometheus:9090` in the stack). It is an override of plan 10's
@@ -73,7 +73,7 @@ and `pg_replication_slots_slot_confirmed_flush_lsn`, labels `slot_name`, `slot_t
 
    Eight jobs, each 1: `ledger`, `archiver`, `gl`, `readstore`, `recon`, `postgres`, `kafka`, `connect`.
    The `ledger` job has one target per container of the ledger's roles (plan 11): `sweep:9100`, and
-   the `api`, each `api-extra` and each `worker` container by its address (`dns_sd_configs` on the
+   the `api`, each `api-extra` and each `batch-worker` container by its address (`dns_sd_configs` on the
    service names), so with `WORKER_CONTAINERS=N` and `API_EXTRA=M` it has N + M + 2 targets, each its
    own `instance`.
    If `connect` is the one at 0 or `debezium_metrics_*` is empty, run

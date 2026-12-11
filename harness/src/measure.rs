@@ -534,7 +534,7 @@ struct Inner {
     outputs: BTreeMap<(i32, Date), Outputs>,
     queue: Queue,
     max_queue: Option<i64>,
-    /// The queue's depth (parked ones apart) every second it was sampled: `[[t, depth]]`.
+    /// The batch queue's depth every second it was sampled: `[[t, depth]]`.
     queue_series: BTreeMap<i64, i64>,
     lag: Lag,
     max_lag: Lag,

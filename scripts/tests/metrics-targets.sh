@@ -26,7 +26,7 @@ fixture() {
     printf '],"droppedTargets":[]}}\n'
 }
 
-# the ten targets of a healthy stack: eight jobs, the ledger's with api, sweep and one worker
+# the ten targets of a healthy stack: eight jobs, the ledger's with api, sweep and one batch-worker
 healthy='prometheus localhost:9090 up
 kafka-exporter kafka-exporter:9308 up
 postgres postgres_exporter:9187 up

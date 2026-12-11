@@ -1,6 +1,6 @@
 # The deployed stack for the load harness (plan 10 spec, "The two stacks"): three KRaft
 # brokers, Kafka Connect, PostgreSQL with pgmq, MinIO, MongoDB, a one-shot init, the ledger's
-# four role services (plan 11: `migrate`, `api`, `worker`, `sweep`) and its four consumers from
+# role services (`migrate`, `api`, `api-extra`, `batch-worker`, `sweep`) and its four consumers from
 # one image (`hptp <role>`), and in the profile `load` the load harness's control API and its web
 # UI from that image too. Every port is on 127.0.0.1.
 #
@@ -10,11 +10,15 @@
 #   make down                    # ... --profile load down -v: the next run needs a new stack
 #
 # Settings shared by the containers are in .env beside this file; `GL_FIRST_DAY` there is the
-# profile's first day. `PRODUCT_PATH` (the ledger's), `WORKERS` (intake workers per worker
-# container) and `WORKER_CONTAINERS` (the worker service's replicas) come from the environment:
-# the harness sets them on every compose call. Change the worker shape with
-# `up -d --no-deps worker`: a bare `up -d` would run the one-shot `migrate` and `init` again.
-# See README.md.
+# profile's first day. `PRODUCT_PATH` (the ledger's), `WORKERS` (batch workers per batch-worker
+# container, its `BATCH_WORKERS`), `WORKER_CONTAINERS` (the batch-worker service's replicas) and
+# `BATCH_GROUP` come from the environment: the harness sets them on every compose call. Change
+# the batch-worker shape with `up -d --no-deps batch-worker`: a bare `up -d` would run the
+# one-shot `migrate` and `init` again. See README.md.
+#
+# PostgreSQL's 300 connections are budgeted by the harness (`harness::control::check_total`):
+# each batch-worker container's workers + 1 monitor + 1 failed-pass count, each api's pool +
+# 6 (operator, query, BATCH_UPLOAD_CONNECTIONS 2, 2 batch reads), and 16 for the rest.
 name: hptp-stack
 
 # The ledger's roles and the consumers use the image the `api` service pulls or builds (`up
@@ -86,8 +90,13 @@ x-ledger-env: &ledger-env
   # environment when set there, and unset in the containers otherwise
   PPROF:
 
-# `api`'s, `worker`'s and `sweep`'s /health (each role's HEALTH_ADDR, or api's intake port, is
-# 8080 in its container); a worker answers 200 once all its connections are open
+# `api`'s, `batch-worker`'s and `sweep`'s /health (each role's HEALTH_ADDR, or api's intake port,
+# is 8080 in its container)
+# Each api's batch upload pool: the harness's connection budget counts 2 per api
+# (`harness::control::BATCH_UPLOAD_CONNECTIONS`); change both together
+x-batch-upload-env: &batch-upload-env
+  BATCH_UPLOAD_CONNECTIONS: "2"
+
 x-ledger-health: &ledger-health
   test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
   interval: 2s
@@ -121,8 +130,8 @@ services:
 
   postgres:
     image: ghcr.io/pgmq/pg17-pgmq:v1.13.2
-    # logical decoding for Debezium; 300 connections (plan 11's worker containers); the rest
-    # sized for one host
+    # logical decoding for Debezium; 300 connections (harness::control::MAX_CONNECTIONS: the
+    # harness budgets a run's batch workers and apis within it); the rest sized for one host
     command:
       - postgres
       - -c
@@ -251,7 +260,7 @@ services:
       postgres: { condition: service_healthy }
     environment: *ledger-env
 
-  # Submissions and the operator API: the one ledger service with published ports
+  # Submissions, batch uploads and the operator API: the one ledger service with published ports
   api:
     <<: *platform
     pull_policy: missing
@@ -268,7 +277,7 @@ services:
       <<: *after-migrate
     stop_grace_period: 10s
     environment:
-      <<: *ledger-env
+      <<: [*ledger-env, *batch-upload-env]
       # the account UI's query API, on a listener and a read-only connection of its own
       QUERY_ADDR: 0.0.0.0:8082
     ports:
@@ -290,24 +299,26 @@ services:
     depends_on:
       <<: *after-migrate
     stop_grace_period: 10s
-    environment: *ledger-env
+    environment:
+      <<: [*ledger-env, *batch-upload-env]
     healthcheck: *ledger-health
 
-  # The intake workers: WORKER_CONTAINERS containers of WORKERS workers each, 8 × 4 by default
-  # (the profiling runs: 4 workers × 8 containers cut the queue depth to a third of 4 × 4's).
-  # The replica count is set only here (never `--scale`, which a later `up -d` would undo).
-  worker:
+  # The batch workers: WORKER_CONTAINERS containers of WORKERS batch workers each (BATCH_WORKERS),
+  # 1 × 8 by default (docs/design/batch-intake.md). The replica count is set only here (never
+  # `--scale`, which a later `up -d` would undo).
+  batch-worker:
     <<: *platform
-    command: ["worker"]
+    command: ["batch-worker"]
     restart: unless-stopped
     deploy:
-      replicas: ${WORKER_CONTAINERS:-8}
+      replicas: ${WORKER_CONTAINERS:-1}
     depends_on:
       <<: *after-migrate
     stop_grace_period: 45s
     environment:
       <<: *ledger-env
-      WORKERS: ${WORKERS:-4}
+      BATCH_WORKERS: ${WORKERS:-8}
+      BATCH_GROUP: ${BATCH_GROUP:-10}
     healthcheck: *ledger-health
 
   # The day-end sweep: one container
@@ -476,7 +487,7 @@ services:
       HPTP_REPO_DIR: ${HPTP_REPO_DIR:-}
       HPTP_STACK_NETWORK: "1"
       # the compose project this stack runs as: the harness's own compose calls (faults, resets,
-      # worker shape, api replicas) act on it and on no other stack on the Docker daemon
+      # batch-worker shape, api replicas) act on it and on no other stack on the Docker daemon
       COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-hptp-stack}
       # the image its own compose calls (restarts, api replicas) must keep using
       HPTP_IMAGE: ${HPTP_IMAGE:-ghcr.io/freesidenomad/hptp-ledger:latest}

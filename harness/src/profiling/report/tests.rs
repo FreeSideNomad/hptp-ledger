@@ -70,8 +70,8 @@ fn canned() -> Canned {
         ("count({__name__=~\".+\"})", "series_all.json"),
         ("_events_total\"}[", "events_total.json"),
         (
-            "hptp_worker_stage_seconds_count{stage=\"handle\"}",
-            "handles.json",
+            "hptp_worker_stage_seconds_count{stage=\"lock_command\"}",
+            "postings.json",
         ),
         (
             "hptp_sweep_stage_seconds_count{stage=\"roll\"}",
@@ -83,14 +83,6 @@ fn canned() -> Canned {
         ),
     ];
     let range = [
-        (
-            "hptp_worker_stage_seconds_sum{worker!=\"\"}",
-            "worker_range_outer_sum.json",
-        ),
-        (
-            "hptp_worker_stage_seconds_count{worker!=\"\"}",
-            "worker_range_outer_count.json",
-        ),
         (
             "hptp_worker_stage_seconds_sum{worker=\"\"}",
             "worker_range_inner_sum.json",
@@ -199,11 +191,11 @@ fn run() -> Run {
             FROM_MS + i * 100,
             vec![
                 key(
-                    "worker-abc123-1",
+                    "batch-worker-abc123-1",
                     "active",
                     lock.then_some(("Lock", "tuple")),
                 ),
-                key("worker-abc123-2", "active", None),
+                key("batch-worker-abc123-2", "active", None),
                 key("api-def456-0", if i < 7 { "active" } else { "idle" }, None),
             ],
         );
@@ -232,7 +224,7 @@ fn run() -> Run {
         svg: b"<svg/>".to_vec(),
     });
     p.add_flame(flame::Flame::off(
-        "worker",
+        "batch-worker",
         Some("abc123".into()),
         "404: no profile route",
     ));
@@ -252,7 +244,7 @@ fn run() -> Run {
 fn results(state: &str, error: Value) -> Value {
     let profiling = Profiling {
         enabled: true,
-        cpu_roles: vec!["api".into(), "worker".into()],
+        cpu_roles: vec!["api".into(), "batch-worker".into()],
         ..Profiling::default()
     };
     json!({
@@ -356,62 +348,58 @@ async fn the_window_and_settings_and_series_are_stated() {
     );
 }
 
+/// Batch intake, Task 10: the batch-worker section is the ledger's posting steps per process
+/// (`hptp_worker_stage_seconds{instance, stage}`, no `worker` label); an older binary's outer
+/// stages (`worker="1"`, `stage="read"` in the fixture) are left out, and so are the old
+/// worker checks.
 #[tokio::test]
-async fn the_workers_split_shares_means_quantiles_and_unaccounted() {
+async fn the_batch_worker_stages_are_the_posting_steps_by_container() {
     let r = report().await;
-    let cs = r.workers.taken().expect("workers");
+    let cs = r.workers.taken().expect("batch-worker stages");
     assert_eq!(cs.len(), 1);
     let c = &cs[0];
+    assert_eq!(c.instance, "10.0.0.5:9100");
     assert_eq!(c.host.as_deref(), Some("abc123"));
-    let w1 = &c.workers[0];
-    assert_eq!(w1.worker, "1");
-    let read = stage(&w1.stages, "read");
-    assert!(close(read.share.unwrap(), 0.3));
-    assert!(close(read.mean_s.unwrap(), 0.05));
-    assert_eq!(read.p50_s, Some(Quantile::Value(0.05)));
-    let Some(Quantile::Value(p99)) = read.p99_s else {
-        panic!("{:?}", read.p99_s)
-    };
-    assert!(close(p99, 0.099), "{p99}");
-    // 99.5 of 100 s: 0.5% unaccounted; worker 2's 96 s: 4%, over the 100 s window's 3%
-    assert!(close(w1.unaccounted, 0.005), "{}", w1.unaccounted);
-    assert!(close(c.workers[1].unaccounted, 0.04));
-    // queue_wait is not wall time, and its p99 is past the top bucket
-    assert!(!w1.stages.iter().any(|s| s.stage == "queue_wait"));
-    let qw = w1.queue_wait.as_ref().unwrap();
-    assert_eq!(qw.p99_s, Some(Quantile::Above { above: 3600.0 }));
-    assert_eq!(qw.p50_s, Some(Quantile::Value(3600.0)));
-    // inner stages: 102 of 110 s of handle
-    assert!(close(c.handle_s, 110.0));
-    assert!(close(c.inner_coverage.unwrap(), 102.0 / 110.0));
-    assert!(close(
-        stage(&c.inner, "lock_account").share.unwrap(),
-        40.0 / 110.0
-    ));
-    // against depth, in 10 s steps: shares over the two workers' 20 s
+    // 102 s of posting steps over 1000 postings (`lock_command`'s count)
+    assert!(close(c.inner_s, 102.0), "{}", c.inner_s);
+    assert!(close(c.postings, 1000.0));
+    let la = stage(&c.inner, "lock_account");
+    assert!(close(la.share.unwrap(), 40.0 / 102.0));
+    assert!(close(la.mean_s.unwrap(), 0.04));
+    assert!(matches!(la.p50_s, Some(Quantile::Value(v)) if v > 0.025 && v < 0.05));
+    assert!(matches!(la.p99_s, Some(Quantile::Value(v)) if v > 0.05 && v <= 0.1));
+    for outer in [
+        "read",
+        "handle",
+        "ack",
+        "tsq_unread",
+        "read_empty",
+        "idle",
+        "reconnect",
+        "queue_wait",
+    ] {
+        assert!(!c.inner.iter().any(|s| s.stage == outer), "{outer}");
+    }
+    // against the queue's depth, in 10 s steps: the steps' means
     let d = &c.over_depth;
     assert_eq!(d.len(), 2);
     assert_eq!((d[0].depth, d[1].depth), (Some(1_000), Some(78_000)));
-    assert!(close(d[0].outer[0].share.unwrap(), 0.2));
-    assert!(close(d[1].outer[0].mean_s.unwrap(), 0.1));
     assert!(close(d[1].inner[0].mean_s.unwrap(), 0.05));
 
-    let check = |n: &str| r.checks.iter().find(|c| c.name == n).unwrap().clone();
-    let u = check("workers_unaccounted");
-    assert_eq!(u.ok, Some(false));
-    assert!(u.detail.contains("worker 2: 4.0%"), "{}", u.detail);
-    assert!(
-        u.detail.contains("3.00% (2% + 1 s scrape / 100 s window)"),
-        "{}",
-        u.detail
-    );
-    assert_eq!(check("inner_stages").ok, Some(true));
-    let q = check("quantiles");
-    assert!(q.detail.contains("worker 1 queue_wait p99"), "{}", q.detail);
-
+    for gone in ["workers_unaccounted", "inner_stages"] {
+        assert!(!r.checks.iter().any(|c| c.name == gone), "{gone}");
+    }
     let md = markdown::render(&r);
-    assert!(md.contains("> 3,600 s"), "{md}");
-    assert!(md.contains("| workers_unaccounted | FAIL |"), "{md}");
+    assert!(md.contains("## batch-worker stages"), "{md}");
+    assert!(md.contains("102 s over 1,000 postings"), "{md}");
+    assert!(!md.contains("unaccounted"), "{md}");
+    assert!(
+        r.summary
+            .iter()
+            .any(|l| l.starts_with("batch-worker stages: lock_account 39%")),
+        "{:?}",
+        r.summary
+    );
 }
 
 #[tokio::test]
@@ -467,7 +455,14 @@ async fn the_api_residual_accept_and_spread() {
     // time, so no residual, and it says why
     assert_eq!(res.server_ms_per_statement, None);
     assert_eq!(res.residual_ms, None);
-    assert!(res.why_not.as_ref().unwrap().contains("top 20"), "{res:?}");
+    let why = res.why_not.as_ref().unwrap();
+    assert!(why.contains("only the ledger's statements"), "{res:?}");
+    assert!(!why.contains("top 20"), "{res:?}");
+    assert!(
+        matches!(&r.api.statements, Section::Off(w) if w.contains("only the ledger's statements")),
+        "{:?}",
+        r.api.statements
+    );
     for part in [
         "wait behind other submissions on the connection",
         "the server's parse and analysis",
@@ -579,7 +574,7 @@ async fn the_database_harness_and_flame_parts() {
     let w = r.db_waits.taken().unwrap();
     let all = w
         .iter()
-        .find(|g| g.name == "worker-abc123 (all workers)")
+        .find(|g| g.name == "batch-worker-abc123 (all workers)")
         .unwrap();
     assert_eq!(all.instances, ["10.0.0.4:9100", "10.0.0.5:9100"]);
     assert_eq!(all.samples, 20);
@@ -589,7 +584,10 @@ async fn the_database_harness_and_flame_parts() {
         .find(|r| r.wait_event.as_deref() == Some("tuple"))
         .unwrap();
     assert!(close(lock.share, 0.2));
-    let one = w.iter().find(|g| g.name == "worker-abc123-1").unwrap();
+    let one = w
+        .iter()
+        .find(|g| g.name == "batch-worker-abc123-1")
+        .unwrap();
     assert_eq!(one.instances.len(), 2);
     assert_eq!(r.statements.taken().unwrap().len(), 14);
     let p = r.slow_plans.taken().unwrap();
@@ -716,6 +714,7 @@ async fn the_files_are_written_with_the_flames_and_plans() {
 async fn the_workers_round_trips_per_command_from_the_top_statements() {
     let r = report().await;
     let w = r.worker_round_trips.taken().expect("worker round trips");
+    // the postings decided: `lock_command`'s count
     assert!(close(w.commands, 1000.0));
     // worker-only: the lock, the outcome lookup and the worker's history read (500), over
     // 1000 commands; the consumers' repair read (700 calls) is not the history read
@@ -892,14 +891,12 @@ async fn the_fallback_keeps_the_database_harness_and_observer_parts() {
     assert!(r.db_waits.taken().is_some());
 }
 
-/// `workers_unaccounted` and `legs_sum` allow their base plus one scrape interval over the
-/// window: a 41 s window adds 1/41 = 2.44%, a 600 s one about nothing.
+/// `legs_sum` allows its base plus one scrape interval over the window: a 41 s window adds
+/// 1/41 = 2.44%, a 600 s one about nothing.
 #[test]
 fn the_window_limits_scale_with_the_scrape_over_the_window() {
     assert!(close(scrape_slack(41), 1.0 / 41.0));
-    assert!(close(window_limit(UNACCOUNTED_BASE, 41), 0.02 + 1.0 / 41.0));
-    assert!(0.041 <= window_limit(UNACCOUNTED_BASE, 41));
-    assert!(0.05 > window_limit(UNACCOUNTED_BASE, 41));
+    assert!(close(window_limit(LEGS_BASE, 41), 0.01 + 1.0 / 41.0));
     assert!(0.0108 <= window_limit(LEGS_BASE, 41));
     let long = window_limit(LEGS_BASE, 600);
     assert!(long > 0.01 && long < 0.0117, "{long}");
@@ -907,19 +904,11 @@ fn the_window_limits_scale_with_the_scrape_over_the_window() {
     assert_eq!(window_limit(LEGS_BASE, 0), LEGS_BASE);
 }
 
-/// The checks over a 41 s window: 4.1% unaccounted passes (2% + 2.44%), 5% fails; legs 1.08%
-/// off pass; over 600 s, legs 1.08% still pass and 1.2% fail (about the old 1%).
+/// The checks over a 41 s window: legs 1.08% off pass; over 600 s, legs 1.08% still pass and
+/// 1.2% fail (about the old 1%).
 #[tokio::test]
 async fn the_checks_use_the_windows_limits() {
     let mut r = report().await;
-    let set_unaccounted = |r: &mut Report, v: f64| {
-        let Section::Taken(cs) = &mut r.workers else {
-            panic!("no workers")
-        };
-        for w in cs.iter_mut().flat_map(|c| c.workers.iter_mut()) {
-            w.unaccounted = v;
-        }
-    };
     let set_gaps = |r: &mut Report, v: f64| {
         if let Section::Taken(cs) = &mut r.legs.consumers {
             for c in cs.iter_mut() {
@@ -932,20 +921,6 @@ async fn the_checks_use_the_windows_limits() {
     };
     let check = |r: &Report, n: &str| checks(r).into_iter().find(|c| c.name == n).unwrap();
     r.window.seconds = 41;
-
-    set_unaccounted(&mut r, 0.041);
-    let u = check(&r, "workers_unaccounted");
-    assert_eq!(u.ok, Some(true), "{}", u.detail);
-    assert!(
-        u.detail
-            .contains("within 4.44% (2% + 1 s scrape / 41 s window)"),
-        "{}",
-        u.detail
-    );
-    set_unaccounted(&mut r, 0.05);
-    let u = check(&r, "workers_unaccounted");
-    assert_eq!(u.ok, Some(false), "{}", u.detail);
-    assert!(u.detail.contains("over 4.44%"), "{}", u.detail);
 
     set_gaps(&mut r, 0.0108);
     let l = check(&r, "legs_sum");
@@ -971,7 +946,7 @@ async fn the_checks_use_the_windows_limits() {
 }
 
 /// Sync-posting, "What is measured": the `LWLock:WALWrite` share is read over the ledger's
-/// backends together, `api-*` (A's pool) and `worker-*`, and not over the stack's other
+/// backends together, `api-*` (A's pool) and `batch-worker-*`, and not over the stack's other
 /// connections. Neither name need exist.
 #[test]
 fn the_ledger_backends_aggregate_counts_api_and_workers() {
@@ -990,8 +965,8 @@ fn the_ledger_backends_aggregate_counts_api_and_workers() {
         counts: vec![
             c("api-h-1", walwrite, 10),
             c("api-h-1", None, 10),
-            c("worker-h-1", walwrite, 20),
-            c("worker-h-1", None, 20),
+            c("batch-worker-h-1", walwrite, 20),
+            c("batch-worker-h-1", None, 20),
             // 40 samples of the sweep, none of them WALWrite: it must not dilute the share
             c("sweep", Some(("Client", "ClientRead")), 40),
         ],
@@ -1019,7 +994,7 @@ fn the_ledger_backends_aggregate_counts_api_and_workers() {
     // the workers alone give the aggregate too; no ledger backend, no row
     let only = WaitTotals {
         samples: 1,
-        counts: vec![c("worker-h-1", walwrite, 1)],
+        counts: vec![c("batch-worker-h-1", walwrite, 1)],
         ..WaitTotals::default()
     };
     assert!(
@@ -1037,58 +1012,4 @@ fn the_ledger_backends_aggregate_counts_api_and_workers() {
             .iter()
             .all(|g| g.name != LEDGER_BACKENDS)
     );
-}
-
-/// Only the series without a `worker` label: what a run with no live worker records (sync-posting
-/// A: the ledger's inner stages come from the api, and no worker runs).
-fn without_workers(name: &str) -> Value {
-    let mut v = fixture(name);
-    let result = v["data"]["result"].as_array_mut().unwrap();
-    result.retain(|r| r["metric"]["worker"].as_str().unwrap_or("").is_empty());
-    v
-}
-
-/// Final review A, Minor 18: with no worker, the ledger's inner stages (recorded by the api
-/// without a `worker` label) are still the workers' section's `inner` rows, and the
-/// `inner_stages` check still sees them.
-#[tokio::test]
-async fn a_run_with_no_live_worker_keeps_the_apis_inner_stages() {
-    let mut prom = canned();
-    for (needle, file) in [
-        ("hptp_worker_stage_seconds_count[", "worker_count.json"),
-        ("hptp_worker_stage_seconds_sum[", "worker_sum.json"),
-        ("hptp_worker_stage_seconds_bucket[", "worker_bucket.json"),
-    ] {
-        prom = prom.instant(needle, without_workers(file));
-    }
-    let r = build(
-        Sources { prom: &prom },
-        &run(),
-        &results("passed", Value::Null),
-    )
-    .await;
-    let cs = r
-        .workers
-        .taken()
-        .unwrap_or_else(|| panic!("{:?}", r.workers));
-    assert_eq!(cs.len(), 1, "{cs:?}");
-    let c = &cs[0];
-    assert!(c.workers.is_empty(), "{:?}", c.workers);
-    let stages: Vec<&str> = c.inner.iter().map(|s| s.stage.as_str()).collect();
-    for s in ["lock_command", "decide", "write", "commit"] {
-        assert!(stages.contains(&s), "{s} in {stages:?}");
-    }
-    let decide = c.inner.iter().find(|s| s.stage == "decide").unwrap();
-    assert_eq!(decide.count, 1000.0);
-    assert!(decide.mean_s.is_some_and(|m| m > 0.0), "{decide:?}");
-    let inner = r.checks.iter().find(|c| c.name == "inner_stages").unwrap();
-    assert!(!inner.detail.contains("section is off"), "{}", inner.detail);
-    assert!(inner.detail.contains("api"), "{}", inner.detail);
-    let md = markdown::render(&r);
-    let workers = &md[md.find("## Workers").unwrap()..md.find("## api").unwrap()];
-    assert!(
-        workers.contains("no workers on this mechanism"),
-        "{workers}"
-    );
-    assert!(workers.contains("| decide |"), "{workers}");
 }

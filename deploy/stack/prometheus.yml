@@ -1,7 +1,7 @@
 # Scrape targets for the `metrics` profile (see metrics.compose.yaml). One-second resolution:
 # the load UI rates over 10 s windows. Service names are plan 10 Task 9's, the ledger's split
 # into roles by plan 11: the job `ledger` scrapes `api`, every `api-extra` container, `sweep`
-# and every `worker` container, each its own `instance` (found through Docker's DNS, so each api
+# and every `batch-worker` container, each its own `instance` (found through Docker's DNS, so each api
 # is scraped once; `api-extra` has no container at API_EXTRA=0 and gives no target).
 global:
   # harness::profiling::report::SCRAPE_INTERVAL_S is this interval (its checks' limits): change
@@ -13,7 +13,7 @@ scrape_configs:
   - job_name: ledger
     static_configs: [{ targets: ["sweep:9100"] }]
     dns_sd_configs:
-      - names: [api, api-extra, worker]
+      - names: [api, api-extra, batch-worker]
         type: A
         port: 9100
         refresh_interval: 5s

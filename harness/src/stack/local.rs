@@ -53,8 +53,9 @@ const MONGO_READER_PASSWORD: &str = "recon-secret";
 /// MongoDB's administrator, created through the localhost exception: the read store writes as it.
 const MONGO_ADMIN: &str = "harness";
 const MONGO_ADMIN_PASSWORD: &str = "harness-secret";
-/// The ledger service's intake workers, unless a run overrides them (`WORKERS`'s default).
-pub const WORKERS: usize = 4;
+/// The in-process service's batch workers (`BatchConfig::workers`, `BATCH_WORKERS`'s default 8)
+/// unless a run overrides `workers`.
+pub const WORKERS: usize = 8;
 /// The archiver's longest open batch: the last batch is written within the drain (the default
 /// 300 s would race `ci`'s 5-minute drain).
 pub const ARCHIVE_MAX_AGE: Duration = Duration::from_secs(2);
@@ -594,7 +595,7 @@ impl Local {
         Local::start_with_workers(profile, WORKERS).await
     }
 
-    /// As [`Local::start`], the service running `workers` intake workers (the control API's
+    /// As [`Local::start`], the service running `workers` batch workers (the control API's
     /// `workers` override).
     pub async fn start_with_workers(profile: &Profile, workers: usize) -> Local {
         let net = format!("harness-{}", Uuid::now_v7());

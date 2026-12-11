@@ -415,7 +415,8 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
             3,
             WorkerShape {
                 workers: 8,
-                containers: 1
+                containers: 1,
+                group: 10,
             }
         )
     );
@@ -431,7 +432,7 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
         r["params"],
         json!({
             "profile": "ci", "seed": 7, "workers": 8, "worker_containers": 1,
-            "workers_total": 8, "accounts": 50, "commands_per_day": 3,
+            "workers_total": 8, "batch_group": 10, "accounts": 50, "commands_per_day": 3,
             "shape": { "open": { "rate": 250.0 } },
             "history_days": 0, "history_commands_per_account": 0,
             "api_replicas": 1, "api_db_connections": 1, "prepared_statements": false,
@@ -1248,7 +1249,8 @@ async fn a_deployed_runs_params_carry_its_worker_shape() {
         shape,
         WorkerShape {
             workers: 32,
-            containers: 4
+            containers: 4,
+            group: 10,
         }
     );
     a.control.stop(&id).unwrap();
@@ -1328,7 +1330,8 @@ async fn the_worker_total_counts_the_stacks_default_workers() {
         shape,
         WorkerShape {
             workers: 64,
-            containers: 2
+            containers: 2,
+            group: 10,
         }
     );
     a.control.stop(&id).unwrap();

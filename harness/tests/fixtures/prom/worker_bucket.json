@@ -6,85 +6,49 @@
    {
     "metric": {
      "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "queue_wait",
-     "le": "600"
+     "job": "ledger",
+     "stage": "lock_account",
+     "le": "0.025"
     },
     "value": [
      1798797700,
-     "100"
+     "200"
     ]
    },
    {
     "metric": {
      "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "queue_wait",
-     "le": "3600"
-    },
-    "value": [
-     1798797700,
-     "300"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "queue_wait",
-     "le": "+Inf"
-    },
-    "value": [
-     1798797700,
-     "600"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "read",
-     "le": "0.01"
-    },
-    "value": [
-     1798797700,
-     "0"
-    ]
-   },
-   {
-    "metric": {
-     "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "read",
+     "job": "ledger",
+     "stage": "lock_account",
      "le": "0.05"
     },
     "value": [
      1798797700,
-     "300"
+     "900"
     ]
    },
    {
     "metric": {
      "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "read",
+     "job": "ledger",
+     "stage": "lock_account",
      "le": "0.1"
     },
     "value": [
      1798797700,
-     "600"
+     "1000"
     ]
    },
    {
     "metric": {
      "instance": "10.0.0.5:9100",
-     "worker": "1",
-     "stage": "read",
+     "job": "ledger",
+     "stage": "lock_account",
      "le": "+Inf"
     },
     "value": [
      1798797700,
-     "600"
+     "1000"
     ]
    }
   ]

@@ -267,70 +267,30 @@ pub fn render(r: &Report) -> String {
         let _ = writeln!(o, "| {} | {ok} | {} |", c.name, c.detail);
     }
 
-    o.push_str("\n## Workers (Q1)\n\n");
+    o.push_str("\n## batch-worker stages (Q1)\n\n");
     let _ = writeln!(o, "Round trips per command: {}\n", worker_trips(r));
     if let Some(cs) = section(&mut o, &r.workers) {
         for c in cs {
             let _ = writeln!(
                 o,
-                "### Container {}{}\n",
+                "### {}{}\n\nPosting steps: {} s over {} postings (share of their sum):\n",
                 c.instance,
                 c.host
                     .as_ref()
                     .map(|h| format!(" (host {h})"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                thousands(c.inner_s),
+                thousands(c.postings)
             );
-            for wk in &c.workers {
-                let _ = writeln!(
-                    o,
-                    "Worker {}: wall {} s, unaccounted {}{}\n",
-                    wk.worker,
-                    wk.wall_s,
-                    pct(Some(wk.unaccounted)),
-                    wk.queue_wait
-                        .as_ref()
-                        .map(|q| format!(
-                            "; queue_wait mean {}, p99 {}",
-                            q.mean_s.map_or("–".into(), secs),
-                            quantile_text(q.p99_s)
-                        ))
-                        .unwrap_or_default()
-                );
-                stage_table(&mut o, &wk.stages);
-            }
-            if c.workers.is_empty() {
-                let _ = writeln!(
-                    o,
-                    "Inner stages, recorded by the api ({}, so no handle to share them of):\n",
-                    super::NO_WORKERS
-                );
-            } else {
-                let _ = writeln!(
-                    o,
-                    "Inner stages (share of handle; they cover {}, decode and the rest {}):\n",
-                    pct(c.inner_coverage),
-                    pct(c.decode_remainder)
-                );
-            }
             stage_table(&mut o, &c.inner);
             if !c.over_depth.is_empty() {
-                o.push_str("Against queue depth, 10 s steps (outer share / mean):\n\n| t | depth | stages |\n|---|---:|---|\n");
+                o.push_str("Against the batch queue's depth, 10 s steps (mean):\n\n| t | depth | stages |\n|---|---:|---|\n");
                 for st in &c.over_depth {
-                    let stages: Vec<String> =
-                        st.outer
-                            .iter()
-                            .map(|x| {
-                                format!(
-                                    "{} {} / {}",
-                                    x.stage,
-                                    pct(x.share),
-                                    x.mean_s.map_or("–".into(), secs)
-                                )
-                            })
-                            .chain(st.inner.iter().map(|x| {
-                                format!("{} {}", x.stage, x.mean_s.map_or("–".into(), secs))
-                            }))
-                            .collect();
+                    let stages: Vec<String> = st
+                        .inner
+                        .iter()
+                        .map(|x| format!("{} {}", x.stage, x.mean_s.map_or("–".into(), secs)))
+                        .collect();
                     let _ = writeln!(
                         o,
                         "| {} | {} | {} |",

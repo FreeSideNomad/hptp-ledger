@@ -1,8 +1,9 @@
-# Deployed stack, run by hand (plan 11): the steady-state rate of the ledger's worker shapes,
-# fixed length. Each run overrides `workers` and `worker_containers` (POST /runs with
-# "overrides") and drives the one full-volume day long enough to read a rate; the shapes are
-# compared on published/s, worker busy time and the database's time. Small enough that opening
-# the accounts is a short warm-up and a run ends, drained and verified, in about 20 minutes.
+# Deployed stack, run by hand: the online path's steady-state rate, fixed length. It drives the
+# one full-volume day long enough to read a rate, compared on published/s, the api's time and
+# the database's time; it sends no batch, so the `workers`, `worker_containers` and
+# `batch_group` overrides (the batch workers' shape) do not change what it measures. Small
+# enough that opening the accounts is a short warm-up and a run ends, drained and verified, in
+# about 20 minutes.
 name = "baseline"
 stack = "deployed"
 seed = 20261233

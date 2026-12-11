@@ -2,14 +2,16 @@
 //! (`make up`) or by [`Deployed::reset`], and reached on its 127.0.0.1 ports. Faults are
 //! `docker compose kill` and `up -d`.
 //!
-//! The ledger runs as four services from one image (plan 11): `migrate` (one-shot), `api`
-//! (the published ports), `worker` (`WORKER_CONTAINERS` replicas, `WORKERS` each) and `sweep`.
+//! The ledger runs as four services from one image: `migrate` (one-shot), `api` (the published
+//! ports), `batch-worker` (`WORKER_CONTAINERS` replicas of `WORKERS` batch workers each, as
+//! `BATCH_WORKERS`) and `sweep`.
 //!
 //! The settings are those of `deploy/stack/.env`, each overridden by the environment of the
 //! same name, as compose reads them. The ledger's `PRODUCT_PATH`, `WORKERS`,
-//! `WORKER_CONTAINERS`, `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS` are this
-//! harness's: every compose call passes them all, so a restart keeps them, and the harness
-//! checks the worker containers' count and each one's `WORKERS` ([`Deployed::check_shape`]) at
+//! `WORKER_CONTAINERS`, `BATCH_GROUP`, `API_EXTRA`, `API_DB_CONNECTIONS` and
+//! `PREPARED_STATEMENTS` are this harness's: every compose call passes them all, so a restart
+//! keeps them, and the harness checks the batch-worker containers' count and each one's
+//! `BATCH_WORKERS` ([`Deployed::check_shape`]) at
 //! a run's start and after each restart, and the api's settings in every ledger container
 //! ([`Deployed::check_api_settings`]) at a run's start.
 //!
@@ -39,19 +41,21 @@ pub const DEFAULT_PRODUCT: &str = "/app/products/everyday_savings.v2.json";
 /// Where the repository's `products/` and the stack's `products/` are mounted.
 const PRODUCTS_MOUNT: &str = "/app/products";
 const STACK_PRODUCTS_MOUNT: &str = "/app/stack-products";
-/// The ledger's intake workers per worker container when neither the environment nor `.env`
-/// sets them.
-pub const WORKERS: u32 = 4;
-/// The worker containers when neither the environment nor `.env` sets them (compose.yaml's
-/// `${WORKER_CONTAINERS:-8}`).
-pub const WORKER_CONTAINERS: u32 = 8;
+/// The batch workers per batch-worker container when neither the environment nor `.env` sets
+/// them (compose.yaml's `${WORKERS:-8}`).
+pub const WORKERS: u32 = 8;
+/// The batch-worker containers when neither the environment nor `.env` sets them
+/// (compose.yaml's `${WORKER_CONTAINERS:-1}`).
+pub const WORKER_CONTAINERS: u32 = 1;
+/// The batch-worker service: its compose name and its containers' role.
+pub const BATCH_WORKER: &str = "batch-worker";
 /// Each api's database connections when neither the environment nor `.env` sets them
 /// (compose.yaml's `${API_DB_CONNECTIONS:-8}`; `PREPARED_STATEMENTS` defaults to `on` there).
 pub const API_DB_CONNECTIONS: u32 = 8;
 /// The compose project when `COMPOSE_PROJECT_NAME` is unset: compose.yaml's `name:`.
 pub const DEFAULT_PROJECT: &str = "hptp-stack";
 /// The ledger's long-running services, which a ledger restart stops and starts together.
-pub const LEDGER_SERVICES: [&str; 4] = ["api", "api-extra", "worker", "sweep"];
+pub const LEDGER_SERVICES: [&str; 4] = ["api", "api-extra", BATCH_WORKER, "sweep"];
 /// The api's port inside the stack's network (compose.yaml), where the replicas listen.
 const API_PORT: u16 = 8080;
 /// A restart that takes longer than this is a failure.
@@ -369,6 +373,7 @@ impl Deployed {
         let shape = WorkerShape {
             workers: number("WORKERS", WORKERS)?,
             containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
+            group: number("BATCH_GROUP", crate::control::BATCH_GROUP)?,
         };
         let api_extra = number("API_EXTRA", 0)?;
         let api_db_connections = number("API_DB_CONNECTIONS", API_DB_CONNECTIONS)?;
@@ -421,12 +426,12 @@ impl Deployed {
         address(self.reach, &self.settings, setting)
     }
 
-    /// The ledger's intake workers per worker container as the next compose call sets them.
+    /// The batch workers per batch-worker container as the next compose call sets them.
     pub fn workers(&self) -> u32 {
         self.ledger_settings().shape.workers
     }
 
-    /// The worker containers as the next compose call sets them.
+    /// The batch-worker containers as the next compose call sets them.
     pub fn worker_containers(&self) -> u32 {
         self.ledger_settings().shape.containers
     }
@@ -446,7 +451,7 @@ impl Deployed {
 
     /// `docker compose <args>`: its standard output, or its standard error as the error. Its
     /// environment carries the ledger's `PRODUCT_PATH`, `WORKERS`, `WORKER_CONTAINERS`,
-    /// `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS`.
+    /// `BATCH_GROUP`, `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS`.
     pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
         let s = self.ledger_settings();
         let file = std::env::var_os("COMPOSE_FILE");
@@ -458,6 +463,7 @@ impl Deployed {
                 "WORKER_CONTAINERS".into(),
                 Some(s.shape.containers.to_string()),
             ),
+            ("BATCH_GROUP".into(), Some(s.shape.group.to_string())),
             ("API_EXTRA".into(), Some(s.api_extra.to_string())),
             (
                 "API_DB_CONNECTIONS".into(),
@@ -573,14 +579,15 @@ impl Deployed {
         Ok(())
     }
 
-    /// Runs `shape`: `docker compose up -d --no-deps worker` with its `WORKERS` and
-    /// `WORKER_CONTAINERS` (never a bare `up -d`, which would run the one-shot `migrate` and
-    /// `init` again), then waits until every worker container is healthy (all its connections
-    /// open) and checks the shape ([`Deployed::check_shape`]).
+    /// Runs `shape`: `docker compose up -d --no-deps batch-worker` with its `WORKERS`,
+    /// `WORKER_CONTAINERS` and `BATCH_GROUP` (never a bare `up -d`, which would run the
+    /// one-shot `migrate` and `init` again), then waits until every batch-worker container is
+    /// healthy and checks the shape ([`Deployed::check_shape`]).
     pub async fn apply_shape(&self, shape: WorkerShape) -> Result<(), String> {
         self.ledger.lock().unwrap_or_else(|p| p.into_inner()).shape = shape;
-        self.compose(&["up", "-d", "--no-deps", "worker"]).await?;
-        self.wait_services_healthy(&["worker"]).await?;
+        self.compose(&["up", "-d", "--no-deps", BATCH_WORKER])
+            .await?;
+        self.wait_services_healthy(&[BATCH_WORKER]).await?;
         self.check_shape(shape.workers, shape.containers).await
     }
 
@@ -618,7 +625,7 @@ impl Deployed {
         self.wait_services_healthy(&["api", "sweep"]).await
     }
 
-    /// Every running ledger container (`api`, `api-extra`, `worker`, `sweep`) runs with
+    /// Every running ledger container (`api`, `api-extra`, `batch-worker`, `sweep`) runs with
     /// `API_DB_CONNECTIONS` = `api_db_connections` and `PREPARED_STATEMENTS` as asked;
     /// otherwise an error naming the container and what it runs with.
     pub async fn check_api_settings(
@@ -633,8 +640,7 @@ impl Deployed {
                 on_off(prepared_statements).to_string(),
             ),
         ];
-        let services = ["api", "api-extra", "worker", "sweep"];
-        for c in self.containers(&services).await? {
+        for c in self.containers(&LEDGER_SERVICES).await? {
             if c.state != "running" {
                 continue;
             }
@@ -842,27 +848,27 @@ impl Deployed {
         Ok(())
     }
 
-    /// The running `worker` containers are `worker_containers`, each with `WORKERS` set to
-    /// `workers`; otherwise an error naming the difference.
+    /// The running `batch-worker` containers are `worker_containers`, each with
+    /// `BATCH_WORKERS` set to `workers`; otherwise an error naming the difference.
     pub async fn check_shape(&self, workers: u32, worker_containers: u32) -> Result<(), String> {
         let running: Vec<Container> = self
-            .containers(&["worker"])
+            .containers(&[BATCH_WORKER])
             .await?
             .into_iter()
-            .filter(|c| c.service == "worker" && c.state == "running")
+            .filter(|c| c.service == BATCH_WORKER && c.state == "running")
             .collect();
         if running.len() != worker_containers as usize {
             return Err(format!(
-                "the stack runs {} worker container(s), not {worker_containers}",
+                "the stack runs {} batch-worker container(s), not {worker_containers}",
                 running.len()
             ));
         }
         for c in &running {
             let env = self.env_of(&c.id).await?;
-            let found = env_value(&env, "WORKERS");
+            let found = env_value(&env, "BATCH_WORKERS");
             if found != Some(workers.to_string().as_str()) {
                 return Err(format!(
-                    "worker container {} runs with WORKERS={}, not {workers}",
+                    "batch-worker container {} runs with BATCH_WORKERS={}, not {workers}",
                     c.id,
                     found.unwrap_or("(unset)")
                 ));
@@ -872,7 +878,7 @@ impl Deployed {
     }
 
     /// Every running container of `services` healthy, and each service with at least one
-    /// (`worker` with exactly its shape's count), within [`HEALTH_LIMIT`].
+    /// (`batch-worker` with exactly its shape's count), within [`HEALTH_LIMIT`].
     async fn wait_services_healthy(&self, services: &[&str]) -> Result<(), String> {
         let want = self.worker_containers() as usize;
         let want_extra = self.api_extra() as usize;
@@ -885,7 +891,7 @@ impl Deployed {
                     .iter()
                     .filter(|c| c.service == *s && c.state == "running")
                     .collect();
-                let count_ok = if *s == "worker" {
+                let count_ok = if *s == BATCH_WORKER {
                     running.len() == want
                 } else if *s == "api-extra" {
                     running.len() == want_extra
@@ -1220,7 +1226,7 @@ impl crate::profiling::flame::Targets for Deployed {
 pub const PROFILED_SERVICES: [&str; 8] = [
     "api",
     "api-extra",
-    "worker",
+    BATCH_WORKER,
     "sweep",
     "gl",
     "readstore",
@@ -1648,18 +1654,18 @@ mod tests {
 
     #[test]
     fn compose_ps_json_is_read_in_either_form() {
-        let one = r#"{"ID":"w1","Service":"worker","State":"running","Health":"healthy"}"#;
-        let two = r#"{"ID":"w2","Service":"worker","State":"exited","Health":""}"#;
+        let one = r#"{"ID":"w1","Service":"batch-worker","State":"running","Health":"healthy"}"#;
+        let two = r#"{"ID":"w2","Service":"batch-worker","State":"exited","Health":""}"#;
         let want = vec![
             Container {
                 id: "w1".into(),
-                service: "worker".into(),
+                service: "batch-worker".into(),
                 state: "running".into(),
                 health: "healthy".into(),
             },
             Container {
                 id: "w2".into(),
-                service: "worker".into(),
+                service: "batch-worker".into(),
                 state: "exited".into(),
                 health: String::new(),
             },
@@ -1672,8 +1678,11 @@ mod tests {
 
     #[test]
     fn a_containers_setting_is_found_by_name() {
-        let env = vec!["WORKERS=8".to_string(), "PRODUCT_PATH=/a=b".to_string()];
-        assert_eq!(env_value(&env, "WORKERS"), Some("8"));
+        let env = vec![
+            "BATCH_WORKERS=8".to_string(),
+            "PRODUCT_PATH=/a=b".to_string(),
+        ];
+        assert_eq!(env_value(&env, "BATCH_WORKERS"), Some("8"));
         assert_eq!(env_value(&env, "PRODUCT_PATH"), Some("/a=b"));
         assert_eq!(env_value(&env, "WORK"), None);
     }
