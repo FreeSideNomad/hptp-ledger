@@ -134,6 +134,8 @@ async fn a_parked_partition_keeps_the_batch_queued_and_the_operator_resumes_it()
         (v["state"].clone(), v["parked_partitions"].clone()),
         (json!("queued"), json!(1))
     );
+    // the operator finds the partition to resume in the status body, not in the logs
+    assert_eq!(v["parked"], json!([p]));
     let (s, _, _) = get(&app, &format!("/batches/{id}/results")).await;
     assert_eq!(s, StatusCode::CONFLICT);
     let g = monitor::sample(&db.client, &mut Stall::default(), Instant::now())
@@ -168,6 +170,7 @@ async fn a_parked_partition_keeps_the_batch_queued_and_the_operator_resumes_it()
         (v["state"].clone(), v["parked_partitions"].clone()),
         (json!("finished"), json!(0))
     );
+    assert_eq!(v["parked"], json!([]));
 }
 
 #[tokio::test]

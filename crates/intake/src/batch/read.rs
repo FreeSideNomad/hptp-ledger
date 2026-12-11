@@ -27,6 +27,9 @@ pub struct Status {
     pub counts: Counts,
     /// Partitions parked in the TSQ, waiting for an operator's resume; the batch stays `queued`.
     pub parked_partitions: i64,
+    /// The parked partitions' numbers, ascending: what the operator's resume takes
+    /// (`POST /batches/{id}/partitions/{p}/resume`).
+    pub parked: Vec<i16>,
     pub uploaded_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
 }
@@ -68,19 +71,23 @@ pub async fn status(
             Some(_) => counts.failed += n,
         }
     }
-    let parked_partitions: i64 = c
-        .query_one(
-            "SELECT count(*) FROM batch_partition WHERE batch_id = $1 AND state = 'parked'",
+    let parked: Vec<i16> = c
+        .query(
+            "SELECT partition FROM batch_partition
+              WHERE batch_id = $1 AND state = 'parked' ORDER BY partition",
             &[&batch_id],
         )
         .await?
-        .get(0);
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     Ok(Some(Status {
         batch_id,
         state: b.get(0),
         lines: b.get(1),
         counts,
-        parked_partitions,
+        parked_partitions: parked.len() as i64,
+        parked,
         uploaded_at: ts(b.get(2)),
         finished_at: ts(b.get(3)),
     }))
