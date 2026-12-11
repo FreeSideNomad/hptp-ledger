@@ -438,6 +438,9 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
     ] {
         assert!(r["headline"].get(k).is_some(), "headline.{k}");
     }
+    // the pg_stat_wal figures sit at the top level (null: this stack has no database to read)
+    assert!(r.get("wal").is_some());
+    assert!(r["figures"].get("wal").is_none());
     assert!(r["figures"]["latency_ms"].get("answered").is_some());
     assert!(r["figures"]["latency_ms"].get("accept").is_some());
     assert_eq!(

@@ -19,6 +19,22 @@ pub async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
     ledger::db::connect_with(&config(url)?).await
 }
 
+/// `pg_stat_wal`'s counters now (PostgreSQL 14 to 17: `wal_sync` is in this view; later releases
+/// moved it to `pg_stat_io`).
+pub async fn wal_mark(c: &Client) -> Result<crate::measure::WalMark, tokio_postgres::Error> {
+    let row = c
+        .query_one(
+            "SELECT wal_records, wal_bytes::float8, wal_sync FROM pg_stat_wal",
+            &[],
+        )
+        .await?;
+    Ok(crate::measure::WalMark {
+        records: row.get(0),
+        bytes: row.get(1),
+        syncs: row.get(2),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

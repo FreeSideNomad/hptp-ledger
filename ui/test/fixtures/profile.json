@@ -1116,6 +1116,31 @@
         ]
       },
       {
+        "name": "ledger backends (api-* and worker-*, without api-listener-*)",
+        "instances": [],
+        "samples": 30,
+        "rows": [
+          {
+            "state": "active",
+            "wait_event_type": null,
+            "wait_event": null,
+            "share": 0.7666666666666667
+          },
+          {
+            "state": "active",
+            "wait_event_type": "Lock",
+            "wait_event": "tuple",
+            "share": 0.13333333333333333
+          },
+          {
+            "state": "idle",
+            "wait_event_type": null,
+            "wait_event": null,
+            "share": 0.1
+          }
+        ]
+      },
+      {
         "name": "worker-abc123 (all workers)",
         "instances": [
           "10.0.0.4:9100",

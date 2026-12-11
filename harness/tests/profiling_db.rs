@@ -162,3 +162,25 @@ async fn the_runs_database_setup_sets_reads_and_resets() {
         .get(0);
     assert_eq!(me, 1);
 }
+
+/// Sync-posting, "What is measured": `pg_stat_wal`'s three counters are read by the admin
+/// connection (the deployed stack's PostgreSQL 17) and move with writes.
+#[tokio::test]
+async fn the_wal_counters_are_read_and_move_with_writes() {
+    let (_c, url) = postgres().await;
+    let admin = harness::db::connect(&url).await.unwrap();
+    let before = harness::db::wal_mark(&admin).await.unwrap();
+    admin
+        .batch_execute(
+            "CREATE TABLE wal_probe(n int); INSERT INTO wal_probe SELECT generate_series(1, 1000)",
+        )
+        .await
+        .unwrap();
+    // a backend's statistics reach the shared ones when it goes idle, at most once a second
+    // (`PGSTAT_MIN_INTERVAL`): negligible against a window of minutes
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let after = harness::db::wal_mark(&admin).await.unwrap();
+    assert!(after.records > before.records, "{before:?} {after:?}");
+    assert!(after.bytes > before.bytes, "{before:?} {after:?}");
+    assert!(after.syncs >= before.syncs);
+}

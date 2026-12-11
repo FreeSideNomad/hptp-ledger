@@ -1227,6 +1227,7 @@ impl Driver {
         let steps = self.schedule.steps(day);
         let product_change = steps.iter().any(|s| matches!(s, Step::RestartLedger(_)));
         let mut intake_from = None;
+        let mut wal_from = None;
         for step in steps {
             control.set_phase(match step {
                 Step::Clock | Step::Intake(_) => Phase::Intake,
@@ -1265,6 +1266,9 @@ impl Driver {
                 Step::RollCohortB => self.roll_cohort_b(day).await?,
                 Step::ResendRepaired => self.resend_repaired(day).await?,
                 Step::Intake(kills) => {
+                    if self.profile.has_commands(day) {
+                        wal_from = self.wal_mark(admin).await;
+                    }
                     intake_from = Some(now_ms());
                     self.intake(control, day, &kills).await?
                 }
@@ -1278,13 +1282,34 @@ impl Driver {
                     if let (Some(from), Some(m)) = (intake_from, self.measure())
                         && self.profile.has_commands(day)
                     {
-                        m.intake(day, from, now_ms());
+                        // `pg_stat_wal` at the same two edges (sync-posting spec, "What is
+                        // measured"): the window is known only now
+                        let wal_to = self.wal_mark(admin).await;
+                        let to = now_ms();
+                        m.intake(day, from, to);
+                        if let (Some(a), Some(b)) = (wal_from.take(), wal_to) {
+                            m.wal_window(from, to, a, b);
+                        }
                     }
                 }
                 Step::Rewrite => self.rewrite(day).await?,
             }
         }
         Ok(())
+    }
+
+    /// `pg_stat_wal` now; `None` (said in the results' notes) when it cannot be read: the run
+    /// goes on, and its `wal` is `null`.
+    async fn wal_mark(&self, admin: &tokio_postgres::Client) -> Option<crate::measure::WalMark> {
+        match crate::db::wal_mark(admin).await {
+            Ok(m) => Some(m),
+            Err(e) => {
+                if let Some(m) = self.measure() {
+                    m.add_note(format!("pg_stat_wal was not read: {e}"));
+                }
+                None
+            }
+        }
     }
 
     /// The members of the failure's `cohort` the model holds, with their ledger ids.

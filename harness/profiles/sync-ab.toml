@@ -1,0 +1,45 @@
+# Sync-posting's A/B measurement (spec, "What is measured"): `baseline` at 60 commands per
+# account per day, so the full-volume day's window holds several minutes of 1-second buckets,
+# with the wait sampler on. `api_db_connections` is A's pool; B's runs override it to 8 and
+# set the worker shape (workers, worker_containers) in each run's `overrides`.
+name = "sync-ab"
+stack = "deployed"
+seed = 20261233
+api_db_connections = 32
+accounts = 5000
+later_share = 0.05
+commands_per_day = 60
+first_day = "2026-12-31"
+last_day = "2027-01-02"
+faults = "none"
+drain_timeout_secs = 1800
+# V4 and V6 compare the postings of a seeded 1% of the accounts (positions: all of them)
+postings_sample = 0.01
+
+# about 300,000 commands, all on 1 January; the other days only roll every account
+full_volume_days = [
+    { from = "2027-01-01", to = "2027-01-01" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+[load]
+kind = "closed"
+c = 256
+
+[profiling]
+enabled = true

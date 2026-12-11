@@ -127,6 +127,51 @@ pub fn headline_buckets(series: &BTreeMap<i64, u64>, windows: &[(i64, i64)]) -> 
     out
 }
 
+/// `pg_stat_wal`'s counters read at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WalMark {
+    pub records: i64,
+    pub bytes: f64,
+    pub syncs: i64,
+}
+
+/// A full-volume day's intake window, in Unix milliseconds, with `pg_stat_wal` at its edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WalWindow {
+    from_ms: i64,
+    to_ms: i64,
+    from: WalMark,
+    to: WalMark,
+}
+
+/// `results.json`'s `wal`: the WAL per command decided in the same window (spec, "What is
+/// measured"). A figure is `None` when no command was decided there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WalFigures {
+    pub bytes_per_decided: Option<f64>,
+    pub syncs_per_decided: Option<f64>,
+    pub records_per_decided: Option<f64>,
+}
+
+/// The counters' deltas over each window `(from, to, decided in it)`, summed, divided by the
+/// decided ones summed. `None` when there is no window; each figure `None` when nothing was
+/// decided (and never a negative one: a reset counter reads as `None` too).
+pub fn wal_figures(windows: &[(WalMark, WalMark, u64)]) -> Option<WalFigures> {
+    if windows.is_empty() {
+        return None;
+    }
+    let decided: u64 = windows.iter().map(|w| w.2).sum();
+    let delta = |f: &dyn Fn(&WalMark) -> f64| -> Option<f64> {
+        let d: f64 = windows.iter().map(|(a, b, _)| f(b) - f(a)).sum();
+        (decided > 0 && d >= 0.0).then(|| d / decided as f64)
+    };
+    Some(WalFigures {
+        bytes_per_decided: delta(&|m| m.bytes),
+        syncs_per_decided: delta(&|m| m.syncs as f64),
+        records_per_decided: delta(&|m| m.records as f64),
+    })
+}
+
 /// The `q`-th percentile (0 to 100) of `values`, nearest rank; `None` when empty.
 pub fn percentile(values: &[f64], q: f64) -> Option<f64> {
     if values.is_empty() {
@@ -450,6 +495,8 @@ struct Inner {
     /// Full-volume days' intake, (day, from, to) in Unix milliseconds: from the intake's start
     /// to its barrier.
     intake: Vec<(Date, i64, i64)>,
+    /// `pg_stat_wal` at the edges of each full-volume day's intake.
+    wal: Vec<WalWindow>,
     /// When the clock moved to each day, in Unix milliseconds.
     clock: BTreeMap<Date, i64>,
     /// The days the product changes (a restart with another product right after the clock).
@@ -578,6 +625,11 @@ impl Measure {
         out
     }
 
+    /// What a figure could not be, said once in `results.json`'s notes.
+    pub fn add_note(&self, note: String) {
+        self.lock().notes.push(note);
+    }
+
     /// `output` of (transit, day) seen at `at_ms`.
     pub fn output_seen(&self, transit: i32, day: Date, output: Output, at_ms: i64) {
         let mut i = self.lock();
@@ -614,6 +666,17 @@ impl Measure {
             .range(last_busy + 1..)
             .next()
             .map(|(t, _)| t * 1000)
+    }
+
+    /// `pg_stat_wal` at the start of a full-volume day's intake and at its barrier, with the
+    /// window's Unix-millisecond edges (the same ones as [`Measure::intake`]'s).
+    pub fn wal_window(&self, from_ms: i64, to_ms: i64, from: WalMark, to: WalMark) {
+        self.lock().wal.push(WalWindow {
+            from_ms,
+            to_ms,
+            from,
+            to,
+        });
     }
 
     /// The full-volume days' intake windows, `(day, from_ms, to_ms)` (the profiled window).
@@ -780,7 +843,20 @@ impl Measure {
                 .filter_map(|o| o.outputs.most())
                 .reduce(f64::max),
         };
+        let wal_windows: Vec<(WalMark, WalMark, u64)> = i
+            .wal
+            .iter()
+            .map(|w| {
+                let seconds = w.from_ms.div_euclid(1000)..=w.to_ms.div_euclid(1000);
+                (
+                    w.from,
+                    w.to,
+                    i.decided.range(seconds).map(|(_, n)| *n).sum(),
+                )
+            })
+            .collect();
         Figures {
+            wal: wal_figures(&wal_windows),
             headline,
             judged,
             longest_stall_s: longest_stall(&i.observed.published, &windows),
@@ -926,6 +1002,10 @@ pub struct OutputDay {
 pub struct Figures {
     pub headline: Headline,
     pub judged: Judged,
+    /// The WAL written and synced per decided command over the full-volume days' intake
+    /// (`pg_stat_wal`); `None` when it was not read.
+    #[serde(default)]
+    pub wal: Option<WalFigures>,
     pub longest_stall_s: u64,
     /// Commands decided (answered `200`, `201` or `422`).
     #[serde(default)]
@@ -1139,6 +1219,59 @@ mod tests {
         assert_eq!(headline_buckets(&series, &[(100, 199)]).len(), 72);
         // a day with no publication adds nothing
         assert!(headline_buckets(&series, &[(1_000, 1_100)]).is_empty());
+    }
+
+    /// Sync-posting spec, "What is measured": `pg_stat_wal`'s deltas over the intake window,
+    /// divided by the commands decided in the same window; zero decided is `null`.
+    #[test]
+    fn the_wal_figures_divide_the_deltas_by_the_decided_in_the_window() {
+        let mark = |records, bytes, syncs| WalMark {
+            records,
+            bytes,
+            syncs,
+        };
+        let w = wal_figures(&[(mark(100, 1_000.0, 10), mark(1_100, 51_000.0, 210), 500)]).unwrap();
+        assert_eq!(w.bytes_per_decided, Some(100.0));
+        assert_eq!(w.syncs_per_decided, Some(0.4));
+        assert_eq!(w.records_per_decided, Some(2.0));
+        // two days pool their deltas and their commands
+        let w = wal_figures(&[
+            (mark(0, 0.0, 0), mark(10, 100.0, 10), 10),
+            (mark(500, 5_000.0, 50), mark(530, 5_300.0, 60), 30),
+        ])
+        .unwrap();
+        assert_eq!(w.bytes_per_decided, Some(10.0));
+        // nothing decided: null, not a panic or an infinity
+        let z = wal_figures(&[(mark(0, 0.0, 0), mark(9, 90.0, 3), 0)]).unwrap();
+        assert_eq!(z, WalFigures::default());
+        let json = serde_json::to_value(z).unwrap();
+        assert!(json["bytes_per_decided"].is_null() && json["syncs_per_decided"].is_null());
+        // a counter reset inside the window (a restart) is not a negative figure
+        let r = wal_figures(&[(mark(9, 90.0, 3), mark(0, 0.0, 0), 5)]).unwrap();
+        assert_eq!(r, WalFigures::default());
+        // never read: no figure at all
+        assert_eq!(wal_figures(&[]), None);
+    }
+
+    /// The window's decided count is the decided series over the intake's own seconds.
+    #[test]
+    fn the_measure_counts_the_decided_in_the_wal_window() {
+        let m = Measure::new(vec![1]);
+        for t in 100..=109i64 {
+            for _ in 0..4 {
+                m.decided(t * 1000, Duration::from_millis(1), "deposit", "accepted");
+            }
+        }
+        // outside the window
+        m.decided(500_000, Duration::from_millis(1), "deposit", "accepted");
+        assert_eq!(m.figures().wal, None);
+        let mark = |bytes| WalMark {
+            records: 0,
+            bytes,
+            syncs: 0,
+        };
+        m.wal_window(100_000, 109_999, mark(0.0), mark(4_000.0));
+        assert_eq!(m.figures().wal.unwrap().bytes_per_decided, Some(100.0));
     }
 
     #[test]

@@ -537,6 +537,16 @@ fn ms_of(v: &Value) -> Option<i64> {
         .map(|t| t.as_millisecond())
 }
 
+/// The aggregate wait row over the ledger's backends: A's pool (`api-*`) and the workers
+/// (`worker-*`) together. B's listener (`api-listener-*`) only waits for notifications, so it is
+/// left out; it keeps its own row. The `LWLock:WALWrite` share of this row is the spec's.
+pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and worker-*, without api-listener-*)";
+
+/// Whether `name` is one of the ledger's backends for [`LEDGER_BACKENDS`].
+fn is_ledger_backend(name: &str) -> bool {
+    (name.starts_with("api-") && !name.starts_with("api-listener-")) || name.starts_with("worker-")
+}
+
 /// The database waits by `application_name`, and each worker container's workers together
 /// (`worker-<host>`), each joined to its Prometheus instance through `hosts`.
 pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
@@ -552,6 +562,12 @@ pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
             .or_default()
             .entry(key.clone())
             .or_default() += c.count;
+        if is_ledger_backend(&c.name) {
+            *by.entry(LEDGER_BACKENDS.into())
+                .or_default()
+                .entry(key.clone())
+                .or_default() += c.count;
+        }
         // `worker-<host>-<n>`: the container's group too
         if let Some(container) = c
             .name
@@ -571,7 +587,8 @@ pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
                 .and_then(|n| n.strip_prefix("worker-"))
             {
                 Some(h) => Some(h.to_string()),
-                None => ["worker-", "api-"]
+                None if name == LEDGER_BACKENDS => None,
+                None => ["worker-", "api-listener-", "api-"]
                     .iter()
                     .find_map(|p| name.strip_prefix(p))
                     .and_then(|r| r.rsplit_once('-'))

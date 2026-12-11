@@ -244,3 +244,22 @@ fn profiling_settings_out_of_range_are_refused() {
         Profile::parse(&ok).unwrap();
     }
 }
+
+/// Sync-posting, "What is measured": the A/B profile is `baseline` at 60 commands per account
+/// per day, with the wait sampler on and 32 api connections (A's pool; B overrides it to 8).
+#[test]
+fn the_sync_ab_profile_loads() {
+    let p = Profile::load(profile_path("sync-ab")).unwrap();
+    let b = Profile::load(profile_path("baseline")).unwrap();
+    assert!(p.profiling.enabled);
+    assert_eq!(p.commands_per_day, 60);
+    assert_eq!(p.api_db_connections, 32);
+    assert_eq!(p.api_replicas, 1);
+    // the rest is baseline's
+    assert_eq!(p.stack, b.stack);
+    assert_eq!(p.accounts, b.accounts);
+    assert_eq!(p.faults, FaultSet::none());
+    assert_eq!(p.transits.len(), 4);
+    assert_eq!(p.full_volume_days, b.full_volume_days);
+    assert_eq!(p.load, b.load);
+}
