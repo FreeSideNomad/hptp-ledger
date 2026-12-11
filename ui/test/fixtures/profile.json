@@ -1117,7 +1117,7 @@
         ]
       },
       {
-        "name": "ledger backends (api-* and worker-*, without api-listener-*)",
+        "name": "ledger backends (api-* and worker-*)",
         "instances": [],
         "samples": 30,
         "rows": [

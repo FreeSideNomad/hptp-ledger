@@ -2,7 +2,7 @@
 //! "Answers"). Pure: no database.
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use intake::answer::{Answer, Decided, WireAnswer, answer, command_key, deadline_passed, invalid};
+use intake::answer::{Decided, answer, deadline_passed, invalid};
 use intake::command::Command;
 use jiff::civil::Date;
 use ledger::LedgerError;
@@ -275,100 +275,4 @@ fn a_replayed_answer_is_byte_identical() {
         answer(&open(), Ok(Decided::Opened(stored))),
     );
     assert_eq!(a.body.to_string(), b.body.to_string());
-}
-
-#[tokio::test]
-async fn the_wire_form_round_trips_every_label() {
-    let answers: Vec<Answer> = vec![
-        answer(
-            &open(),
-            Ok(Decided::Opened(Opened {
-                account_id: 1,
-                opened_on: d(2027, 1, 1),
-            })),
-        ),
-        answer(&deposit(), Ok(Decided::Posting(accepted()))),
-        answer(
-            &deposit(),
-            Ok(Decided::Posting(Outcome::Rejected {
-                reason: "r".into(),
-                rule: "x".into(),
-                version: 1,
-            })),
-        ),
-        answer(&deposit(), Err(LedgerError::Conflict("x".into()))),
-        answer(
-            &deposit(),
-            Ok(Decided::Posting(Outcome::UnderRepair {
-                day: d(2027, 1, 1),
-            })),
-        ),
-        answer(&deposit(), Err(LedgerError::NotFound("account 7".into()))),
-        answer(&deposit(), Err(LedgerError::Clock("unset".into()))),
-        answer(&deposit(), Err(LedgerError::Engine("boom".into()))),
-        invalid(Some(TXN), vec!["p".into()]),
-    ];
-    // every label of the closed list is covered
-    let labels: std::collections::BTreeSet<_> = answers.iter().map(|a| a.label).collect();
-    assert_eq!(
-        labels,
-        std::collections::BTreeSet::from([
-            "accepted",
-            "account_under_repair",
-            "invalid",
-            "not_found",
-            "opened",
-            "rejected",
-            "txn_id_conflict",
-            "unknown",
-        ])
-    );
-    for a in answers {
-        // from a borrowed &str, as a notification's payload is read
-        let text = serde_json::to_string(&WireAnswer::from(&a)).unwrap();
-        let wire: WireAnswer = serde_json::from_str(text.as_str()).unwrap();
-        assert_eq!(Answer::try_from(wire).unwrap(), a);
-    }
-}
-
-#[test]
-fn an_unknown_label_is_an_error() {
-    let wire = WireAnswer {
-        status: 200,
-        label: "teleported".into(),
-        retry_after: None,
-        body: json!({}),
-    };
-    assert!(Answer::try_from(wire).is_err());
-    let wire = WireAnswer {
-        status: 1_000,
-        label: "accepted".into(),
-        retry_after: None,
-        body: json!({}),
-    };
-    assert!(Answer::try_from(wire).is_err());
-}
-
-#[test]
-fn the_key_ignores_the_amounts_spelling_and_the_accepted_day() {
-    let key = |p: Posting| command_key(&Command::Post(p));
-    let base = key(posting(dec!(10.0), None));
-    assert_eq!(base, key(posting(dec!(10.00), None)));
-    assert_eq!(base, key(posting(dec!(10.00), Some(d(2027, 1, 5)))));
-    assert_ne!(base, key(posting(dec!(11.00), None)));
-}
-
-/// The key hashes the canonical JSON with its keys sorted, so it holds with and without
-/// serde_json's `preserve_order` (which `cargo test -p intake` and the workspace differ on).
-#[test]
-fn an_openings_key_is_a_fixed_hash() {
-    let hex: String = command_key(&open())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    // sha256 of {"transit_id":1,"txn_id":"018f3e5a-0000-7000-8000-000000000001"}
-    assert_eq!(
-        hex,
-        "431578a6d3f42c8bbfdaf533d16eb3811f3cd2c03c62eb7b35beed5a4669397c"
-    );
 }

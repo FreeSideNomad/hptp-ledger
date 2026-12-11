@@ -998,10 +998,10 @@ async fn the_checks_use_the_windows_limits() {
 }
 
 /// Sync-posting, "What is measured": the `LWLock:WALWrite` share is read over the ledger's
-/// backends together, `api-*` (A's pool) and `worker-*`, and not over B's listener
-/// (`api-listener-*`), which only waits for notifications. Neither name need exist.
+/// backends together, `api-*` (A's pool) and `worker-*`, and not over the stack's other
+/// connections. Neither name need exist.
 #[test]
-fn the_ledger_backends_aggregate_counts_api_and_workers_and_not_the_listener() {
+fn the_ledger_backends_aggregate_counts_api_and_workers() {
     use crate::profiling::sampler::{WaitCount, WaitTotals};
     let c = |name: &str, wait: Option<(&str, &str)>, count: u64| WaitCount {
         name: name.into(),
@@ -1019,8 +1019,8 @@ fn the_ledger_backends_aggregate_counts_api_and_workers_and_not_the_listener() {
             c("api-h-1", None, 10),
             c("worker-h-1", walwrite, 20),
             c("worker-h-1", None, 20),
-            // 40 samples of the listener, none of them WALWrite: it must not dilute the share
-            c("api-listener-h-1", Some(("Client", "ClientRead")), 40),
+            // 40 samples of the sweep, none of them WALWrite: it must not dilute the share
+            c("sweep", Some(("Client", "ClientRead")), 40),
         ],
         ..WaitTotals::default()
     };
@@ -1041,9 +1041,9 @@ fn the_ledger_backends_aggregate_counts_api_and_workers_and_not_the_listener() {
             .iter()
             .all(|r| r.wait_event.as_deref() != Some("ClientRead"))
     );
-    // the listener keeps its own row
-    assert!(groups.iter().any(|g| g.name == "api-listener-h-1"));
-    // today's names alone (no listener) give the aggregate too; no ledger backend, no row
+    // the sweep keeps its own row
+    assert!(groups.iter().any(|g| g.name == "sweep"));
+    // the workers alone give the aggregate too; no ledger backend, no row
     let only = WaitTotals {
         samples: 1,
         counts: vec![c("worker-h-1", walwrite, 1)],

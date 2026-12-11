@@ -99,17 +99,6 @@ pub fn api_name(i: usize) -> String {
     format!("api-{}-{i}", host())
 }
 
-/// What every api `LISTEN` connection's `application_name` starts with (mechanism B). It also
-/// starts with `api-`, so a match on A's pool (`api-*`) must exclude it; the profiling report's
-/// `api-*` + `worker-*` aggregate does.
-pub const API_LISTENER_PREFIX: &str = "api-listener-";
-
-/// The `application_name` of the api's `LISTEN` connection `i` (1 for the first):
-/// `api-listener-<host>-<i>`.
-pub fn api_listener_name(i: usize) -> String {
-    format!("{API_LISTENER_PREFIX}{}-{i}", host())
-}
-
 /// The sweep's `application_name`.
 pub const SWEEP_NAME: &str = "sweep";
 /// The operator connection's `application_name`.

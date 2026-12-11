@@ -24,14 +24,12 @@ fn the_url_settings_win_over_the_defaults() {
     assert!(db::settings("not a url", "test").is_err());
 }
 
-/// Sync-posting, "What is measured": A's pool connections are `api-<host>-<i>` and B's listener
-/// is `api-listener-<host>-<i>`, so that the wait sampler counts the listener apart.
+/// Sync-posting, "What is measured": A's pool connections are `api-<host>-<i>`, so the wait
+/// sampler's `api-*` match counts them.
 #[test]
-fn the_api_pool_and_the_listener_have_names_the_sampler_tells_apart() {
-    assert!(db::api_name(3).starts_with("api-"));
-    assert!(!db::api_name(3).starts_with(db::API_LISTENER_PREFIX));
-    let l = db::api_listener_name(1);
-    assert!(l.starts_with("api-listener-") && l.ends_with("-1"), "{l}");
+fn the_api_pool_connections_are_named_api_host_i() {
+    let n = db::api_name(3);
+    assert!(n.starts_with("api-") && n.ends_with("-3"), "{n}");
 }
 
 /// A listener whose accept queue is full: further connection attempts get no answer, as from

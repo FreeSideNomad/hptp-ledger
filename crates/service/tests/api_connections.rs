@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use intake::direct::{DirectPath, Pool};
 use intake::handler::LedgerHandler;
-use intake::http::{Api, command_router};
+use intake::http::command_router;
 use ledger::open::{self, OpenAccount};
 use ledger::store::Stamps;
 use serde_json::json;
@@ -29,18 +29,12 @@ async fn pool(url: &str, n: usize, prepared: bool) -> Pool {
 }
 
 /// The command API on A's path over `pool`.
-async fn router(url: &str, pool: &Pool) -> axum::Router {
+fn router(pool: &Pool) -> axum::Router {
     let handler = Arc::new(LedgerHandler {
         rt: v2(),
         clock: SIM,
     });
-    let api = Api::new(
-        pool.clone(),
-        service::db::operator(url).await.unwrap(),
-        handler.clone(),
-    );
     command_router(
-        api,
         Arc::new(DirectPath::new(pool.clone(), handler)),
         Duration::from_secs(5),
     )
@@ -155,7 +149,7 @@ async fn three_connections_named_1_to_3_decide_30_concurrent_deposits() {
     .await;
 
     let before = decided(&db.client).await;
-    let app = router(&db.url, &pool).await;
+    let app = router(&pool);
     tokio::time::timeout(Duration::from_secs(30), thirty_deposits(&app, &accounts))
         .await
         .expect("30 concurrent deposits finish");
@@ -173,7 +167,7 @@ async fn each_connection_has_its_own_statement_cache() {
     drop(off);
 
     let three = pool(&db.url, 3, true).await;
-    let app = router(&db.url, &three).await;
+    let app = router(&three);
     thirty_deposits(&app, &[id]).await;
     let leases = [
         three.get(None).await,

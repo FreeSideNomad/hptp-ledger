@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use intake::direct::{Connect, DirectPath, Pool};
 use intake::handler::LedgerHandler;
-use intake::http::{Api, command_router};
+use intake::http::command_router;
 use ledger::catch_up;
 use ledger::commands::{self, Kind, Posting};
 use ledger::open::{self, OpenAccount};
@@ -68,13 +68,8 @@ async fn direct_at(
         .await
         .unwrap();
     let handler = Arc::new(LedgerHandler { rt, clock: SIM });
-    let api = Api::new(
-        pool.clone(),
-        service::db::operator(url).await.unwrap(),
-        handler.clone(),
-    );
     let path = Arc::new(DirectPath::new(pool, handler));
-    (path.clone(), command_router(api, path, deadline))
+    (path.clone(), command_router(path, deadline))
 }
 
 async fn open_account(c: &mut Client) -> i64 {

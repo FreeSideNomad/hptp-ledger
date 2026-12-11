@@ -345,14 +345,13 @@ pub const MAX_CONNECTIONS: u32 = 300;
 /// - PostgreSQL's `superuser_reserved_connections`, 3 by default (the repair and metrics roles
 ///   are not superusers, so they cannot use those slots).
 ///
-/// 12 connections + 3 reserved = 15. Each api's operator connection and its listener are the
-/// `+ 2` in [`check_total`]'s api term, not counted here.
+/// 12 connections + 3 reserved = 15. Each api's operator connection is the `+ 1` in
+/// [`check_total`]'s api term, not counted here.
 pub const HEADROOM_CONNECTIONS: u32 = 15;
 
 /// The run's shape within [`MAX_WORKERS_TOTAL`] and within PostgreSQL's [`MAX_CONNECTIONS`]:
-/// `workers × worker_containers + api_replicas × (api_db_connections + 2)` (each api's
-/// submission connections, its operator one and its `LISTEN` one, B's, counted for both
-/// mechanisms) `+` [`HEADROOM_CONNECTIONS`]. Or why not.
+/// `workers × worker_containers + api_replicas × (api_db_connections + 1)` (each api's pool
+/// connections and its operator one) `+` [`HEADROOM_CONNECTIONS`]. Or why not.
 pub fn check_total(
     shape: WorkerShape,
     api_replicas: u32,
@@ -369,11 +368,10 @@ pub fn check_total(
         ));
     }
     let (r, c) = (api_replicas, api_db_connections);
-    let connections = total + r * (c + 2) + HEADROOM_CONNECTIONS;
+    let connections = total + r * (c + 1) + HEADROOM_CONNECTIONS;
     if connections > MAX_CONNECTIONS {
         return Err(format!(
-            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator + 1 \
-             listener) + \
+            "workers {total} + api_replicas {r} × (api_db_connections {c} + 1 operator) + \
              {HEADROOM_CONNECTIONS} for the rest of the stack = {connections} database \
              connections, above PostgreSQL's max_connections {MAX_CONNECTIONS}"
         ));
@@ -2034,7 +2032,7 @@ mod tests {
             }
         );
         // the stack's defaults: 4 × 8 workers, one api with API_DB_CONNECTIONS 8:
-        // 32 + 1 × (8 + 2) + 15 = 57
+        // 32 + 1 × (8 + 1) + 15 = 56
         assert!(check_total(SHAPE, 1, 8).is_ok());
         let given: Overrides = serde_json::from_value(json!({ "worker_containers": 2 })).unwrap();
         assert_eq!(given.worker_shape(SHAPE).containers, 2);
@@ -2148,7 +2146,7 @@ mod tests {
         assert!(ok.validate().is_ok());
     }
 
-    /// Final review A, I1: workers × containers + api_replicas × (api_db_connections + 2) +
+    /// Final review A, I1: workers × containers + api_replicas × (api_db_connections + 1) +
     /// the stack's fixed connections must fit PostgreSQL's `max_connections`.
     #[test]
     fn the_connection_budget_refuses_a_stack_past_max_connections() {
@@ -2160,16 +2158,17 @@ mod tests {
         assert_eq!(HEADROOM_CONNECTIONS, 15);
         // today's largest worker shape with one api and one connection fits
         assert!(check_total(shape(64, 2), 1, 1).is_ok());
-        // 21 + 4 × (64 + 1 + 1 listener) + 15 = 300 fits; one more worker does not
-        assert!(check_total(shape(21, 1), 4, 64).is_ok());
-        let e = check_total(shape(22, 1), 4, 64).unwrap_err();
+        // 25 + 4 × (64 + 1 operator) + 15 = 300 fits; one more worker does not
+        assert!(check_total(shape(25, 1), 4, 64).is_ok());
+        let e = check_total(shape(26, 1), 4, 64).unwrap_err();
         assert!(e.contains("301") && e.contains("300"), "{e}");
+        assert!(!e.contains("listener"), "{e}");
         // the review's P3 case: 64 workers and 4 apis of 64 connections each
         assert!(check_total(shape(64, 1), 4, 64).is_err());
         // the workers' own limit still holds
         assert!(check_total(shape(64, 3), 1, 1).is_err());
-        // sync-posting's two shapes (one api, 32 slots), each within 300 with the listener term:
-        // A, 32 idle workers + 32 + 1 + 1 + 15; B, 32 workers + 8 + 1 + 1 + 15
+        // sync-posting's shapes (one api): 32 idle workers + 32 + 1 operator + 15, and the
+        // default 32 workers + 8 + 1 + 15
         assert!(check_total(shape(8, 4), 1, 32).is_ok());
         assert!(check_total(shape(4, 8), 1, 8).is_ok());
         // the overrides alone refuse a combination that cannot fit even with one worker

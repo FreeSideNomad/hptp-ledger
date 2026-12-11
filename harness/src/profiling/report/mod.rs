@@ -542,13 +542,12 @@ fn ms_of(v: &Value) -> Option<i64> {
 }
 
 /// The aggregate wait row over the ledger's backends: A's pool (`api-*`) and the workers
-/// (`worker-*`) together. B's listener (`api-listener-*`) only waits for notifications, so it is
-/// left out; it keeps its own row. The `LWLock:WALWrite` share of this row is the spec's.
-pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and worker-*, without api-listener-*)";
+/// (`worker-*`) together. The `LWLock:WALWrite` share of this row is the spec's.
+pub const LEDGER_BACKENDS: &str = "ledger backends (api-* and worker-*)";
 
 /// Whether `name` is one of the ledger's backends for [`LEDGER_BACKENDS`].
 fn is_ledger_backend(name: &str) -> bool {
-    (name.starts_with("api-") && !name.starts_with("api-listener-")) || name.starts_with("worker-")
+    name.starts_with("api-") || name.starts_with("worker-")
 }
 
 /// The database waits by `application_name`, and each worker container's workers together
@@ -592,7 +591,7 @@ pub fn wait_groups(t: &WaitTotals, hosts: &sections::Hosts) -> Vec<WaitGroup> {
             {
                 Some(h) => Some(h.to_string()),
                 None if name == LEDGER_BACKENDS => None,
-                None => ["worker-", "api-listener-", "api-"]
+                None => ["worker-", "api-"]
                     .iter()
                     .find_map(|p| name.strip_prefix(p))
                     .and_then(|r| r.rsplit_once('-'))

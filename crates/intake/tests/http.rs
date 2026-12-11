@@ -39,10 +39,8 @@ async fn api(url: &str) -> Api {
 
 /// The command API, on the base's queueing path.
 async fn app(url: &str) -> axum::Router {
-    let api = api(url).await;
     command_router(
-        api.clone(),
-        Arc::new(QueuePath::new(api)),
+        Arc::new(QueuePath::new(api(url).await)),
         Duration::from_secs(5),
     )
 }
@@ -67,8 +65,8 @@ impl CommandPath for Slow {
 }
 
 /// The command API over `path`, with `deadline`.
-async fn app_with<P: CommandPath>(url: &str, path: P, deadline: Duration) -> axum::Router {
-    command_router(api(url).await, Arc::new(path), deadline)
+fn app_with<P: CommandPath>(path: P, deadline: Duration) -> axum::Router {
+    command_router(Arc::new(path), deadline)
 }
 
 /// The operator API.
@@ -440,13 +438,7 @@ async fn an_unknown_route_or_method_is_a_json_404_or_405() {
 /// The deadline covers the whole request: a path that is slower than it is answered `unknown`.
 #[tokio::test]
 async fn a_path_slower_than_the_deadline_is_answered_unknown() {
-    let db = support::start().await;
-    let app = app_with(
-        &db.url,
-        Slow(Duration::from_millis(500)),
-        Duration::from_millis(100),
-    )
-    .await;
+    let app = app_with(Slow(Duration::from_millis(500)), Duration::from_millis(100));
     let txn = Uuid::now_v7();
     let body = json!({ "txn_id": txn, "amount": "1.00", "value_date": "2027-01-01" }).to_string();
     let t0 = std::time::Instant::now();
@@ -473,7 +465,6 @@ async fn a_statement_cut_short_keeps_its_connection_until_it_ends() {
     let id = opened(&mut db).await;
     let api = api(&db.url).await;
     let app = command_router(
-        api.clone(),
         Arc::new(QueuePath::new(api.clone())),
         Duration::from_millis(300),
     );
@@ -521,10 +512,9 @@ async fn a_statement_cut_short_keeps_its_connection_until_it_ends() {
 /// the `unknown` are counted under `hptp_api_commands_total{kind,status}`.
 #[tokio::test]
 async fn a_command_with_problems_is_never_run_and_every_answer_is_counted() {
-    let db = support::start().await;
     let (recorder, handle) = telemetry::recorder(&[]);
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let never = app_with(&db.url, Never, Duration::from_secs(5)).await;
+    let never = app_with(Never, Duration::from_secs(5));
     let zero = json!({ "txn_id": Uuid::now_v7(), "amount": "0", "value_date": "2027-01-01" });
     let (status, json) = call(&never, "POST", "/accounts/1/deposits", &zero.to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -540,12 +530,7 @@ async fn a_command_with_problems_is_never_run_and_every_answer_is_counted() {
     let (status, _) = call(&never, "POST", "/accounts/1/deposits", "nope").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // and one the deadline cuts off
-    let slow = app_with(
-        &db.url,
-        Slow(Duration::from_millis(300)),
-        Duration::from_millis(50),
-    )
-    .await;
+    let slow = app_with(Slow(Duration::from_millis(300)), Duration::from_millis(50));
     let ok = json!({ "txn_id": Uuid::now_v7(), "amount": "1.00", "value_date": "2027-01-01" });
     let (status, _) = call(&slow, "POST", "/accounts/1/deposits", &ok.to_string()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

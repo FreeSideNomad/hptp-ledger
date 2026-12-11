@@ -112,8 +112,8 @@ struct CommandState<P> {
 /// The command API, for clients: open an account, deposit, withdraw. Every answer is JSON,
 /// including the fallbacks for an unknown path and a wrong method. `path` runs each command
 /// that passes the checks, and must answer within `deadline` or the client is told `unknown`
-/// (`503`). `api` is the candidates' paths' state (the base's [`QueuePath`] holds its own).
-pub fn command_router<P: CommandPath>(_api: Api, path: Arc<P>, deadline: Duration) -> Router {
+/// (`503`).
+pub fn command_router<P: CommandPath>(path: Arc<P>, deadline: Duration) -> Router {
     let router = Router::new()
         .route("/accounts", post(open::<P>))
         .route("/accounts/{id}/deposits", post(deposit::<P>))

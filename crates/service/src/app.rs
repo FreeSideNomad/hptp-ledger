@@ -125,7 +125,7 @@ pub(crate) fn api_listeners(
     vec![
         (
             command,
-            command_router(api.clone(), path, deadline).merge(health::router(|| true)),
+            command_router(path, deadline).merge(health::router(|| true)),
         ),
         (
             operator,

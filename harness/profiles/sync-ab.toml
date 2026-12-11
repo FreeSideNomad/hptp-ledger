@@ -1,7 +1,6 @@
 # Sync-posting's A/B measurement (spec, "What is measured"): `baseline` at 60 commands per
 # account per day, so the full-volume day's window holds several minutes of 1-second buckets,
-# with the wait sampler on. `api_db_connections` is A's pool; B's runs override it to 8 and
-# set the worker shape (workers, worker_containers) in each run's `overrides`.
+# with the wait sampler on. `api_db_connections` is A's pool.
 name = "sync-ab"
 stack = "deployed"
 seed = 20261233
