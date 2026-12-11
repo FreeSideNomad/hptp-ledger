@@ -23,6 +23,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0006_outbox_autovacuum",
         include_str!("../migrations/0006_outbox_autovacuum.sql"),
     ),
+    (
+        "0007_account_booking",
+        include_str!("../migrations/0007_account_booking.sql"),
+    ),
 ];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.

@@ -34,7 +34,7 @@ async fn migrate_creates_the_tables_and_runs_again_without_change() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(applied, 6);
+    assert_eq!(applied, 7);
 }
 
 #[tokio::test]
@@ -83,17 +83,18 @@ async fn migrations_run_at_once_from_eight_connections_on_a_fresh_database() {
             .await
             .unwrap()
             .get(0);
-        assert_eq!(applied, 6);
+        assert_eq!(applied, 7);
     }
 }
 
-const MIGRATION_NAMES: [&str; 6] = [
+const MIGRATION_NAMES: [&str; 7] = [
     "0001_ledger",
     "0002_outbox_cdc",
     "0003_event_chain",
     "0004_failed_through",
     "0005_outbox_stamps",
     "0006_outbox_autovacuum",
+    "0007_account_booking",
 ];
 
 #[tokio::test]
@@ -155,4 +156,20 @@ async fn count(c: &tokio_postgres::Client) -> i64 {
         .await
         .unwrap()
         .get(0)
+}
+
+/// Recon reads a day's postings and the postings after a date per account, by index (plan 9b).
+#[tokio::test]
+async fn migrations_add_the_account_booking_index() {
+    let db = support::start().await;
+    let def: String = db
+        .client
+        .query_one(
+            "SELECT indexdef FROM pg_indexes WHERE indexname = 'ledger_entry_account_booking'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(def.contains("(account_id, booking_date)"), "{def}");
 }
