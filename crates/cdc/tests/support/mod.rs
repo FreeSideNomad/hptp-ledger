@@ -1,10 +1,14 @@
 #![allow(dead_code)]
 //! PostgreSQL, Kafka and Debezium's Kafka Connect in containers on one Docker network, with the
-//! ledger migrated and the connector from `deploy/debezium/ledger-outbox.json` registered.
+//! ledger migrated, `events` created with the registration's topic settings, and the connector
+//! from `deploy/debezium/ledger-outbox.json` registered.
 
 use rdkafka::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::client::DefaultClientContext;
+use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::message::{Headers, Message};
+use rdkafka::types::RDKafkaErrorCode;
 use std::time::Duration;
 use testcontainers::core::{ContainerPort, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -139,7 +143,7 @@ pub async fn start() -> Cluster {
             "CONNECT_CONFIG_PROVIDERS_ENV_CLASS",
             "org.apache.kafka.common.config.provider.EnvVarConfigProvider",
         );
-    for (k, v) in [
+    let env = [
         ("LEDGER_DB_HOST", pg_name.as_str()),
         ("LEDGER_DB_PORT", "5432"),
         ("LEDGER_DB_USER", "postgres"),
@@ -148,7 +152,8 @@ pub async fn start() -> Cluster {
         ("LEDGER_EVENTS_PARTITIONS", "3"),
         ("LEDGER_EVENTS_REPLICATION", "1"),
         ("LEDGER_EVENTS_MIN_ISR", "1"),
-    ] {
+    ];
+    for (k, v) in env {
         connect = connect.with_env_var(k, v);
     }
     let connect = connect
@@ -159,17 +164,116 @@ pub async fn start() -> Cluster {
         .await
         .unwrap();
 
+    let brokers = format!("127.0.0.1:{kafka_port}");
+    // `events` led before the connector's first write (KAFKA-14359; see `create_events`)
+    create_events(&brokers, &env).await;
+
     let cluster = Cluster {
         client,
         db_url,
         repair_url,
-        brokers: format!("127.0.0.1:{kafka_port}"),
+        brokers,
         pg,
         kafka,
         connect,
     };
     cluster.register().await;
     cluster
+}
+
+/// Creates `events` with the registration's `topic.creation.default.*` settings (its `${env:…}`
+/// values resolved from `env`, as the Connect worker resolves them) and waits until every
+/// partition has a leader and a full in-sync replica set, as `deploy/stack/init/topics.sh` does on
+/// the deployed stack and the harness's local stack does (`create_events` there).
+/// Left to the connector, the topic is created by its first write: an idempotent producer whose
+/// first batch to a partition fails while the new partition's leader settles
+/// (`NOT_LEADER_OR_FOLLOWER`) and a later batch is written retries `OUT_OF_ORDER_SEQUENCE_NUMBER`
+/// for ever (KAFKA-14359; the connector sets delivery.timeout.ms to its maximum). That batch's
+/// events never arrive, and the slot falls behind.
+async fn create_events(brokers: &str, env: &[(&str, &str)]) {
+    const TOPIC: &str = "events";
+    let registration = cdc::connector();
+    let config = registration["config"]
+        .as_object()
+        .expect("the registration has a config");
+    let resolve = |v: &str| -> String {
+        v.strip_prefix("${env:")
+            .and_then(|v| v.strip_suffix('}'))
+            .map(|name| {
+                env.iter()
+                    .find(|(k, _)| *k == name)
+                    .unwrap_or_else(|| panic!("{name} is not set"))
+                    .1
+                    .to_string()
+            })
+            .unwrap_or_else(|| v.to_string())
+    };
+    let mut partitions = None;
+    let mut replication = None;
+    let mut settings = Vec::new();
+    for (k, v) in config {
+        let Some(setting) = k.strip_prefix("topic.creation.default.") else {
+            continue;
+        };
+        let v = resolve(v.as_str().expect("a string setting"));
+        match setting {
+            "partitions" => partitions = Some(v.parse::<i32>().unwrap()),
+            "replication.factor" => replication = Some(v.parse::<i32>().unwrap()),
+            _ => settings.push((setting.to_string(), v)),
+        }
+    }
+    let partitions = partitions.expect("topic.creation.default.partitions");
+    let replication = replication.expect("topic.creation.default.replication.factor");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .unwrap();
+    let mut topic = NewTopic::new(TOPIC, partitions, TopicReplication::Fixed(replication));
+    for (k, v) in &settings {
+        topic = topic.set(k, v);
+    }
+    let created = admin
+        .create_topics(
+            [&topic],
+            &AdminOptions::new().request_timeout(Some(Duration::from_secs(30))),
+        )
+        .await
+        .unwrap();
+    for r in created {
+        match r {
+            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+            Err((t, e)) => panic!("create {t}: {e}"),
+        }
+    }
+    let brokers = brokers.to_string();
+    eventually("every partition of events is led and its ISR full", || {
+        let b = brokers.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let c: BaseConsumer = ClientConfig::new()
+                    .set("bootstrap.servers", &b)
+                    .create()
+                    .unwrap();
+                c.fetch_metadata(Some(TOPIC), Duration::from_secs(5))
+                    .map(|m| {
+                        m.topics().iter().any(|t| {
+                            t.name() == TOPIC
+                                && t.error().is_none()
+                                && t.partitions().len() == partitions as usize
+                                && t.partitions().iter().all(|p| {
+                                    p.error().is_none()
+                                        && p.leader() >= 0
+                                        && p.isr().len() == p.replicas().len()
+                                })
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap()
+        }
+    })
+    .await;
 }
 
 impl Cluster {
@@ -291,7 +395,8 @@ pub async fn consume_until(
             .unwrap_or_else(|_| panic!("after 120 s, read {} messages", got.len()))
         {
             Ok(m) => m,
-            // Kafka Connect creates the topic with the first event
+            // `events` is created before the connector runs, but a consumer's first metadata
+            // can still miss it
             Err(rdkafka::error::KafkaError::MessageConsumption(
                 rdkafka::types::RDKafkaErrorCode::UnknownTopicOrPartition,
             )) => {
