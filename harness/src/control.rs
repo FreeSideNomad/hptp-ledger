@@ -1910,6 +1910,17 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The version of `package` that `repo`'s Cargo.lock pins, or `None` when the lock file or the
+/// package is missing.
+fn locked_version(repo: &Path, package: &str) -> Option<String> {
+    let lock = std::fs::read_to_string(repo.join("Cargo.lock")).ok()?;
+    let name = format!("name = \"{package}\"");
+    let mut lines = lock.lines();
+    lines.find(|l| l.trim() == name)?;
+    let version = lines.next()?.trim().strip_prefix("version = \"")?;
+    version.strip_suffix('"').map(str::to_string)
+}
+
 /// `git -C dir args`: its output, or `None` when git is missing (the image has none), the
 /// directory is not a clone, or git fails. `safe.directory=*`: a clone mounted into a container
 /// belongs to another user.
@@ -1961,11 +1972,11 @@ pub fn commit_mismatch(commits: &Value) -> Option<String> {
 
 /// [`commits`] of the repository at `repo`.
 pub fn commits_at(repo: &Path) -> Value {
-    let rules = repo.join("../transaction-rules-0.2");
     json!({
         "hptp_ledger": git(repo, &["rev-parse", "HEAD"]),
         "hptp_ledger_dirty": git(repo, &["status", "--porcelain"]).map(|s| !s.is_empty()),
-        "transaction_rules": git(&rules, &["rev-parse", "HEAD"]),
+        // the engine comes from crates.io: its version as Cargo.lock pins it
+        "transaction_rules": locked_version(repo, "transaction-rules"),
         "harness_tree": git(repo, &["rev-parse", "HEAD:harness"]),
     })
 }
@@ -2341,6 +2352,19 @@ pub async fn drive_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_version_is_the_one_cargo_lock_pins() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lock = std::fs::read_to_string(repo.join("Cargo.lock")).unwrap();
+        let v = locked_version(&repo, "transaction-rules").unwrap();
+        assert!(
+            lock.contains(&format!("name = \"transaction-rules\"\nversion = \"{v}\"")),
+            "{v}"
+        );
+        assert_eq!(commits_at(&repo)["transaction_rules"], v.as_str());
+        assert_eq!(locked_version(&repo, "no-such-crate"), None);
+    }
 
     #[tokio::test]
     async fn a_stop_keeps_its_first_moment_and_wakes_its_waiters() {

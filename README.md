@@ -52,13 +52,7 @@ The one-liner works once the load-harness work (plan 10) is merged to `main` and
 
 ## Building
 
-This repository needs version 0.2 of the [transaction-rules](https://github.com/FreeSideNomad/transaction-rules) engine checked out beside it as `../transaction-rules-0.2`, on its `engine-0.2` branch:
-
-```bash
-git clone -b engine-0.2 https://github.com/FreeSideNomad/transaction-rules.git ../transaction-rules-0.2
-```
-
-You also need Rust 1.85 or later and Docker.
+The ledger's account engine is [transaction-rules](https://crates.io/crates/transaction-rules) 0.2 from crates.io, so a clone of this repository builds on its own. You need Rust 1.85 or later and Docker.
 
 ```bash
 cargo build --workspace
@@ -75,7 +69,7 @@ Most integration tests start real PostgreSQL, Kafka, Kafka Connect with Debezium
 ## Running the ledger service locally
 
 ```bash
-docker build --build-context engine=../transaction-rules-0.2 -t hptp-ledger .
+docker build -t hptp-ledger .
 OPERATOR_TOKEN=$(openssl rand -hex 16) docker compose up -d
 ```
 
@@ -109,7 +103,7 @@ make soak       # the soak profile: every fault, over half an hour
 make down       # everything removed: each run needs a new stack
 ```
 
-`make up` builds the image only when `../transaction-rules-0.2` is beside the clone, and otherwise uses the pulled one. `make smoke`, `make soak` and `make preflight` run `hptp-load` in a one-off container of the `load` service on the stack's network; the runs are written to `runs/`. `HOST_LOAD=1` runs `hptp-load` on this machine instead (built with cargo; see Building). `make help` lists the targets.
+`make up` builds the image from the clone (`UP_FLAGS=--no-build` uses the pulled one). `make smoke`, `make soak` and `make preflight` run `hptp-load` in a one-off container of the `load` service on the stack's network; the runs are written to `runs/`. `HOST_LOAD=1` runs `hptp-load` on this machine instead (built with cargo; see Building). `make help` lists the targets.
 
 The `load` service mounts `/var/run/docker.sock` (and the clone, at its own path) because the harness drives the stack with `docker compose`: kills and restarts for faults, `down -v` and `up -d` for `POST /stack/reset`. That is full control of the host's Docker, acceptable for a local test stack only. [`deploy/stack/README.md`](deploy/stack/README.md) describes the stack, its settings and how to run `hptp-load` against it.
 

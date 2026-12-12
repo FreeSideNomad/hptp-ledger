@@ -18,7 +18,7 @@ The stack the load harness runs its longer profiles on (`smoke`, `soak`, `throug
 | `readstore`, `gl`, `archiver`, `recon` | `hptp <role>`: the consumers, started after `init` exits 0 | |
 | `load` | profile `load`: `hptp load` (`hptp-load serve --stack deployed`), the load harness's web UI and control API, started after `init` exits 0 | 8090 (`LOAD_PORT`) |
 
-The ledger's four role services (plan 11), the consumers and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest` (the `api` service carries its `build:`), built from this repository (with `../transaction-rules-0.2` as the build context `engine`) by `make up` when that directory exists, and pulled otherwise. The image holds the docker CLI and its compose plugin for `load`.
+The ledger's four role services (plan 11), the consumers and `load` run the image `ghcr.io/freesidenomad/hptp-ledger:latest` (the `api` service carries its `build:`), built from this repository by `make up` (`UP_FLAGS=--no-build` pulls it instead). The image holds the docker CLI and its compose plugin for `load`.
 
 ## The `load` service
 
@@ -35,8 +35,7 @@ The ledger's four role services (plan 11), the consumers and `load` run the imag
 From the repository root:
 
 ```bash
-make up          # docker compose --profile load up -d (--build if ../transaction-rules-0.2
-                 # exists), wait for migrate and init to exit 0, api's and sweep's
+make up          # docker compose --profile load up -d --build, wait for migrate and init to exit 0, api's and sweep's
                  # health and load's; prints the UI's URL,
                  # http://127.0.0.1:8090/ (the control API on the same address)
 make metrics     # deploy/stack/metrics-up with load: Prometheus and the exporters, the

@@ -267,8 +267,6 @@ services:
     pull_policy: missing
     build:
       context: ../..
-      additional_contexts:
-        engine: ../../../transaction-rules-0.2
       # the commit built (HPTP_IMAGE_COMMIT in the image): `make up`/`make build` pass HEAD
       args:
         GIT_SHA: ${GIT_SHA:-unknown}

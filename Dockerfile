@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 # The platform image: every binary, and `hptp <role>` as the entry point (`hptp help` lists
-# the roles: `all` is the ledger service). Build from this repository with the engine as a
-# second context:
-#   docker build --build-context engine=../transaction-rules-0.2 -t hptp-ledger .
+# the roles: `all` is the ledger service). Build from this repository:
+#   docker build -t hptp-ledger .
 # No HEALTHCHECK: each compose service has its own (the consumers serve no /health).
 # The docker CLI and its compose plugin, for the `load` service (hptp-load serve on the
 # deployed stack drives `docker compose` through the host's socket): static binaries from
@@ -19,21 +18,17 @@ COPY ui /ui
 RUN bun run build
 
 FROM rust:1.100-bookworm AS build
-# the workspace's path dependency is ../transaction-rules-0.2: only what its build reads
-# (its manifest, its sources, and GUIDE.md, which its docs include), not its target directory
-COPY --from=engine Cargo.toml GUIDE.md /src/transaction-rules-0.2/
-COPY --from=engine src /src/transaction-rules-0.2/src
 COPY . /src/hptp-ledger
 WORKDIR /src/hptp-ledger
 # `--features telemetry/pprof` builds in the opt-in flame graph endpoint (served only with PPROF=1).
 # the registry and target directory are build caches: a source change rebuilds only the
 # workspace's own crates. COPY keeps the context's file times, which can be older than the
 # artifacts in the target cache: cargo would call the copied sources fresh and ship stale
-# binaries. So touch every source cargo compiles (the workspace and the engine) first, and
+# binaries. So touch every source cargo compiles (the workspace's own crates) first, and
 # fail the build if a binary lacks a role (a stale `hptp-ledger` has no new roles).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/hptp-ledger/target \
-    find crates harness /src/transaction-rules-0.2 \
+    find crates harness \
          \( -name '*.rs' -o -name Cargo.toml -o -name build.rs \) -exec touch {} + \
     && cargo build --release --locked --bins --features telemetry/pprof \
     && roles="$(target/release/hptp help 2>&1)" \

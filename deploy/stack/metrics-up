@@ -4,7 +4,7 @@
 # prints them. Run from anywhere; `make metrics` runs it with the `load` service
 # (the UI) and the Makefile's settings.
 #   METRICS_UP_FLAGS   flags for `up -d` (default --build; `make metrics` passes the Makefile's
-#                      UP_FLAGS: --no-build when ../transaction-rules-0.2 is absent)
+#                      UP_FLAGS: --build unless overridden)
 #   COMPOSE_PROJECT_NAME  the compose project (default hptp-stack): every compose call below acts
 #                      on it; PROMETHEUS_PORT (default 9090) is Prometheus's host port
 #   API_EXTRA, WORKER_CONTAINERS  (environment, else .env, else 0 and 1): the `ledger` job's

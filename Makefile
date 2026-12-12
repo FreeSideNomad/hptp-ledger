@@ -38,17 +38,15 @@ PIDFILE = runs/hptp-load-serve.pid
 SERVE_LOG = runs/hptp-load-serve.log
 # `make smoke PROFILE=...` runs another profile file the same way (a path in the clone)
 PROFILE = harness/profiles/smoke.toml
-# `make up` builds the image when the engine (../transaction-rules-0.2) is beside the clone,
-# and otherwise uses the image as pulled; `make up UP_FLAGS=--no-build` never builds
-UP_FLAGS = $$(if [ -d ../transaction-rules-0.2 ]; then echo --build; else echo --no-build; fi)
+# `make up` builds the image from this clone; `make up UP_FLAGS=--no-build` uses the image as pulled
+UP_FLAGS = --build
 # HOST_LOAD=1: the UI as built in this clone (cd ui && bun run build), when it is there
 HOST_UI_DIR = ui/dist
 
 help:
 	@echo "make up         start deploy/stack and its load service, and print the UI's URL"
 	@echo "                (http://$(SERVE_ADDR)/, the control API on the same address); builds"
-	@echo "                the image only when ../transaction-rules-0.2 exists, else uses the"
-	@echo "                pulled image"
+	@echo "                the image (UP_FLAGS=--no-build uses the pulled image)"
 	@echo "make metrics    deploy/stack/metrics-up: the stack (and load) with the metrics"
 	@echo "                profile; prints Prometheus's address (http://127.0.0.1:9090)"
 	@echo "                (Prometheus on 127.0.0.1:PROMETHEUS_PORT, default 9090)"
@@ -60,7 +58,7 @@ help:
 	@echo "make smoke      make preflight, then hptp-load run harness/profiles/smoke.toml in"
 	@echo "                the image (about 5 minutes, no faults; PROFILE=<file> runs another)"
 	@echo "make soak       make preflight, then harness/profiles/soak.toml (every fault; long)"
-	@echo "make build      build the image (needs ../transaction-rules-0.2)"
+	@echo "make build      build the image"
 	@echo "make clean      scripts/docker-cleanup.sh --force"
 	@echo "make test       cargo test --workspace (needs Rust)"
 	@echo "HOST_LOAD=1     hptp-load on this machine instead of the image (cargo build --release)"

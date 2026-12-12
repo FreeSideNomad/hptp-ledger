@@ -12,7 +12,7 @@ stack (`compose.yaml`, `README.md`), so the baseline runs (`throughput`) leave i
     deploy/stack/metrics-up  # the same without `load`
 
 `make metrics` runs `metrics-up` with the Makefile's settings (the product, the clone for `load`,
-the commit, and `--build` only when `../transaction-rules-0.2` exists) and the `load` profile, so
+the commit, and `--build`) and the `load` profile, so
 it can follow `make up` or replace it; it prints Prometheus's address, `http://127.0.0.1:9090`.
 `metrics-up` runs `docker compose -f compose.yaml -f metrics.compose.yaml --profile metrics up -d --build`,
 creates the exporter's PostgreSQL role (`metrics-role.sql`, through `docker compose exec postgres
