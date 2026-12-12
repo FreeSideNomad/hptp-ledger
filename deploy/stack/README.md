@@ -86,6 +86,7 @@ docker compose -f deploy/stack/compose.yaml --profile load down -v
 - **`API_DB_CONNECTIONS`** and **`PREPARED_STATEMENTS`** (compose.yaml, from the environment): each api's pool of connections for ledger transactions (on `sync-posting-a`, mechanism A: each request takes one, exclusively), 8 by default (1–64), and the service's statement cache, `on` by default (`off` prepares per query). The profiling runs' winners: 8 connections lifted the api's accept cap, and the statement cache raised throughput from 1,452/s to 2,332/s. A run passes its profile's values (`api_db_connections`, `prepared_statements`); a deployed profile that leaves them out gets 8 and on, a local one 1 and off, and a value set in the profile is kept (the local stack accepts 1–8 connections and no cache).
 - **`GL_FIRST_DAY`**: the GL's and reconciliation's first day. Set it to the profile's first day before `make up` (`smoke` and `throughput` start on 2026-12-31). A run refuses a stack whose GL starts on another day.
 - **`WORKERS`**, **`WORKER_CONTAINERS`** and **`BATCH_GROUP`**: the batch workers per batch-worker container (its `BATCH_WORKERS`), the `batch-worker` containers the stack starts with, and each worker's group: 8 × 1 by default, group 10 (docs/design/batch-intake.md). A run overrides them with `POST /runs` `overrides.workers`, `overrides.worker_containers` and `overrides.batch_group` (1–50, the deployed stack only), or `hptp-load run --workers N --worker-containers N`. Without the overrides, a run uses `WORKERS` from here (or the last run's workers), always 1 batch-worker container (`harness::control::RUN_WORKER_CONTAINERS`; `.env`'s `WORKER_CONTAINERS` is not a run's default) and group 10. `worker_containers` is 1–8 and the total, `workers` × `worker_containers`, at most 128, counted with the default `workers` when only `worker_containers` is given. The connection budget (`harness::control::check_total`) must be at most `max_connections=300`, and the harness refuses a run past it: `worker_containers` × (`workers` + 1 batch monitor + 1 transient connection that counts a failed pass) + `api_replicas` × (`api_db_connections` + 6: 1 operator, 1 query (the account UI's read-only connection), 2 batch upload (`BATCH_UPLOAD_CONNECTIONS`, which compose.yaml sets to 2 on every api: the budget assumes it) and 2 batch read) + 16 for the rest of the stack (sweep 1, GL 2, read store 1, recon 2 (its lock and its reads), Debezium 2, postgres-exporter 1, the harness up to 4, and PostgreSQL's 3 superuser-reserved slots). With the defaults (1 × 8 batch workers, one api, `API_DB_CONNECTIONS` 8) that is 1 × (8 + 2) + 1 × (8 + 6) + 16 = 40. A run's default is the same: a deployed profile that sets no `api_db_connections` or `prepared_statements` runs 8 connections with the statement cache on (`harness::profile::api_defaults`; the local stack keeps 1 and off). The harness passes all of them on every compose call; at a run's start it runs `up -d --no-deps batch-worker` with the run's values, waits until every batch-worker container is healthy, and checks the number of running `batch-worker` containers and each one's `BATCH_WORKERS`; it checks again after each ledger restart, and a difference stops the run. `results.json`'s `params` records `workers`, `worker_containers`, `workers_total` and `batch_group`.
+- **`BATCH_MAX_LINES_PER_S`**: the batch rate cap, lines a second for each batch-worker container, shared evenly by its workers; 0 (off) by default. A worker sleeps after each committed group, holding no transaction and no row lock, on a schedule from its start, and the cap does not adapt to online latency. The service refuses a cap below `BATCH_GROUP × BATCH_WORKERS / 10` (a sleep over 10 s after a group). A run sets it with `POST /runs` `overrides.batch_max_lines_per_s` (the deployed stack only); a run without it is uncapped. `results.json`'s `params.batch_max_lines_per_s` records it, and the gauge `hptp_batch_max_lines_per_s` shows what the container runs.
 
 To change the shape by hand, name only `batch-worker` (a bare `up -d` would run the one-shot `migrate` and `init` again), with the Makefile's settings:
 
@@ -109,6 +110,8 @@ A shell variable of the same name overrides `.env`, for compose and for `hptp-lo
 - the topic `events`: replication factor 3 on every partition, `min.insync.replicas` 2, `cleanup.policy` delete, `retention.ms` 604800000, `segment.ms` 86400000, `message.timestamp.type` LogAppendTime, and no topic-level `unclean.leader.election.enable` true.
 
 On this stack `topics` creates `events` before `init` registers the connector, so preflight checks the topic too. Left to the connector, the topic would be created by its first write, and an idempotent producer whose first batch fails while the new partitions' leaders settle can retry `OUT_OF_ORDER_SEQUENCE_NUMBER` for ever (KAFKA-14359): that partition's events never arrive. Where the topic does not exist yet it is reported "not created yet". A run checks the brokers before it starts and the topic after its first opening, before any other command. Any difference is named and stops the run.
+
+Any deployment must pre-create the `events` topic, as `init/topics.sh` does, because Connect's auto-create can hit Kafka bug KAFKA-14359 and stall publishing.
 
 ## Faults
 
@@ -151,23 +154,70 @@ done; done
 
 A batch run takes no `shape` override with a staircase (it is refused with `400 bad_override`); an open or closed `shape` shapes only the online openings.
 
-**Known gap: online beside batch.** In a batch run every posting goes in a file, and the openings are nearly all on 31 December, before the file; so no run here puts online postings beside a running batch. Measuring online latency under batch load needs a mixed intake mode (a share of each day's postings sent online at an open-loop rate while the files run). That mode is not built; it is the next follow-up.
+Online latency beside a running batch is measured on the mixed profile: see "Mixed measurement".
 
 Report from each run's `results.json` and Prometheus:
 - lines per second: `rate(hptp_batch_lines_total[1m])`, and its total against the file's lines;
 - WAL bytes and syncs per line: the `pg_stat_wal` deltas of `results.json`'s `wal` window for 1 January (intake to barrier, so the upload's COPY is included), divided by the lines;
 - the time to finish: each batch's `uploaded_at` to `finished_at` (`GET /batches/{batch_id}`; also in `results.json`'s `notes`);
 - the upload's own time: the `PUT`'s latency (`notes`: `PUT … ms`);
-- online p50/p99 against online alone: not measurable until the mixed intake exists (see the known gap);
+- online p50/p99 against online alone: see "Mixed measurement";
 - online lock waits (the profile report's waits, `ledger backends` row, which includes `batch-upload-*`);
 - `hptp_batch_lock_retries_total`;
 - slot lag and retained WAL during the load (`pg_replication_slots`: `pg_current_wal_lsn() - confirmed_flush_lsn`, and `pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)`).
 
-The default is to be the fastest setting that keeps online p99 within 20% of online alone; until the mixed intake exists, the batch-alone runs give the candidates.
+Choosing the default batch settings is a later, separate study.
+
+## Mixed measurement
+
+`harness/profiles/mixed.toml` (`intake = "mixed"`) runs `staircase.toml`'s stair (500 to 4,000 TPS, 8 steps of 30 s after 10 s of warm-up: 250 s, 545,000 draws) on a seeded half of the 10,000 accounts, while the other half's postings drain as batch files beside it. With its seed (20261211) and `online_share` 0.5:
+- 4,970 accounts post online; the stair's draws are spread over them (about 110 each);
+- 5,029 batch accounts draw `commands_per_day` postings each on 2 January, built into files before the stair starts and uploaded when the online sends begin;
+- after the online sends end, every batch line is checked against the model, then the later file (duplicates' second copies, conflicting copies) is drained and checked. A failure in either half stops the run.
+
+Mixed runs are shaped through the API (`POST /runs` overrides, as below), not the UI's pills: the UI starts the profile with its own settings.
+
+Batches drain one at a time, in upload order, so several files drain back to back. A file holds at most 1,000,000 lines (`BATCH_MAX_LINES`): a larger batch is more files. Each drain outlasts the 250 s stair when its lines are at least the cap × 300.
+
+| cap (lines/s) | `commands_per_day` | lines on 2 January | files | drain at the cap |
+|---|---|---|---|---|
+| 500 | 30 | 150,800 | 1 | about 302 s |
+| 1,000 | 60 | 301,591 | 1 | about 302 s |
+| 2,000 | 120 | 603,189 | 1 | about 302 s |
+
+Each run also has a later file (about 0.55% of the lines) and small drains on other days (31 December's opening deposits of the batch set, 5,030 lines). The baseline is the `staircase` profile at 4,971 accounts: its 4,970 eligible accounts take the same stair at the same draws per account, online only.
+
+With `run` from "Batch measurement":
+
+```bash
+H=http://127.0.0.1:8090
+make down && make metrics
+# the online-only baseline
+run '{"profile":"staircase","overrides":{"accounts":4971}}'
+# mixed staircases at three caps, each batch sized to outlast the stair (commands_per_day = cap × 3 / 50)
+for cap in 500 1000 2000; do
+  run "{\"profile\":\"mixed\",\"overrides\":{\"batch_max_lines_per_s\":$cap,\"commands_per_day\":$((cap * 3 / 50))}}" || break
+done
+```
+
+What each run's `results.json` must show:
+- `status.state` `passed`, and `findings.unexpected` 0;
+- the baseline: `params.intake` `"online"`, `batch` empty, `staircase.assessed_steps` 8;
+- each mixed run:
+  - `params.intake` `"mixed"`, `params.online_share` 0.5, `params.batch_max_lines_per_s` the cap, `params.commands_per_day` as above;
+  - in `batch`, the first record with `day` `"2027-01-02"`: `files` 1, `lines` as in the table, `outlasted_online` `true`, and `lines_per_s` at most the cap (the upload is included, so a little below it). A later record of the same day is the later file;
+  - `staircase.assessed_steps` 8; `headline.decided_per_s_*`, `answered_p99_ms` and the steps are the online answers only (a note says so);
+  - Prometheus `hptp_batch_max_lines_per_s` equal to the cap during the run.
+
+A record with `outlasted_online` `false` means the drain ended before the stair did: raise `commands_per_day` and run again. Compare each mixed run's step p99 with the baseline's, and each run's `decide` µs (the profile report) before blaming the code: a busy host skews runs.
 
 ## Parked and stalled partitions
 
 A partition whose passes keep ending abnormally (`BATCH_MAX_FAILED_PASSES` in a row) is parked: its message waits in reliable-command's TSQ, no line is failed, and its batch stays `queued`. `hptp_batch_partitions_parked` above 0 is the alert. `GET /batches/{batch_id}` lists them in `parked` (partition numbers, ascending; `parked_partitions` is their count); the operator fixes the cause and resumes each one with `POST /batches/{batch_id}/partitions/{p}/resume` on the operator listener (with the operator token). A resume that answers `503` found the partition's lease held for 15 s: try again.
+
+Batches drain one at a time, in upload order. A parked partition therefore blocks every batch uploaded after its batch: they stay `queued`, with no parked partitions of their own, until the parked one is resumed and its batch finishes. The alert is the same, `hptp_batch_partitions_parked` above 0; `GET /batches?state=queued` on the operator listener lists the queued batches by `seq`, newest first: those with `waiting` true wait, and the one with the lowest `seq` and `waiting` false holds the parked partition. With strict order, a capped pass can also outlive the 60 s message visibility or the 45 s stop grace; both are consistent (the message is hidden again, or the pass resumes at its first undecided line), and keeping a partition's lines small against the cap avoids it.
+
+If batches are waiting and none is released (for example after a batch was finished by SQL), the next upload releases the oldest waiting batch.
 
 `hptp_batch_partition_stalled_seconds` rising while `hptp_batch_partitions_parked` is 0 means a partition is open but no pass moves it. The usual cause is a resume cut short after it reopened the partition and before it released the TSQ entry: re-run the resume (it answers `resumed` once the entry is retried). Otherwise read the batch workers' logs.
 

@@ -27,6 +27,15 @@ const isNull = (...s: Samples[]) => s.every((x) => !x);
 const DECIDED = ["200", "201", "422"];
 
 /** The component diagram: SVG edges and HTML nodes at fixed coordinates, 1240 px wide. */
+/** The driver node's subtitle: the run's intake, and whether it runs a staircase. */
+export function driverLabel(intake: Snapshot["intake"], stair: boolean): string {
+  switch (intake) {
+    case "batch": return "batch files";
+    case "mixed": return stair ? "staircase + batch files" : "online + batch files";
+    default: return stair ? "open-loop staircase" : "online commands";
+  }
+}
+
 export function Diagram() {
   const v = useProm((s) => s.values);
   const snap: Snapshot | undefined = useRun((s) => s.snapshots.at(-1));
@@ -112,7 +121,7 @@ export function Diagram() {
         {label(1122, 322 + dy, "WAL", T.magenta)}
         {label(920, 372 + dy, fmtRate(kafkaIn), T.magenta)}
 
-        <Node name="hptp-load driver" title="hptp-load driver" sub={snap?.staircase ? "open-loop staircase" : "plan 10 drive"} color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
+        <Node name="hptp-load driver" title="hptp-load driver" sub={driverLabel(snap?.intake, !!snap?.staircase)} color={T.cyan} glow box={{ x: 20, y: 20, w: 190, h: 140 }}>
           <Row k="decided/s" v={snap ? fmt(decidedRate) : DASH} />
           <Row k="p99 answer" v={fmtMs(snap ? answered(snap).p99 : undefined)} />
         </Node>

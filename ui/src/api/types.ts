@@ -117,6 +117,8 @@ export interface Snapshot {
   db_waits?: DbWait[];
   /** A staircase run's steps so far (plan 13); absent or null otherwise. */
   staircase?: Staircase | null;
+  /** How the run's postings go in (harness measure.rs `Snapshot.intake`); absent from older harnesses (online). */
+  intake?: "online" | "batch" | "mixed" | null;
 }
 
 /** One key's share of its `name`'s samples (harness `profiling::sampler::DbWait`). */
@@ -331,6 +333,7 @@ export const isSnapshot = (v: unknown): v is Snapshot => shapeOf({
     name: str, state: nullable(str), wait_event_type: nullable(str), wait_event: nullable(str), share: num,
   }))),
   staircase: opt(nullable(isStaircase)),
+  intake: opt(nullable(oneOf(["online", "batch", "mixed"] as const))),
 })(v);
 
 export const isFinding = (v: unknown): v is Finding => shapeOf({

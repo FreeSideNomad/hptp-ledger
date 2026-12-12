@@ -8,7 +8,7 @@ import { fixture } from "./fixtures";
 import { edgeState } from "../src/ui/live/Edge";
 import { BatchTiles, batchInstances, busyShare } from "../src/ui/live/BatchTiles";
 import { recentRate } from "../src/ui/live/format";
-import { Diagram } from "../src/ui/live/Diagram";
+import { Diagram, driverLabel } from "../src/ui/live/Diagram";
 import { Kpis } from "../src/ui/live/Kpis";
 import { Findings } from "../src/ui/live/Findings";
 
@@ -60,6 +60,22 @@ describe("busyShare", () => {
     // 0.3 of 8 workers is under 0.05 each: idle; 0.4 is not
     expect(busyShare(0.3, 8).idle).toBe(true);
     expect(busyShare(0.4, 8).idle).toBe(false);
+  });
+});
+
+describe("the driver node", () => {
+  test("names the intake", () => {
+    expect(driverLabel(undefined, false)).toBe("online commands");
+    expect(driverLabel("online", true)).toBe("open-loop staircase");
+    expect(driverLabel("batch", false)).toBe("batch files");
+    expect(driverLabel("mixed", false)).toBe("online + batch files");
+    expect(driverLabel("mixed", true)).toBe("staircase + batch files");
+  });
+  test("a batch run's driver reads batch files, not plan 10 drive", async () => {
+    runStore.setState({ snapshots: [{ ...(await baseSnapshot()), intake: "batch", staircase: null }] });
+    const driver = within(render(<Diagram />).getByRole("region", { name: "hptp-load driver" }));
+    expect(driver.getByText("batch files")).toBeTruthy();
+    expect(driver.queryByText("plan 10 drive")).toBeNull();
   });
 });
 

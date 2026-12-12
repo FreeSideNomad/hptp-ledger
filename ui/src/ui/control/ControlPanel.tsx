@@ -79,8 +79,16 @@ function StairInputs({ plan, onChange, disabled, errors }: { plan: StairPlan; on
     </div>
   );
 }
-/** Profiles with a staircase load first, in the harness's order otherwise. */
-const stairFirst = (ps: Profile[]): Profile[] => [...ps.filter((p) => stairOf(p.load)), ...ps.filter((p) => !stairOf(p.load))];
+/** Profiles with a staircase load first, `staircase` itself at their head (the form's default),
+ *  in the harness's order otherwise (`mixed` sorts before `staircase` there). */
+const stairFirst = (ps: Profile[]): Profile[] => {
+  const stair = ps.filter((p) => stairOf(p.load));
+  return [
+    ...stair.filter((p) => p.name === "staircase"),
+    ...stair.filter((p) => p.name !== "staircase"),
+    ...ps.filter((p) => !stairOf(p.load)),
+  ];
+};
 const plain = (xs: number[]): Array<[number, string]> => xs.map((x) => [x, String(x)]);
 
 /** Why the panel refuses a worker shape, or null. Only when both numbers are picked: with

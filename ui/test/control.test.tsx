@@ -353,6 +353,13 @@ describe("StartForm staircase (plan 13)", () => {
   const stairProfile = (o: Partial<Profile> = {}): Profile => ({
     ...profiles[0]!, name: "staircase", accounts: 10_000, load: { staircase: DEFAULT_PLAN }, commands_per_day: 0, faults: "none", history_days: 1, ...o,
   });
+  test("the staircase profile stays first and the default when another staircase profile sorts before it", async () => {
+    profiles = [...profiles, stairProfile({ name: "mixed" }), stairProfile()];
+    const r = await mount("staircase");
+    const names = within(r.getByRole("group", { name: "profile" })).getAllByRole("button").map((b) => b.textContent);
+    expect(names.slice(0, 2)).toEqual(["staircase", "mixed"]);
+    expect(r.getByRole("button", { name: "staircase" }).getAttribute("aria-pressed")).toBe("true");
+  });
   test("a staircase profile comes first and is the default; Start posts its plan", async () => {
     profiles = [...profiles, stairProfile()];
     const r = await mount("staircase");
