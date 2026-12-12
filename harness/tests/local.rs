@@ -102,6 +102,45 @@ impl Ghost<'_> {
     }
 }
 
+/// Before the ledger's first write, `events` exists with every partition led. Left to the
+/// connector, the topic is created by its first write, and an idempotent producer whose first
+/// batch to a partition fails while the new partition's leader settles (`NOT_LEADER_OR_FOLLOWER`)
+/// retries `OUT_OF_ORDER_SEQUENCE_NUMBER` for ever once a later batch is written (KAFKA-14359):
+/// that batch's events never arrive and the slot stops advancing.
+fn events_is_led_before_the_first_write(stack: &Local) {
+    use rdkafka::ClientConfig;
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    let c: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", stack.brokers())
+        .create()
+        .unwrap();
+    let m = c
+        .fetch_metadata(Some(harness::observe::TOPIC), Duration::from_secs(10))
+        .unwrap();
+    let t = m
+        .topics()
+        .iter()
+        .find(|t| t.name() == harness::observe::TOPIC)
+        .expect("events in the metadata");
+    assert!(
+        t.error().is_none(),
+        "events does not exist when the stack has started: {:?}",
+        t.error()
+    );
+    assert_eq!(
+        t.partitions().len().to_string(),
+        harness::stack::local::PARTITIONS
+    );
+    for p in t.partitions() {
+        assert!(
+            p.error().is_none() && p.leader() >= 0,
+            "partition {} has no leader: {:?}",
+            p.id(),
+            p.error()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_local_stack_runs_a_short_profile() {
     let profile = Profile::parse(PROFILE).unwrap();
@@ -132,6 +171,7 @@ async fn the_local_stack_runs_a_short_profile() {
     let started = Instant::now();
     let stack = Arc::new(Local::start(&profile).await);
     eprintln!("stack started in {:?}", started.elapsed());
+    events_is_led_before_the_first_write(&stack);
     let observer = Arc::new(Observer::start(&stack.brokers()).await.unwrap());
     let driver = Driver::new(
         profile.clone(),

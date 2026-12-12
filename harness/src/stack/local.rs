@@ -19,8 +19,11 @@ use ledger::clock::Clock;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use rdkafka::ClientConfig;
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::client::DefaultClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::types::RDKafkaErrorCode;
 use testcontainers::core::{ExecCommand, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
@@ -172,8 +175,104 @@ fn objects(endpoint: &str, bucket: &str) -> Arc<dyn ObjectStore> {
     )
 }
 
-/// Waits until `events` exists: the connector creates it with the first event, and a consumer
-/// subscribed before then would find it only at its next metadata refresh.
+/// Creates `events` with the registration's `topic.creation.default.*` settings and waits until
+/// every partition has a leader, as `deploy/stack/init/topics.sh` does on the deployed stack.
+/// Left to the connector, the topic is created by its first write: an idempotent producer whose
+/// first batch to a partition fails while the new partition's leader settles
+/// (`NOT_LEADER_OR_FOLLOWER`) and a later batch is written retries `OUT_OF_ORDER_SEQUENCE_NUMBER`
+/// for ever (KAFKA-14359; the connector sets retries and delivery.timeout.ms to their maximum).
+/// That batch's events never arrive, the task's offsets stop and the slot falls behind.
+async fn create_events(brokers: &str, env: &[(&str, &str)]) -> Result<(), String> {
+    let registration: serde_json::Value =
+        serde_json::from_str(CONNECTOR).map_err(|e| e.to_string())?;
+    let config = registration["config"]
+        .as_object()
+        .ok_or("the registration has no config")?;
+    let resolve = |v: &str| -> String {
+        v.strip_prefix("${env:")
+            .and_then(|v| v.strip_suffix('}'))
+            .and_then(|name| env.iter().find(|(k, _)| *k == name))
+            .map_or_else(|| v.to_string(), |(_, v)| (*v).to_string())
+    };
+    let mut partitions = None;
+    let mut replication = None;
+    let mut settings = Vec::new();
+    for (k, v) in config {
+        let Some(setting) = k.strip_prefix("topic.creation.default.") else {
+            continue;
+        };
+        let v = resolve(v.as_str().ok_or_else(|| format!("{k} is not a string"))?);
+        match setting {
+            "partitions" => partitions = Some(v.parse::<i32>().map_err(|e| format!("{k}: {e}"))?),
+            "replication.factor" => {
+                replication = Some(v.parse::<i32>().map_err(|e| format!("{k}: {e}"))?)
+            }
+            _ => settings.push((setting.to_string(), v)),
+        }
+    }
+    let partitions = partitions.ok_or("no topic.creation.default.partitions")?;
+    let replication = replication.ok_or("no topic.creation.default.replication.factor")?;
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()
+        .map_err(|e| format!("Kafka's admin client: {e}"))?;
+    let mut topic = NewTopic::new(TOPIC, partitions, TopicReplication::Fixed(replication));
+    for (k, v) in &settings {
+        topic = topic.set(k, v);
+    }
+    let created = admin
+        .create_topics(
+            [&topic],
+            &AdminOptions::new().request_timeout(Some(Duration::from_secs(30))),
+        )
+        .await
+        .map_err(|e| format!("create {TOPIC}: {e}"))?;
+    for r in created {
+        match r {
+            Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
+            Err((t, e)) => return Err(format!("create {t}: {e}")),
+        }
+    }
+    // every partition led
+    let b = brokers.to_string();
+    let start = Instant::now();
+    loop {
+        let b = b.clone();
+        let led = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let c: BaseConsumer = ClientConfig::new()
+                .set("bootstrap.servers", &b)
+                .create()
+                .map_err(|e| e.to_string())?;
+            Ok(c.fetch_metadata(Some(TOPIC), Duration::from_secs(5))
+                .map(|m| {
+                    m.topics().iter().any(|t| {
+                        t.name() == TOPIC
+                            && t.error().is_none()
+                            && t.partitions().len() == partitions as usize
+                            && t.partitions().iter().all(|p| {
+                                p.error().is_none()
+                                    && p.leader() >= 0
+                                    && p.isr().len() == p.replicas().len()
+                            })
+                    })
+                })
+                .unwrap_or(false))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if led {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("{TOPIC}'s partitions have no leader within 60 s"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Waits until `events` exists and has partitions; [`Local::start`] creates it before the
+/// connector runs, and a consumer subscribed before then would find it only at its next metadata
+/// refresh.
 async fn topic(brokers: &str) -> Result<(), String> {
     loop {
         let b = brokers.to_string();
@@ -403,7 +502,8 @@ async fn kafka(
         .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
         // a stopped consumer's committed offsets outlive the events (spec, broker settings)
         .with_env_var("KAFKA_OFFSETS_RETENTION_MINUTES", "43200")
-        // `events` is created by the connector, never by a subscription (spec, broker settings)
+        // `events` is created before the connector runs (`create_events`), never by a
+        // subscription (spec, broker settings)
         .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
         .with_mapped_port(port, 9092.tcp())
         .with_network(net)
@@ -661,7 +761,7 @@ impl Local {
                 "CONNECT_CONFIG_PROVIDERS_ENV_CLASS",
                 "org.apache.kafka.common.config.provider.EnvVarConfigProvider",
             );
-        for (k, v) in [
+        let env = [
             ("LEDGER_DB_HOST", pg_name.as_str()),
             ("LEDGER_DB_PORT", "5432"),
             ("LEDGER_DB_USER", "postgres"),
@@ -670,9 +770,15 @@ impl Local {
             ("LEDGER_EVENTS_PARTITIONS", PARTITIONS),
             ("LEDGER_EVENTS_REPLICATION", "1"),
             ("LEDGER_EVENTS_MIN_ISR", "1"),
-        ] {
+        ];
+        for (k, v) in env {
             connect = connect.with_env_var(k, v);
         }
+        // `events` led before the connector's first write (KAFKA-14359; see `create_events`)
+        let brokers = format!("127.0.0.1:{kafka_port}");
+        create_events(&brokers, &env)
+            .await
+            .expect("the events topic");
         let connect = connect
             .with_mapped_port(connect_port, 8083.tcp())
             .with_network(&net)
@@ -693,7 +799,7 @@ impl Local {
             admin_db_url,
             repair_db_url,
             gl_db_url,
-            brokers: format!("127.0.0.1:{kafka_port}"),
+            brokers,
             connect_url,
             minio_endpoint,
             mongo: mongo_uris,
