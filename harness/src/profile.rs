@@ -17,8 +17,8 @@
 //! api_db_connections = 8              # optional: 1–64, each api's database connections
 //!                                     #   (default: deployed 8, local 1)
 //! prepared_statements = true          # optional: the statement cache (deployed on, local off)
-//! intake = "online"                   # optional: "online" (default) or "batch": the postings go
-//!                                     #   in as files (`PUT /batches`), the openings stay online
+//! intake = "online"  # optional: "online" (default), "batch" (the postings go in as files) or "mixed"
+//! online_share = 0.5  # mixed only: 0 < share < 1, the accounts that post online
 //! batch_lines = 1000000               # optional: 1–1,000,000, the most lines per file
 //! [[transits]]
 //! id = 1
@@ -317,10 +317,16 @@ pub enum Intake {
     /// `PUT /batches/{batch_id}`: the day's postings in files of at most `batch_lines` lines
     /// (docs/design/batch-intake.md, "Testing and measurement"); the openings stay online.
     Batch,
+    /// A seeded `online_share` of the accounts posts online at the load's shape; the rest post as
+    /// batch files, concurrently (docs/design/batch-intake.md, "Mixed measurement").
+    Mixed,
 }
 
 /// A batch file's most lines (`BATCH_MAX_LINES`), and `batch_lines`' default.
 pub const MAX_BATCH_LINES: u32 = 1_000_000;
+
+/// Mixed intake: `online_share`'s default.
+pub const DEFAULT_ONLINE_SHARE: f64 = 0.5;
 
 /// The api's replicas, 1 to this (`api_replicas`).
 pub const MAX_API_REPLICAS: u32 = 8;
@@ -377,6 +383,9 @@ pub struct Profile {
     pub intake: Intake,
     /// The most lines per batch file, 1 to [`MAX_BATCH_LINES`] (`intake = "batch"`).
     pub batch_lines: u32,
+    /// Mixed intake: the share of the accounts that post online, above 0 and below 1. Unused on
+    /// another intake.
+    pub online_share: f64,
 }
 
 #[derive(Debug)]
@@ -472,6 +481,8 @@ struct Raw {
     intake: Intake,
     #[serde(default = "max_batch_lines")]
     batch_lines: u32,
+    #[serde(default)]
+    online_share: Option<f64>,
 }
 
 fn max_batch_lines() -> u32 {
@@ -532,6 +543,11 @@ impl Profile {
             }
             full_volume_days = Some(out);
         }
+        if raw.online_share.is_some() && raw.intake != Intake::Mixed {
+            return Err(ProfileError::Invalid(
+                "online_share: only with intake = \"mixed\"".into(),
+            ));
+        }
         let profile = Profile {
             name: raw.name,
             stack: raw.stack,
@@ -554,6 +570,7 @@ impl Profile {
             profiling: raw.profiling,
             intake: raw.intake,
             batch_lines: raw.batch_lines,
+            online_share: raw.online_share.unwrap_or(DEFAULT_ONLINE_SHARE),
         };
         profile.validate()?;
         Ok(profile)
@@ -636,8 +653,9 @@ impl Profile {
         Ok(())
     }
 
-    /// `batch_lines` within its range; a batch run has no faults (its postings are not sent one
-    /// by one, so a kill or a failure cohort has nothing to act on) and no staircase.
+    /// `batch_lines` within its range; a batch or mixed run has no faults (its batch postings are
+    /// not sent one by one, so a kill or a failure cohort has nothing to act on); a batch run has
+    /// no staircase; a mixed run's `online_share` is above 0 and below 1.
     pub fn check_batch(&self) -> Result<(), String> {
         if !(1..=MAX_BATCH_LINES).contains(&self.batch_lines) {
             return Err(format!(
@@ -645,15 +663,25 @@ impl Profile {
                 self.batch_lines
             ));
         }
-        if self.intake == Intake::Batch {
-            if self.faults != FaultSet::none() {
-                return Err("a batch run runs with faults \"none\" only".into());
+        match self.intake {
+            Intake::Online => Ok(()),
+            _ if self.faults != FaultSet::none() => Err(format!(
+                "a {} run runs with faults \"none\" only",
+                if self.intake == Intake::Batch {
+                    "batch"
+                } else {
+                    "mixed"
+                }
+            )),
+            Intake::Batch if matches!(self.load, Load::Staircase(_)) => {
+                Err("a batch run has no staircase".into())
             }
-            if matches!(self.load, Load::Staircase(_)) {
-                return Err("a batch run has no staircase".into());
-            }
+            Intake::Mixed if !(self.online_share > 0.0 && self.online_share < 1.0) => Err(format!(
+                "online_share {} must be above 0 and below 1",
+                self.online_share
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// The days that carry generated commands, in order.

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::Phase;
 use crate::observe::Observer;
-use crate::profile::Thresholds;
+use crate::profile::{Intake, Thresholds};
 use crate::stack::{GL_BUCKET, RECON_BUCKET, Stack};
 use crate::stair::{self, Knee, Late, Part, StairPlan, StepFigures, StepLatency};
 
@@ -322,6 +322,44 @@ pub struct Snapshot {
     /// A staircase run's steps so far (plan 13); absent on any other run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staircase: Option<Staircase>,
+    /// How the run's postings go in (`online`, `batch`, `mixed`); absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<Intake>,
+}
+
+/// One drain (`results.json`'s `batch`; spec, "Mixed intake"): files uploaded one after another
+/// and waited for until the last is finished. Batches drain one at a time, in upload order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drain {
+    pub day: Date,
+    pub files: u32,
+    pub lines: u64,
+    /// The first upload's start, Unix ms (the driver's clock).
+    pub from_ms: i64,
+    /// The last file seen `finished`, Unix ms (within the 250 ms status poll).
+    pub to_ms: i64,
+    /// `lines` over `from_ms..to_ms`, the upload included; `None` for an empty window.
+    pub lines_per_s: Option<f64>,
+    /// Mixed intake: whether the drain was still running at the stair's planned end (its start +
+    /// `StairPlan::duration_ms`; without a staircase, when the online sends ended). The planned
+    /// end, not the actual one, which drags under load. Absent on a batch run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlasted_online: Option<bool>,
+}
+
+impl Drain {
+    pub fn new(day: Date, files: usize, lines: u64, from_ms: i64, to_ms: i64) -> Drain {
+        let secs = (to_ms - from_ms) as f64 / 1000.0;
+        Drain {
+            day,
+            files: files as u32,
+            lines,
+            from_ms,
+            to_ms,
+            lines_per_s: (secs > 0.0).then(|| lines as f64 / secs),
+            outlasted_online: None,
+        }
+    }
 }
 
 /// A staircase run's figures (plan 13 spec, "What is measured per step" and "The knee"): in the
@@ -544,6 +582,10 @@ struct Inner {
     probes: Vec<(i64, f64)>,
     /// `ledger_entry`'s rows (`pg_stat_user_tables`) before the stair day's clock moved.
     ledger_rows_start: Option<i64>,
+    /// How the run's postings go in (the snapshot's intake).
+    intake_kind: Option<Intake>,
+    /// The run's drains, in order.
+    drains: Vec<Drain>,
 }
 
 /// What the slots fed per step: each command once, by its due time.
@@ -606,6 +648,21 @@ impl Measure {
     /// The run's transits, whose outputs are looked for (a run's driver sets them).
     pub fn set_transits(&self, transits: Vec<i32>) {
         self.lock().transits = transits;
+    }
+
+    /// The run's intake, for the snapshot (the driver sets it).
+    pub fn set_intake(&self, intake: Intake) {
+        self.lock().intake_kind = Some(intake);
+    }
+
+    /// A drain ended.
+    pub fn add_drain(&self, d: Drain) {
+        self.lock().drains.push(d);
+    }
+
+    /// The drains so far, in order.
+    pub fn drains(&self) -> Vec<Drain> {
+        self.lock().drains.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -928,6 +985,7 @@ impl Measure {
             findings,
             db_waits: vec![],
             staircase: staircase(&i, at.as_millisecond()),
+            intake: i.intake_kind,
         }
     }
 
@@ -1942,5 +2000,27 @@ mod tests {
             serde_json::json!({"step": 0, "reason": "throughput", "host_cpu": false})
         );
         assert!(v["max_sustained_per_s"].is_null() && v["current_step"].is_null());
+    }
+
+    #[test]
+    fn a_drain_records_its_rate_and_the_snapshot_names_the_intake() {
+        let d = Drain::new(day("2027-01-02"), 1, 300_000, 1_000_000, 1_300_000);
+        assert_eq!(d.lines_per_s, Some(1000.0));
+        assert_eq!(d.outlasted_online, None);
+        assert_eq!(Drain::new(day("2027-01-02"), 1, 5, 7, 7).lines_per_s, None);
+        let m = Measure::default();
+        m.add_drain(d.clone());
+        assert_eq!(m.drains(), vec![d.clone()]);
+        let v = serde_json::to_value(&d).unwrap();
+        assert!(v.get("outlasted_online").is_none(), "{v}");
+        let at = Timestamp::UNIX_EPOCH;
+        assert_eq!(
+            m.snapshot(at, None, None, FindingCounts::default()).intake,
+            None
+        );
+        m.set_intake(Intake::Mixed);
+        let s = m.snapshot(at, None, None, FindingCounts::default());
+        assert_eq!(s.intake, Some(Intake::Mixed));
+        assert_eq!(serde_json::to_value(&s).unwrap()["intake"], "mixed");
     }
 }

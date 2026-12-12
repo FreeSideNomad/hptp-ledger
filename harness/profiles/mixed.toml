@@ -1,0 +1,46 @@
+# Mixed intake (docs/design/batch-intake.md, "Mixed measurement"): the staircase of
+# `staircase.toml` on a seeded half of the accounts, while the other half's postings drain as
+# batch files beside it. The batch accounts draw `commands_per_day` each on the stair day (2
+# January, the only full-volume day: no history day). Cap the batch with POST /runs
+# overrides.batch_max_lines_per_s; size it with overrides.commands_per_day (lines ≥ cap × 300).
+name = "mixed"
+stack = "deployed"
+intake = "mixed"
+online_share = 0.5
+seed = 20261211
+accounts = 10000
+later_share = 0.0
+commands_per_day = 60
+first_day = "2026-12-31"
+last_day = "2027-01-03"
+faults = "none"
+drain_timeout_secs = 1800
+postings_sample = 0.01
+
+full_volume_days = [
+    { from = "2027-01-02", to = "2027-01-02" },
+]
+
+[[transits]]
+id = 1
+zone = "America/Toronto"
+
+[[transits]]
+id = 2
+zone = "Asia/Tokyo"
+
+[[transits]]
+id = 3
+zone = "Europe/Berlin"
+
+[[transits]]
+id = 4
+zone = "Asia/Kolkata"
+
+[load]
+kind = "staircase"
+start = 500.0
+step = 500.0
+steps = 8
+step_secs = 30
+warmup_secs = 10

@@ -539,3 +539,47 @@ fn the_balance_bound_counts_the_stair_days_draws() {
         g.max_ordinary_balance()
     );
 }
+
+/// Mixed measurement: a seeded, fixed split; the stair over the online accounts only; each batch
+/// account draws `commands_per_day` on the stair day. The counts are the spec's ("The run"):
+/// if they differ, the spec's and the README's numbers are wrong; fix those, not these.
+#[test]
+fn a_mixed_profile_splits_the_accounts_and_keeps_the_stair_online() {
+    let p = load("mixed");
+    let g = Generator::new(&p);
+    let again = Generator::new(&p);
+    let stair = p.stair_day().unwrap();
+    let online: Vec<u32> = (0..p.accounts).filter(|a| g.is_online(*a)).collect();
+    assert!(online.iter().all(|a| again.is_online(*a)));
+    assert_eq!(online.len(), 4_970);
+    assert_eq!(g.stair_eligible(), 4_970);
+    assert_eq!(g.stair_batch_accounts(), 5_029);
+    let stair_draws: u64 = online
+        .iter()
+        .map(|a| u64::from(g.draws_on(*a, stair)))
+        .sum();
+    assert_eq!(stair_draws, 545_000);
+    let batch: Vec<u32> = (0..p.accounts).filter(|a| !g.is_online(*a)).collect();
+    for a in batch.iter().filter(|a| !g.is_reserved(**a)) {
+        assert_eq!(g.draws_on(*a, stair), p.commands_per_day);
+    }
+    // the first files' lines at commands_per_day 60: no malformed line, no conflicting copy
+    let first_lines = batch
+        .iter()
+        .flat_map(|a| g.day(*a, stair))
+        .filter(|c| !matches!(c.kind, Kind::Malformed | Kind::ConflictAfterOutcome))
+        .count();
+    assert_eq!(first_lines, 301_590);
+    let directed: usize = g
+        .directed(stair)
+        .iter()
+        .filter(|d| !g.is_online(d.account))
+        .map(|d| d.commands.len())
+        .sum();
+    assert_eq!(directed, 1);
+    // on another intake every account is online
+    let s = load("staircase");
+    let gs = Generator::new(&s);
+    assert!((0..s.accounts).all(|a| gs.is_online(a)));
+    assert_eq!(gs.stair_batch_accounts(), 0);
+}

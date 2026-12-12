@@ -14,7 +14,7 @@ use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rust_decimal::Decimal;
 use uuid::{Builder, Uuid};
 
-use crate::profile::Profile;
+use crate::profile::{Intake, Profile};
 
 /// The largest ordinary command, 10,000.00. With the commands per day and the days of a run it
 /// keeps every ordinary account far below the poison threshold of 5,000,000,000.00.
@@ -43,6 +43,7 @@ const TAG_ACCOUNT: u64 = 1;
 const TAG_DAY: u64 = 2;
 const TAG_DIRECTED: u64 = 3;
 const TAG_SAMPLE: u64 = 4;
+const TAG_SHARE: u64 = 6; // faults.rs has TAG_FAULT = 5
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Side {
@@ -125,6 +126,8 @@ pub struct Generator {
     /// Each eligible account's index among them, in account order (open on or before the stair
     /// day, not reserved).
     stair_index: HashMap<u32, u32>,
+    /// Mixed intake: the stair day's batch accounts (eligible as the stair's are, in the batch set).
+    stair_batch: u32,
 }
 
 impl Generator {
@@ -282,12 +285,17 @@ impl Generator {
             _ => 0,
         };
         let mut stair_index = HashMap::new();
+        let mut stair_batch = 0;
         if let Some(stair) = stair_day {
             for a in plans
                 .iter()
                 .filter(|a| a.open_day <= stair && !reserved.contains(&a.number))
             {
-                stair_index.insert(a.number, stair_index.len() as u32);
+                if is_online(profile, a.number) {
+                    stair_index.insert(a.number, stair_index.len() as u32);
+                } else {
+                    stair_batch += 1;
+                }
             }
         }
 
@@ -303,6 +311,7 @@ impl Generator {
             stair_day,
             stair_total,
             stair_index,
+            stair_batch,
         }
     }
 
@@ -326,6 +335,17 @@ impl Generator {
         self.stair_index.len() as u32
     }
 
+    /// Mixed intake: whether `account` posts online ([`is_online`]).
+    pub fn is_online(&self, account: u32) -> bool {
+        is_online(&self.profile, account)
+    }
+
+    /// Mixed intake: the stair day's batch accounts, each drawing `commands_per_day`; 0 on any
+    /// other intake.
+    pub fn stair_batch_accounts(&self) -> u32 {
+        self.stair_batch
+    }
+
     /// The account's draws of the random mix on `day`: on a staircase's stair day its share of
     /// the stair's `total` (`total / n`, one more for the first `total % n` eligible accounts),
     /// on another command day `commands_per_day`; 0 before its opening, on a day without
@@ -347,6 +367,8 @@ impl Generator {
                     let n = self.stair_index.len() as u64;
                     (self.stair_total / n + u64::from((*k as u64) < self.stair_total % n)) as u32
                 }
+                // mixed intake: a batch account draws `commands_per_day` on the stair day
+                None if !self.is_online(account) => self.commands_per_day,
                 None => 0,
             };
         }
@@ -357,11 +379,17 @@ impl Generator {
     fn most_draws_on(&self, day: Date) -> u64 {
         if self.stair_day == Some(day) {
             let n = self.stair_index.len() as u64;
-            if n == 0 {
+            let stair = if n == 0 {
                 0
             } else {
                 self.stair_total.div_ceil(n)
-            }
+            };
+            let batch = if self.stair_batch > 0 {
+                self.commands_per_day as u64
+            } else {
+                0
+            };
+            stair.max(batch)
         } else {
             self.commands_per_day as u64
         }
@@ -442,6 +470,13 @@ fn splitmix(x: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Mixed intake (spec, "Mixed measurement"): whether `account` posts online, a seeded draw below
+/// `online_share`, fixed for the run. On any other intake every account is online.
+pub fn is_online(profile: &Profile, account: u32) -> bool {
+    profile.intake != Intake::Mixed
+        || unit(&mut stream(profile.seed, TAG_SHARE, account as u64, 0)) < profile.online_share
 }
 
 /// A `txn_id` for a command the fault schedule places (its tag apart from the generator's):

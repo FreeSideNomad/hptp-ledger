@@ -385,3 +385,33 @@ fn the_batch_profile_loads_and_intake_and_batch_lines_are_checked() {
     let e = Profile::parse(&t).unwrap_err();
     assert!(e.to_string().contains("faults"), "{e}");
 }
+
+#[test]
+fn the_mixed_profile_loads_and_online_share_is_checked() {
+    let m = Profile::load(profile_path("mixed")).unwrap();
+    assert_eq!(m.intake, Intake::Mixed);
+    assert_eq!(m.online_share, 0.5);
+    assert!(matches!(m.load, Load::Staircase(_)));
+    assert_eq!(m.history_days(), 0);
+    assert_eq!(m.stair_day(), Some(date(2027, 1, 2)));
+    let base = text("America/Toronto", "2027-01-01", "2027-01-02");
+    for bad in ["0.0", "1.0", "1.5", "-0.1"] {
+        let t = format!("intake = \"mixed\"\nonline_share = {bad}\n{base}");
+        let e = Profile::parse(&t).unwrap_err();
+        assert!(e.to_string().contains("online_share"), "{bad}: {e}");
+    }
+    let ok = Profile::parse(&format!("intake = \"mixed\"\n{base}")).unwrap();
+    assert_eq!(ok.online_share, 0.5);
+    // only a mixed profile takes it
+    let e = Profile::parse(&format!("online_share = 0.5\n{base}")).unwrap_err();
+    assert!(e.to_string().contains("online_share"), "{e}");
+    // a mixed run takes no faults
+    let t =
+        format!("intake = \"mixed\"\n{base}").replacen("faults = \"none\"", "faults = \"all\"", 1);
+    assert!(
+        Profile::parse(&t)
+            .unwrap_err()
+            .to_string()
+            .contains("faults")
+    );
+}

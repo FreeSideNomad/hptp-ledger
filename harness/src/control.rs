@@ -26,7 +26,7 @@ use crate::drive::Driver;
 use crate::measure::{self, Criterion, FindingCounts, Measure, Snapshot};
 use crate::observe::Observer;
 use crate::profile::{
-    FaultSet, Load, Profile, Profiling, StackKind, Thresholds, Window, check_api,
+    FaultSet, Intake, Load, Profile, Profiling, StackKind, Thresholds, Window, check_api,
 };
 use crate::profiling::{self, Profiler};
 use crate::stack::Stack;
@@ -151,6 +151,10 @@ pub struct Overrides {
     /// over its history days (`commands_per_day = ceil(H / history_days)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_per_account: Option<u32>,
+    /// Mixed intake: the share of the accounts that post online, above 0 and below 1; a mixed
+    /// profile only ([`check_online_share`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_share: Option<f64>,
     /// The api's replicas, 1–8 (profiling spec; the deployed stack only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_replicas: Option<u32>,
@@ -263,6 +267,11 @@ impl Overrides {
             // each field's range does not depend on the others: checked over the defaults
             p.over(Profiling::default()).validate()?;
         }
+        if let Some(s) = self.online_share
+            && !(s > 0.0 && s < 1.0)
+        {
+            return Err(format!("online_share {s} must be above 0 and below 1"));
+        }
         match self.shape {
             Some(Shape::Closed { c: 0 }) => Err("shape closed: c must be 1 at least".into()),
             Some(Shape::Open { rate }) if !(rate.is_finite() && rate > 0.0) => {
@@ -315,6 +324,9 @@ impl Overrides {
                 (h, d) => h.div_ceil(d),
             };
         }
+        if let Some(s) = self.online_share {
+            profile.online_share = s;
+        }
         if let Some(n) = self.api_replicas {
             profile.api_replicas = n;
         }
@@ -355,6 +367,8 @@ impl Overrides {
             api_db_connections: profile.api_db_connections,
             prepared_statements: profile.prepared_statements,
             profiling: profile.profiling.clone(),
+            intake: profile.intake,
+            online_share: (profile.intake == Intake::Mixed).then_some(profile.online_share),
         };
         (profile, params)
     }
@@ -504,6 +518,7 @@ pub const MAX_STAIR_DRAWS_PER_ACCOUNT: u64 = 10_000;
 /// - at most [`MAX_STAIR_DRAWS_PER_ACCOUNT`] stair draws per eligible account (open on or
 ///   before the stair day, not reserved);
 /// - each history day at most [`MAX_DAY_COMMANDS`] commands (accounts × `commands_per_day`).
+/// - on a mixed profile, commands_per_day at least 1, and the stair's draws plus the batch accounts × commands_per_day at most [MAX_DAY_COMMANDS].
 ///
 /// Builds the generator for the eligible accounts: CPU work, run it off the runtime's threads.
 pub fn staircase_checks(profile: &Profile, history: Option<u32>) -> Result<(), String> {
@@ -545,7 +560,36 @@ pub fn staircase_checks(profile: &Profile, history: Option<u32>) -> Result<(), S
              {MAX_STAIR_DRAWS_PER_ACCOUNT} (more accounts, or a smaller stair)"
         ));
     }
+    if profile.intake == Intake::Mixed {
+        if profile.commands_per_day == 0 {
+            return Err(
+                "a mixed staircase needs commands_per_day of 1 at least: the batch \
+                        accounts' postings on the stair day"
+                    .into(),
+            );
+        }
+        let batch = u64::from(g.stair_batch_accounts());
+        let day = total + batch * profile.commands_per_day as u64;
+        if day > MAX_DAY_COMMANDS {
+            return Err(format!(
+                "a mixed stair day of {total} stair draws + {batch} batch accounts × {} commands \
+                 = {day} commands, more than {MAX_DAY_COMMANDS} in a day",
+                profile.commands_per_day
+            ));
+        }
+    }
     Ok(())
+}
+
+/// The `online_share` override only on a mixed profile (spec, "Mixed intake"). Or why not.
+pub fn check_online_share(profile: &Profile, overrides: &Overrides) -> Result<(), String> {
+    match overrides.online_share {
+        Some(s) if profile.intake != Intake::Mixed => Err(format!(
+            "online_share {s}: only on a mixed profile (intake = \"mixed\"), not {}",
+            profile.name
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A run's batch workers: `workers` per container, in `containers` batch-worker containers,
@@ -617,6 +661,12 @@ pub struct Params {
     /// The run's `[profiling]` settings.
     #[serde(default)]
     pub profiling: Profiling,
+    /// How the postings went in; `online` in an older `results.json`.
+    #[serde(default)]
+    pub intake: Intake,
+    /// Mixed intake: the share of the accounts that posted online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_share: Option<f64>,
 }
 
 fn one() -> u32 {
@@ -1296,6 +1346,7 @@ impl RunControl {
             });
         }
         overrides.validate().map_err(ControlError::BadOverride)?;
+        check_online_share(&profile, &overrides).map_err(ControlError::BadOverride)?;
         // the totals as the run would have them: a missing `workers` is the stack's default (on
         // the deployed stack, the last run's), and the api's settings may be the profile's, so
         // the overrides alone cannot tell
@@ -1518,6 +1569,14 @@ impl RunControl {
                     .into(),
             );
         }
+        if profile.intake == Intake::Mixed {
+            notes.push(
+                "mixed intake: decided_per_s, the answer latency and the staircase's steps count \
+                 the online answers only; the batch's lines are in batch, one record per drain; \
+                 wal covers both halves, the batch's WAL included"
+                    .into(),
+            );
+        }
         let results = json!({
             "run_id": status.run_id,
             "status": status,
@@ -1535,6 +1594,7 @@ impl RunControl {
             "ledger_rows_end": summary.ledger_rows_end,
             "ledger_rows_start": run.measure().ledger_rows_start(),
             "staircase": run.measure().staircase(measure::now_ms()),
+            "batch": run.measure().drains(),
             "sent": summary.sent,
             "decided": summary.decided,
             "accepted": summary.decided,
@@ -2883,5 +2943,60 @@ mod tests {
         assert_eq!((s, c.performance), (RunState::Failed, Criterion::Failed));
         let (s, _, _) = verdict(&passed, true, &t, &j);
         assert_eq!(s, RunState::Failed);
+    }
+
+    fn mixed() -> Profile {
+        Profile::load(crate::stack::profiles_dir().join("mixed.toml")).unwrap()
+    }
+
+    /// Mixed measurement, Task 3: `online_share` above 0 and below 1, on a mixed profile only;
+    /// `params` records the intake and, on a mixed profile, the share.
+    #[test]
+    fn the_online_share_override_is_validated_and_only_for_a_mixed_profile() {
+        let o = |v: Value| serde_json::from_value::<Overrides>(v).unwrap();
+        for bad in [
+            json!({ "online_share": 0.0 }),
+            json!({ "online_share": 1.0 }),
+            json!({ "online_share": 1.5 }),
+        ] {
+            let e = o(bad.clone()).validate().unwrap_err();
+            assert!(e.contains("online_share"), "{bad}: {e}");
+        }
+        let given = o(json!({ "online_share": 0.3 }));
+        given.validate().unwrap();
+        assert!(check_online_share(&mixed(), &given).is_ok());
+        let e = check_online_share(&staircase(), &given).unwrap_err();
+        assert!(e.contains("online_share"), "{e}");
+        assert!(check_online_share(&staircase(), &Overrides::default()).is_ok());
+        let (p, params) = given.apply(mixed(), None, SHAPE);
+        assert_eq!(p.online_share, 0.3);
+        assert_eq!(
+            (params.intake, params.online_share),
+            (Intake::Mixed, Some(0.3))
+        );
+        let (_, params) = Overrides::default().apply(staircase(), None, SHAPE);
+        assert_eq!((params.intake, params.online_share), (Intake::Online, None));
+        // an older results.json has neither
+        let mut v = serde_json::to_value(&params).unwrap();
+        v.as_object_mut().unwrap().remove("intake");
+        assert_eq!(
+            serde_json::from_value::<Params>(v).unwrap().intake,
+            Intake::Online
+        );
+    }
+
+    /// A mixed stair day needs batch postings and fits `MAX_DAY_COMMANDS`.
+    #[test]
+    fn a_mixed_stair_day_needs_a_batch_and_fits_the_day() {
+        assert!(staircase_checks(&mixed(), None).is_ok());
+        let mut p = mixed();
+        p.commands_per_day = 120; // the README's largest run: 545,000 + 5,029 × 120
+        assert!(staircase_checks(&p, None).is_ok());
+        p.commands_per_day = 0;
+        let e = staircase_checks(&p, None).unwrap_err();
+        assert!(e.contains("commands_per_day"), "{e}");
+        p.commands_per_day = 1_000; // 545,000 + 5,029,000
+        let e = staircase_checks(&p, None).unwrap_err();
+        assert!(e.contains("3000000"), "{e}");
     }
 }

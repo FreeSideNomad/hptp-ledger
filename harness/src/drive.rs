@@ -35,7 +35,7 @@ use crate::control::Phase;
 pub use crate::control::{Run, RunState};
 use crate::faults::{self, Failure, Kill, Member, Product, Schedule, Step, When};
 use crate::generate::{AccountPlan, Generator, Kind, Planned, Side};
-use crate::measure::{Measure, now_ms};
+use crate::measure::{Drain, Measure, now_ms};
 use crate::observe::{Observer, Seen};
 use crate::outputs::{self, Outputs};
 use crate::preflight;
@@ -562,6 +562,14 @@ pub struct Driver {
     batch_lines: AtomicU64,
 }
 
+/// A day's batch half (`intake = "batch"`, and the batch accounts of `"mixed"`): the accounts'
+/// ids, their postings as files, and the copies that need an earlier decision.
+struct BatchPlan {
+    ids: HashMap<Uuid, i64>,
+    files: Vec<batch::File>,
+    later: Vec<(batch::AccountKey, Planned)>,
+}
+
 impl Driver {
     pub fn new(
         profile: Profile,
@@ -972,6 +980,7 @@ impl Driver {
     /// corrected one first.
     pub async fn run(&self, control: &Run) -> Result<RunOutcome, DriveError> {
         control.measure().set_transits(self.transits());
+        control.measure().set_intake(self.profile.intake);
         *self.measure.lock().expect("the measure") = Some(control.measure());
         let r = self.run_steps(control).await;
         if let Err(e) = &r {
@@ -1753,6 +1762,21 @@ impl Driver {
             }
             return self.intake_batch(control, day, accounts).await;
         }
+        // mixed intake: the batch accounts' postings become files now, before the stair's start
+        // is fixed; the online accounts go on below
+        let (accounts, batch_plan) = if self.profile.intake == Intake::Mixed {
+            if !kills.is_empty() {
+                return Err(DriveError::Setup(
+                    "a mixed run takes no faults (profile::check_batch)".into(),
+                ));
+            }
+            let (online, offline): (Vec<_>, Vec<_>) = accounts
+                .into_iter()
+                .partition(|(p, _)| self.generator.is_online(p.number));
+            (online, Some(self.batch_plan(day, offline)))
+        } else {
+            (accounts, None)
+        };
         let total: u64 = accounts.iter().map(|(_, c)| c.len() as u64).sum();
         let flagged: HashMap<u32, Uuid> = self
             .schedule
@@ -1785,11 +1809,15 @@ impl Driver {
         let base = self.sent.load(Ordering::SeqCst);
         let done = AtomicBool::new(false);
         let failed = Mutex::new(None);
+        // when the online sends ended (the stair's end); 0 until then
+        let online_end = std::sync::atomic::AtomicI64::new(0);
+        // an online failure ends the batch half
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
         let send = async {
             futures::stream::iter(accounts.into_iter().enumerate())
                 // the stair has no worker cap: its slots set the rate
                 .for_each_concurrent(stair.is_none().then_some(workers), |(k, (p, cmds))| {
-                    let (failed, flagged) = (&failed, &flagged);
+                    let (failed, flagged, abort_tx) = (&failed, &flagged, &abort_tx);
                     let slots = stair.as_ref().map(|plan| StairSlots {
                         plan,
                         start,
@@ -1800,10 +1828,12 @@ impl Driver {
                     async move {
                         if let Err(e) = self.account_commands(p, &cmds, day, flagged, slots).await {
                             *failed.lock().expect("the failure") = Some(e);
+                            abort_tx.send_replace(true);
                         }
                     }
                 })
                 .await;
+            online_end.store(now_ms(), Ordering::SeqCst);
             done.store(true, Ordering::SeqCst);
         };
         let kill = async {
@@ -1842,9 +1872,32 @@ impl Driver {
             }
             Ok::<(), DriveError>(())
         };
-        let ((), killed) = tokio::join!(send, kill);
+        let online = async { tokio::join!(send, kill) };
+        // mixed: the files upload and drain beside the online sends
+        let drain = async {
+            match &batch_plan {
+                Some(plan) if !plan.files.is_empty() => {
+                    let mut rx = abort_rx.clone();
+                    let aborted = async move {
+                        let _ = rx.wait_for(|a| *a).await;
+                    };
+                    self.drain(control, day, &plan.files, aborted).await
+                }
+                _ => Ok(None),
+            }
+        };
+        // a batch failure ends the online half at once (try_join drops it); an online failure
+        // ends the batch half through `abort`
+        let joined =
+            futures::future::try_join(futures::FutureExt::map(online, Ok::<_, DriveError>), drain)
+                .await;
+        // mixed: the stair ends with the online sends, not with the drain; otherwise as before
+        // (after the sends and the kills)
+        let end_ms = match online_end.load(Ordering::SeqCst) {
+            t if t > 0 && batch_plan.is_some() => t,
+            _ => now_ms(),
+        };
         if let (Some(_), Some(m)) = (stair, &measure) {
-            let end_ms = now_ms();
             // a stopped stair ends at the stop: the steps after it were never offered, however
             // long the commands in flight then took to drain
             m.stair_end(control.stopped_at_ms().map_or(end_ms, |s| s.min(end_ms)));
@@ -1856,7 +1909,24 @@ impl Driver {
         if let Some(e) = failed.into_inner().expect("the failure") {
             return Err(e);
         }
-        killed
+        let (((), killed), drained) = joined?;
+        killed?;
+        let Some(plan) = batch_plan else {
+            return Ok(());
+        };
+        if control.stopped() {
+            return Ok(());
+        }
+        if let Some(mut d) = drained {
+            // against the stair's planned end, not its actual end (which drags under load)
+            let planned_end = stair.map_or(end_ms, |p| start_ms + p.duration_ms() as i64);
+            d.outlasted_online = Some(d.to_ms >= planned_end);
+            self.record_drain(d);
+        }
+        // the batch's results, checked after the online sends ended; then the later file
+        let mut first = HashMap::new();
+        self.check_files(day, &plan.files, &mut first).await?;
+        self.batch_later(control, day, &plan, &mut first).await
     }
 
     /// One account's commands of `day`, in order (`slots`: on the stair day, each at its slot);
@@ -1920,18 +1990,34 @@ impl Driver {
     }
 
     /// A batch day's postings (`intake = "batch"`): the per-account lists [`Driver::intake_steps`]
-    /// built, as files ([`batch::files`]), uploaded one after another (so their commit order is
-    /// file order), each waited for until finished (within the profile's `drain_timeout`), and
-    /// every line's result checked in file order (so per account in its order); then the later
-    /// file of copies that need an earlier decision. An account whose opening was not decided
-    /// sends nothing (a V3 finding, as online). A file not finished (a parked partition, the
-    /// time) stops the run: the model cannot go on without its decisions.
+    /// built, as files ([`Driver::batch_plan`]), drained ([`Driver::drain`]), every line's result
+    /// checked in file order (so per account in its order); then the later file of copies that
+    /// need an earlier decision. A file not finished (a parked partition, the time) stops the run:
+    /// the model cannot go on without its decisions.
     async fn intake_batch(
         &self,
         control: &Run,
         day: Date,
         accounts: Vec<(&AccountPlan, Vec<Planned>)>,
     ) -> Result<(), DriveError> {
+        let plan = self.batch_plan(day, accounts);
+        let mut first = HashMap::new();
+        if !plan.files.is_empty() {
+            match self
+                .drain(control, day, &plan.files, std::future::pending::<()>())
+                .await?
+            {
+                Some(d) => self.record_drain(d),
+                None => return Ok(()),
+            }
+            self.check_files(day, &plan.files, &mut first).await?;
+        }
+        self.batch_later(control, day, &plan, &mut first).await
+    }
+
+    /// The batch half's files: each account's postings ([`batch::files`]). An account whose
+    /// opening was not decided sends nothing (a V3 finding, as online). CPU only.
+    fn batch_plan(&self, day: Date, accounts: Vec<(&AccountPlan, Vec<Planned>)>) -> BatchPlan {
         let mut day_cmds = Vec::new();
         for (p, cmds) in accounts {
             match self.id(p.opening_txn).filter(|_| self.holds(p.opening_txn)) {
@@ -1953,41 +2039,72 @@ impl Driver {
         }
         let ids: HashMap<Uuid, i64> = day_cmds.iter().map(|(k, id, _)| (*k, *id)).collect();
         let (files, later) = batch::files(day_cmds, self.profile.batch_lines);
-        // each first copy's expected answer and result status, by txn_id
-        let mut first: HashMap<Uuid, (ExpectedAnswer, Option<String>)> = HashMap::new();
-        self.batch_files(control, day, &files, &mut first).await?;
-        let mut lines = Vec::new();
-        for (key, c) in later {
-            let id = ids[&key];
-            let decided = first
-                .get(&c.txn_id)
-                .and_then(|(_, s)| s.as_deref())
-                .is_some_and(|s| matches!(s, "accepted" | "rejected"));
-            if c.kind == Kind::ConflictAfterOutcome && !decided {
-                // the first copy was not decided, so the txn_id may still be free
-                self.skip(
-                    Finding::new(
-                        Check::V3,
-                        format!(
-                            "the conflicting copy of {} not sent: its first copy was not decided",
-                            c.txn_id
-                        ),
-                    )
-                    .day(day)
-                    .account(id),
-                );
-                continue;
-            }
-            lines.push(batch::line(key, id, &c));
-        }
-        let later = batch::pack(lines, self.profile.batch_lines);
-        self.batch_files(control, day, &later, &mut first).await
+        BatchPlan { ids, files, later }
     }
 
-    /// Uploads `files` in order, then waits for each, reads its results and checks them.
-    async fn batch_files(
+    /// Uploads `files` one after another, then waits until each is `finished` (they drain one at
+    /// a time, in upload order): one drain. `None` when the run is stopped meanwhile; an error
+    /// when an upload or a wait fails (a parked partition, `drain_timeout`), or when `abort`
+    /// resolves (the online half failed).
+    async fn drain(
         &self,
         control: &Run,
+        day: Date,
+        files: &[batch::File],
+        abort: impl std::future::Future<Output = ()>,
+    ) -> Result<Option<Drain>, DriveError> {
+        let base = self.stack.intake_url();
+        let stalled = |detail: String| DriveError::Stalled { day, detail };
+        let from_ms = now_ms();
+        let work = async {
+            for f in files {
+                let started = Instant::now();
+                batch::upload(&self.http, &base, f).await.map_err(stalled)?;
+                let put = started.elapsed();
+                tracing::info!(
+                    "{day}: batch {} of {} lines uploaded in {put:?}",
+                    f.batch_id,
+                    f.lines.len()
+                );
+                if let Some(m) = self.measure() {
+                    m.add_note(format!(
+                        "{day}: batch {} of {} lines: PUT {} ms",
+                        f.batch_id,
+                        f.lines.len(),
+                        put.as_millis()
+                    ));
+                }
+            }
+            for f in files {
+                let status =
+                    batch::wait_finished(&self.http, &base, f.batch_id, self.profile.drain_timeout)
+                        .await
+                        .map_err(stalled)?;
+                tracing::info!("{day}: batch {} finished: {status}", f.batch_id);
+                if let Some(m) = self.measure() {
+                    m.add_note(format!(
+                        "{day}: batch {} uploaded at {}, finished at {}",
+                        f.batch_id, status["uploaded_at"], status["finished_at"]
+                    ));
+                }
+            }
+            Ok::<i64, DriveError>(now_ms())
+        };
+        let to_ms = tokio::select! {
+            biased;
+            () = control.until_stopped() => return Ok(None),
+            () = abort => {
+                return Err(stalled("the online half failed: the batch half ends with it".into()));
+            }
+            r = work => r?,
+        };
+        let lines = files.iter().map(|f| f.lines.len() as u64).sum();
+        Ok(Some(Drain::new(day, files.len(), lines, from_ms, to_ms)))
+    }
+
+    /// Reads each finished file's results and checks every line ([`Driver::batch_line`]).
+    async fn check_files(
+        &self,
         day: Date,
         files: &[batch::File],
         first: &mut HashMap<Uuid, (ExpectedAnswer, Option<String>)>,
@@ -1995,42 +2112,6 @@ impl Driver {
         let base = self.stack.intake_url();
         let stalled = |detail: String| DriveError::Stalled { day, detail };
         for f in files {
-            if control.stopped() {
-                return Ok(());
-            }
-            let started = Instant::now();
-            batch::upload(&self.http, &base, f).await.map_err(stalled)?;
-            let put = started.elapsed();
-            tracing::info!(
-                "{day}: batch {} of {} lines uploaded in {put:?}",
-                f.batch_id,
-                f.lines.len()
-            );
-            if let Some(m) = self.measure() {
-                m.add_note(format!(
-                    "{day}: batch {} of {} lines: PUT {} ms",
-                    f.batch_id,
-                    f.lines.len(),
-                    put.as_millis()
-                ));
-            }
-        }
-        for f in files {
-            // a stop ends the wait at once (the run ends after its current step)
-            let status = tokio::select! {
-                biased;
-                () = control.until_stopped() => return Ok(()),
-                r = batch::wait_finished(&self.http, &base, f.batch_id, self.profile.drain_timeout) => {
-                    r.map_err(stalled)?
-                }
-            };
-            tracing::info!("{day}: batch {} finished: {status}", f.batch_id);
-            if let Some(m) = self.measure() {
-                m.add_note(format!(
-                    "{day}: batch {} uploaded at {}, finished at {}",
-                    f.batch_id, status["uploaded_at"], status["finished_at"]
-                ));
-            }
             let results = batch::results(&self.http, &base, f.batch_id)
                 .await
                 .map_err(stalled)?;
@@ -2053,6 +2134,65 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// The later file: the duplicates' second copies and the conflicting copies, after their
+    /// first copies are decided; drained and checked. A conflicting copy whose first copy was not
+    /// decided is not sent (a V3 finding).
+    async fn batch_later(
+        &self,
+        control: &Run,
+        day: Date,
+        plan: &BatchPlan,
+        first: &mut HashMap<Uuid, (ExpectedAnswer, Option<String>)>,
+    ) -> Result<(), DriveError> {
+        let mut lines = Vec::new();
+        for (key, c) in &plan.later {
+            let id = plan.ids[key];
+            let decided = first
+                .get(&c.txn_id)
+                .and_then(|(_, s)| s.as_deref())
+                .is_some_and(|s| matches!(s, "accepted" | "rejected"));
+            if c.kind == Kind::ConflictAfterOutcome && !decided {
+                // the first copy was not decided, so the txn_id may still be free
+                self.skip(
+                    Finding::new(
+                        Check::V3,
+                        format!(
+                            "the conflicting copy of {} not sent: its first copy was not decided",
+                            c.txn_id
+                        ),
+                    )
+                    .day(day)
+                    .account(id),
+                );
+                continue;
+            }
+            lines.push(batch::line(*key, id, c));
+        }
+        let later = batch::pack(lines, self.profile.batch_lines);
+        if later.is_empty() {
+            return Ok(());
+        }
+        match self
+            .drain(control, day, &later, std::future::pending::<()>())
+            .await?
+        {
+            Some(mut d) => {
+                if self.profile.intake == Intake::Mixed {
+                    d.outlasted_online = Some(false);
+                }
+                self.record_drain(d);
+            }
+            None => return Ok(()),
+        }
+        self.check_files(day, &later, first).await
+    }
+
+    fn record_drain(&self, d: Drain) {
+        if let Some(m) = self.measure() {
+            m.add_drain(d);
+        }
     }
 
     /// One line's result, held to what it must be (sync-posting spec, V3), and recorded as a

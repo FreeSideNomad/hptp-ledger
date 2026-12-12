@@ -437,6 +437,7 @@ async fn a_passed_runs_results_hold_the_contracts_fields() {
             "shape": { "open": { "rate": 250.0 } },
             "history_days": 0, "history_commands_per_account": 0,
             "api_replicas": 1, "api_db_connections": 1, "prepared_statements": false,
+            "intake": "online",
             "profiling": {
                 "enabled": false, "window": "full_volume", "auto_explain_ms": 5,
                 "auto_explain_sample": 0.01, "wait_sample_hz": 10, "cpu_roles": [],
