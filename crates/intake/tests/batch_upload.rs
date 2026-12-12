@@ -255,7 +255,7 @@ async fn past_the_deadline_is_408_and_past_the_limits_413() {
 }
 
 #[tokio::test]
-async fn loads_commit_one_at_a_time_and_their_messages_follow_commit_order() {
+async fn loads_commit_one_at_a_time_and_only_the_first_is_released() {
     let db = support::start().await;
     at(&db.client, "2027-01-01T10:00").await;
     let (app, _) = app(&db.url).await;
@@ -308,7 +308,8 @@ async fn loads_commit_one_at_a_time_and_their_messages_follow_commit_order() {
         .unwrap();
     assert_eq!(first.await.unwrap().0, StatusCode::ACCEPTED);
     assert_eq!(second.await.unwrap().0, StatusCode::ACCEPTED);
-    // the lock's queue is FIFO: B commits first, so every B message precedes every A message
+    // the lock's queue is FIFO: B commits first and is released; A waits behind it (released by
+    // B's finish), so only B's messages are queued
     let order: Vec<Uuid> = db
         .client
         .query(
@@ -320,12 +321,29 @@ async fn loads_commit_one_at_a_time_and_their_messages_follow_commit_order() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let per = order.len() / 2;
-    assert!(per > 1, "{order:?}");
-    let expected: Vec<Uuid> = std::iter::repeat_n(b, per)
-        .chain(std::iter::repeat_n(a, per))
-        .collect();
-    assert_eq!(order, expected);
+    assert!(
+        order.len() > 1 && order.iter().all(|x| *x == b),
+        "{order:?}"
+    );
+    let r = db
+        .client
+        .query_one(
+            "SELECT (SELECT seq FROM batches WHERE batch_id = $1)
+                  < (SELECT seq FROM batches WHERE batch_id = $2),
+                    (SELECT released FROM batches WHERE batch_id = $1),
+                    (SELECT released FROM batches WHERE batch_id = $2)",
+            &[&b, &a],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            r.get::<_, bool>(0),
+            r.get::<_, bool>(1),
+            r.get::<_, bool>(2)
+        ),
+        (true, true, false)
+    );
 }
 
 #[tokio::test]

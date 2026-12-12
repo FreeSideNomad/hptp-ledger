@@ -28,6 +28,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0007_account_booking.sql"),
     ),
     ("0008_batch", include_str!("../migrations/0008_batch.sql")),
+    (
+        "0009_batch_order",
+        include_str!("../migrations/0009_batch_order.sql"),
+    ),
 ];
 
 /// A connection with ISO dates and UTC, its driver task spawned on the current runtime.

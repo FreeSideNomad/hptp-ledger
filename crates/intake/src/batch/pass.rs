@@ -576,12 +576,21 @@ async fn finish(
         let (open, uploaded): (i32, i64) = (row.get(0), row.get(1));
         let now = clock::now(&tx, &Prepared::off(), d.handler.clock).await?;
         if open == 0 {
+            // one batch at a time: the commit lock orders this release with every load
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('batch_commit'))",
+                &[],
+            )
+            .await?;
             tx.execute(
                 "UPDATE batches SET state = 'finished', finished_at = $2::text::timestamptz
                   WHERE batch_id = $1",
                 &[&job.batch_id, &now.to_string()],
             )
             .await?;
+            if let Some(next) = crate::batch::load::release_next(&tx).await? {
+                tracing::info!("batch {} finished: batch {next} released", job.batch_id);
+            }
         }
         let secs = (now.as_microsecond() - uploaded) as f64 / 1e6;
         metrics::histogram!(m::PARTITION_SECONDS).record(secs.max(0.0));

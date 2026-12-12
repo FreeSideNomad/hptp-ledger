@@ -30,6 +30,10 @@ pub struct Status {
     /// The parked partitions' numbers, ascending: what the operator's resume takes
     /// (`POST /batches/{id}/partitions/{p}/resume`).
     pub parked: Vec<i16>,
+    /// The batch's place in the drain order (its load's commit order); `None` before migration 0009.
+    pub seq: Option<i64>,
+    /// Queued and not released: waiting behind an earlier batch (one batch at a time).
+    pub waiting: bool,
     pub uploaded_at: Option<Timestamp>,
     pub finished_at: Option<Timestamp>,
 }
@@ -45,7 +49,8 @@ pub async fn status(
     let Some(b) = c
         .query_opt(
             "SELECT state, lines, (extract(epoch FROM uploaded_at) * 1000000)::bigint,
-                    (extract(epoch FROM finished_at) * 1000000)::bigint
+                    (extract(epoch FROM finished_at) * 1000000)::bigint,
+                    seq, state = 'queued' AND NOT released
                FROM batches WHERE batch_id = $1",
             &[&batch_id],
         )
@@ -88,6 +93,8 @@ pub async fn status(
         counts,
         parked_partitions: parked.len() as i64,
         parked,
+        seq: b.get(4),
+        waiting: b.get(5),
         uploaded_at: ts(b.get(2)),
         finished_at: ts(b.get(3)),
     }))
@@ -120,7 +127,7 @@ pub async fn results_page(
     .collect())
 }
 
-/// The newest batches first, at most `limit`.
+/// The latest batches in drain order (highest seq first; rows from before migration 0009 last), at most limit.
 pub async fn list(
     c: &impl GenericClient,
     state: Option<&str>,
@@ -128,9 +135,10 @@ pub async fn list(
 ) -> Result<Vec<Value>, tokio_postgres::Error> {
     Ok(c.query(
         "SELECT batch_id, state, lines, (extract(epoch FROM uploaded_at) * 1000000)::bigint,
-                    (extract(epoch FROM finished_at) * 1000000)::bigint
+                    (extract(epoch FROM finished_at) * 1000000)::bigint,
+                    seq, state = 'queued' AND NOT released
                FROM batches WHERE ($1::text IS NULL OR state = $1)
-              ORDER BY uploaded_at DESC LIMIT $2",
+              ORDER BY seq DESC NULLS LAST, uploaded_at DESC LIMIT $2",
         &[&state, &limit],
     )
     .await?
@@ -142,6 +150,8 @@ pub async fn list(
             "lines": r.get::<_, i64>(2),
             "uploaded_at": ts(r.get(3)).map(|t| t.to_string()),
             "finished_at": ts(r.get(4)).map(|t| t.to_string()),
+            "seq": r.get::<_, Option<i64>>(5),
+            "waiting": r.get::<_, bool>(6),
         })
     })
     .collect())
