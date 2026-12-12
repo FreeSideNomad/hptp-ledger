@@ -159,6 +159,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("crates/intake/src/batch/pass.rs", "timestamp::now()"),
     // the batch monitor: a monotonic time for the stall gauge, not a date
     ("crates/intake/src/batch/monitor.rs", "instant::now()"),
+    ("crates/intake/src/batch/pace.rs", "instant::now()"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -227,6 +228,7 @@ fn the_clock_scan_sees_the_clock() {
         files,
         BTreeSet::from([
             "crates/intake/src/batch/monitor.rs",
+            "crates/intake/src/batch/pace.rs",
             "crates/intake/src/batch/pass.rs",
             "crates/intake/src/direct.rs",
             "crates/intake/src/http.rs",
