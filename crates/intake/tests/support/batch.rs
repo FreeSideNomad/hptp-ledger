@@ -400,6 +400,7 @@ pub fn quick() -> WorkerSettings {
         poll: Duration::from_millis(100),
         backoff: Duration::from_millis(200),
         prepared_statements: false,
+        pace: Duration::ZERO,
     }
 }
 

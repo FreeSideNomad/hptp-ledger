@@ -12,7 +12,8 @@
 # Settings shared by the containers are in .env beside this file; `GL_FIRST_DAY` there is the
 # profile's first day. `PRODUCT_PATH` (the ledger's), `WORKERS` (batch workers per batch-worker
 # container, its `BATCH_WORKERS`), `WORKER_CONTAINERS` (the batch-worker service's replicas) and
-# `BATCH_GROUP` come from the environment: the harness sets them on every compose call. Change
+# `BATCH_GROUP` and `BATCH_MAX_LINES_PER_S` come from the environment: the harness sets them on
+# every compose call. Change
 # the batch-worker shape with `up -d --no-deps batch-worker`: a bare `up -d` would run the
 # one-shot `migrate` and `init` again. See README.md.
 #
@@ -319,6 +320,7 @@ services:
       <<: *ledger-env
       BATCH_WORKERS: ${WORKERS:-8}
       BATCH_GROUP: ${BATCH_GROUP:-10}
+      BATCH_MAX_LINES_PER_S: ${BATCH_MAX_LINES_PER_S:-0}
     healthcheck: *ledger-health
 
   # The day-end sweep: one container

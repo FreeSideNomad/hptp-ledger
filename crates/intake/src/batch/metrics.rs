@@ -16,6 +16,8 @@ pub const PARTITIONS_OPEN: &str = "hptp_batch_partitions_open";
 pub const PARTITIONS_PARKED: &str = "hptp_batch_partitions_parked";
 /// The process's batch workers (`BATCH_WORKERS`): the UI's busy share divides by it.
 pub const WORKERS: &str = "hptp_batch_workers";
+/// The batch rate cap (`BATCH_MAX_LINES_PER_S`), 0 when off.
+pub const MAX_LINES_PER_S: &str = "hptp_batch_max_lines_per_s";
 
 /// Count one decided line.
 pub fn line(status: &'static str, reason: Option<&'static str>) {

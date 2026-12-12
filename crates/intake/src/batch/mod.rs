@@ -5,6 +5,7 @@ pub mod line;
 pub mod load;
 pub mod metrics;
 pub mod monitor;
+pub mod pace;
 pub mod park;
 pub mod pass;
 pub mod read;

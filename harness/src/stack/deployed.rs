@@ -8,7 +8,7 @@
 //!
 //! The settings are those of `deploy/stack/.env`, each overridden by the environment of the
 //! same name, as compose reads them. The ledger's `PRODUCT_PATH`, `WORKERS`,
-//! `WORKER_CONTAINERS`, `BATCH_GROUP`, `API_EXTRA`, `API_DB_CONNECTIONS` and
+//! `WORKER_CONTAINERS`, `BATCH_GROUP`, `BATCH_MAX_LINES_PER_S`, `API_EXTRA`, `API_DB_CONNECTIONS` and
 //! `PREPARED_STATEMENTS` are this harness's: every compose call passes them all, so a restart
 //! keeps them, and the harness checks the batch-worker containers' count and each one's
 //! `BATCH_WORKERS` ([`Deployed::check_shape`]) at
@@ -374,6 +374,7 @@ impl Deployed {
             workers: number("WORKERS", WORKERS)?,
             containers: number("WORKER_CONTAINERS", WORKER_CONTAINERS)?,
             group: number("BATCH_GROUP", crate::control::BATCH_GROUP)?,
+            max_lines_per_s: number("BATCH_MAX_LINES_PER_S", 0)?,
         };
         let api_extra = number("API_EXTRA", 0)?;
         let api_db_connections = number("API_DB_CONNECTIONS", API_DB_CONNECTIONS)?;
@@ -451,7 +452,8 @@ impl Deployed {
 
     /// `docker compose <args>`: its standard output, or its standard error as the error. Its
     /// environment carries the ledger's `PRODUCT_PATH`, `WORKERS`, `WORKER_CONTAINERS`,
-    /// `BATCH_GROUP`, `API_EXTRA`, `API_DB_CONNECTIONS` and `PREPARED_STATEMENTS`.
+    /// `BATCH_GROUP`, `BATCH_MAX_LINES_PER_S`, `API_EXTRA`, `API_DB_CONNECTIONS` and
+    /// `PREPARED_STATEMENTS`.
     pub async fn compose(&self, args: &[&str]) -> Result<String, String> {
         let s = self.ledger_settings();
         let file = std::env::var_os("COMPOSE_FILE");
@@ -464,6 +466,10 @@ impl Deployed {
                 Some(s.shape.containers.to_string()),
             ),
             ("BATCH_GROUP".into(), Some(s.shape.group.to_string())),
+            (
+                "BATCH_MAX_LINES_PER_S".into(),
+                Some(s.shape.max_lines_per_s.to_string()),
+            ),
             ("API_EXTRA".into(), Some(s.api_extra.to_string())),
             (
                 "API_DB_CONNECTIONS".into(),
@@ -580,7 +586,7 @@ impl Deployed {
     }
 
     /// Runs `shape`: `docker compose up -d --no-deps batch-worker` with its `WORKERS`,
-    /// `WORKER_CONTAINERS` and `BATCH_GROUP` (never a bare `up -d`, which would run the
+    /// `WORKER_CONTAINERS`, `BATCH_GROUP` and `BATCH_MAX_LINES_PER_S` (never a bare `up -d`, which would run the
     /// one-shot `migrate` and `init` again), then waits until every batch-worker container is
     /// healthy and checks the shape ([`Deployed::check_shape`]).
     pub async fn apply_shape(&self, shape: WorkerShape) -> Result<(), String> {

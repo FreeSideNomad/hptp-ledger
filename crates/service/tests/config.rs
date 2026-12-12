@@ -529,3 +529,24 @@ fn the_batch_worker_role_reads_the_batch_settings_and_the_api_its_uploads() {
     let s = SweepConfig::from_env(env(&[("BATCH_RETENTION_DAYS", "7")])).unwrap();
     assert_eq!(s.batch_retention_days, 7);
 }
+
+#[test]
+fn the_batch_rate_cap_is_off_by_default_and_shared_by_the_workers() {
+    use service::config::BatchConfig;
+    let b = BatchConfig::from_env(|_| None).unwrap();
+    assert_eq!((b.max_lines_per_s, b.pace()), (0, Duration::ZERO));
+    let cap =
+        |v: &'static str| move |k: &str| (k == "BATCH_MAX_LINES_PER_S").then(|| v.to_string());
+    // 8 workers share 800 lines/s: 10 ms a line each
+    assert_eq!(
+        BatchConfig::from_env(cap("800"))
+            .unwrap()
+            .pace()
+            .as_micros(),
+        10_000
+    );
+    // a group's sleep at most 10 s: group 10 × 8 workers ≤ 10 × the cap
+    assert!(BatchConfig::from_env(cap("8")).is_ok());
+    let e = BatchConfig::from_env(cap("7")).unwrap_err();
+    assert!(e.contains("BATCH_MAX_LINES_PER_S"), "{e}");
+}

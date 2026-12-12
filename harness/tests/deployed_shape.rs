@@ -256,6 +256,7 @@ fn shape(workers: u32, containers: u32) -> WorkerShape {
         workers,
         containers,
         group: 10,
+        max_lines_per_s: 0,
     }
 }
 
@@ -278,6 +279,7 @@ async fn every_compose_call_carries_the_worker_shape() {
         assert_eq!(get(&env, "WORKERS"), Some("4"), "{args:?}");
         assert_eq!(get(&env, "WORKER_CONTAINERS"), Some("2"), "{args:?}");
         assert_eq!(get(&env, "BATCH_GROUP"), Some("10"), "{args:?}");
+        assert_eq!(get(&env, "BATCH_MAX_LINES_PER_S"), Some("0"), "{args:?}");
         assert_eq!(get(&env, "PRODUCT_PATH"), Some(PRODUCT), "{args:?}");
     }
 }
@@ -304,6 +306,29 @@ async fn the_batch_group_reaches_compose() {
     assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "batch-worker"]);
     assert_eq!(get(&ups[0].1, "BATCH_GROUP"), Some("20"));
     assert_eq!(get(&ups[0].1, "WORKERS"), Some("8"));
+}
+
+/// Mixed measurement, Task 2: the rate cap reaches compose as `BATCH_MAX_LINES_PER_S`.
+#[tokio::test]
+async fn the_rate_cap_reaches_compose() {
+    let dir = Dir::new();
+    let e = env_of("8", PRODUCT);
+    let fake = Fake::new(&[
+        ("api", "a1", &e),
+        ("batch-worker", "b1", &e),
+        ("sweep", "s1", &e),
+    ]);
+    let d = dir.deployed(&fake);
+    d.apply_shape(WorkerShape {
+        max_lines_per_s: 1000,
+        ..shape(8, 1)
+    })
+    .await
+    .unwrap();
+    let compose = fake.compose_calls();
+    let ups: Vec<_> = compose.iter().filter(|(a, _)| a[0] == "up").collect();
+    assert_eq!(ups[0].0, ["up", "-d", "--no-deps", "batch-worker"]);
+    assert_eq!(get(&ups[0].1, "BATCH_MAX_LINES_PER_S"), Some("1000"));
 }
 
 #[tokio::test]

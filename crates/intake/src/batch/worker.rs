@@ -4,6 +4,7 @@
 //! best-effort, and backs off without a connection; every pass starts again from the read.
 //! Step 3 of the next pass parks a partition that reached the limit.
 use crate::batch::metrics as m;
+use crate::batch::pace::Pacer;
 use crate::batch::park;
 use crate::batch::pass::{self, Conn, Decider, Ended, Job, Leased, PassEnd, Stats};
 use crate::direct::Connect;
@@ -68,6 +69,8 @@ pub struct WorkerSettings {
     /// retries are paced by its message's visibility timeout and bounded by the park.
     pub backoff: Duration,
     pub prepared_statements: bool,
+    /// One decided line's time at this worker's share of `BATCH_MAX_LINES_PER_S`; zero is off.
+    pub pace: Duration,
 }
 
 impl Default for WorkerSettings {
@@ -76,6 +79,7 @@ impl Default for WorkerSettings {
             poll: Duration::from_secs(1),
             backoff: Duration::from_secs(5),
             prepared_statements: true,
+            pace: Duration::ZERO,
         }
     }
 }
@@ -115,6 +119,7 @@ pub async fn run(
     stats: Arc<Stats>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let pacer = Arc::new(Pacer::new(s.pace));
     let mut conn: Option<Conn> = None;
     while !*stop.borrow() {
         let c = match conn.take() {
@@ -140,10 +145,11 @@ pub async fn run(
         };
         let leased = Arc::new(Leased::default());
         let task = tokio::spawn({
-            let (d, leased, stats) = (d.clone(), leased.clone(), stats.clone());
+            let (d, leased, stats, pacer) =
+                (d.clone(), leased.clone(), stats.clone(), pacer.clone());
             let mut c = c;
             async move {
-                let ended = pass::run_once(&mut c, &d, &leased, &stats).await;
+                let ended = pass::run_paced(&mut c, &d, &leased, &stats, &pacer).await;
                 (c, ended)
             }
         });

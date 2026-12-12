@@ -4,6 +4,7 @@
 //! here (`ROLLBACK`, then `pg_advisory_unlock_all()`) unless it panics; the worker loop
 //! (`super::worker`) handles the rest: panics, counting failed passes, the back-off,
 //! reconnecting.
+use crate::batch::pace::Pacer;
 use crate::batch::{Class, FailReason, LineResult, class, metrics as m, park};
 use crate::db;
 use crate::handler::LedgerHandler;
@@ -191,8 +192,20 @@ struct PassState {
     reset: bool,
 }
 
-/// One pass on `conn`, from the read (step 1) to its clean end.
+/// One pass with no rate cap: [`run_paced`] with [`Pacer::off`].
 pub async fn run_once(conn: &mut Conn, d: &Decider, leased: &Leased, stats: &Stats) -> Ended {
+    run_paced(conn, d, leased, stats, &Pacer::off()).await
+}
+
+/// One pass on `conn`, from the read (step 1) to its clean end, sleeping after each committed
+/// group as `pacer` says (the rate cap).
+pub async fn run_paced(
+    conn: &mut Conn,
+    d: &Decider,
+    leased: &Leased,
+    stats: &Stats,
+    pacer: &Pacer,
+) -> Ended {
     let q = db::batch_queue();
     let msg = match q
         .read_prepared(&conn.client, &conn.read, d.settings.visibility_secs)
@@ -230,7 +243,7 @@ pub async fn run_once(conn: &mut Conn, d: &Decider, leased: &Leased, stats: &Sta
         decided: 0,
         reset: false,
     };
-    let end = match work(conn, d, leased, stats, &q, &msg, &mut st).await {
+    let end = match work(conn, d, leased, stats, pacer, &q, &msg, &mut st).await {
         Ok(end) => end,
         Err(Stop::Global(error)) => {
             tracing::warn!("batch pass, message {}: {error}", msg.msg_id);
@@ -260,11 +273,13 @@ pub async fn run_once(conn: &mut Conn, d: &Decider, leased: &Leased, stats: &Sta
     Ended { end, connection_ok }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn work(
     conn: &mut Conn,
     d: &Decider,
     leased: &Leased,
     stats: &Stats,
+    pacer: &Pacer,
     q: &Queue,
     msg: &Message,
     st: &mut PassState,
@@ -322,9 +337,15 @@ async fn work(
     {
         st.failed.insert(r.get(0));
     }
-    // steps 4 and 5
-    while let Some((group, lone)) = next_group(&conn.client, d, &job, st).await? {
+    // steps 4 and 5; after each committed group, the rate cap's sleep, outside any transaction
+    loop {
+        let started = Instant::now();
+        let Some((group, lone)) = next_group(&conn.client, d, &job, st).await? else {
+            break;
+        };
+        let before = st.decided;
         run_group(conn, d, stats, &job, uploaded_at, st, group, lone).await?;
+        pacer.pace(started, st.decided - before).await;
     }
     // step 6
     faults::hit(job.batch_id, "finish.begin").await;

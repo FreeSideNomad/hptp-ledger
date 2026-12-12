@@ -438,6 +438,7 @@ fn with_history(profile: Profile, h: u32) -> Profile {
         workers: 4,
         containers: 8,
         group: 10,
+        max_lines_per_s: 0,
     };
     o.apply(profile, None, shape).0
 }

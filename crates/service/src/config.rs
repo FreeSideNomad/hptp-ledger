@@ -461,6 +461,10 @@ impl Config {
     }
 }
 
+/// A capped worker's longest sleep after a group, in seconds (spec, "The rate cap"): far below
+/// the worker session's `idle_session_timeout` (60 s).
+pub const MAX_PACE_SECS: usize = 10;
+
 /// The batch workers' settings (`batch-worker`, `all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchConfig {
@@ -479,6 +483,9 @@ pub struct BatchConfig {
     pub backoff: Duration,
     /// `BATCH_RETENTION_DAYS`, default 30, at least 1.
     pub retention_days: u32,
+    /// `BATCH_MAX_LINES_PER_S`, default 0 (off): the container's most lines a second, shared
+    /// evenly by its workers. Refused when a group's sleep could pass [`MAX_PACE_SECS`].
+    pub max_lines_per_s: u32,
 }
 
 impl Default for BatchConfig {
@@ -491,6 +498,7 @@ impl Default for BatchConfig {
             poll: Duration::from_secs(1),
             backoff: Duration::from_secs(5),
             retention_days: 30,
+            max_lines_per_s: 0,
         }
     }
 }
@@ -518,7 +526,7 @@ where
 
 impl BatchConfig {
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<BatchConfig, String> {
-        Ok(BatchConfig {
+        let b = BatchConfig {
             workers: ranged(&var, "BATCH_WORKERS", "8", 1, Some(64))?,
             group: ranged(&var, "BATCH_GROUP", "10", 1, Some(50))?,
             lock_retries: ranged(&var, "BATCH_LOCK_RETRIES", "5", 1, None)?,
@@ -526,7 +534,28 @@ impl BatchConfig {
             poll: Duration::from_millis(ranged(&var, "BATCH_POLL_MS", "1000", 10u64, None)?),
             backoff: Duration::from_millis(ranged(&var, "BATCH_BACKOFF_MS", "5000", 10u64, None)?),
             retention_days: ranged(&var, "BATCH_RETENTION_DAYS", "30", 1, None)?,
-        })
+            max_lines_per_s: ranged(&var, "BATCH_MAX_LINES_PER_S", "0", 0u32, None)?,
+        };
+        let cap = b.max_lines_per_s as usize;
+        if cap > 0 && b.group * b.workers > MAX_PACE_SECS * cap {
+            return Err(format!(
+                "BATCH_MAX_LINES_PER_S {cap} is too low for BATCH_WORKERS {} × BATCH_GROUP {}: a \
+                 worker would sleep more than {MAX_PACE_SECS} s after a group (at least {} lines/s)",
+                b.workers,
+                b.group,
+                (b.group * b.workers).div_ceil(MAX_PACE_SECS)
+            ));
+        }
+        Ok(b)
+    }
+
+    /// One decided line's time at a worker's share of the cap; zero when off.
+    pub fn pace(&self) -> Duration {
+        if self.max_lines_per_s == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(self.workers as f64 / f64::from(self.max_lines_per_s))
+        }
     }
 
     /// The pass's settings from these.

@@ -166,6 +166,12 @@ async fn metrics_count_requests_batches_and_rolls() {
     assert_eq!(sum(&t, "hptp_batch_lines_uploaded_total", ""), 3.0, "{t}");
     // the process's batch workers, for the UI's busy share
     assert!(sum(&t, "hptp_batch_workers", "") >= 1.0, "{t}");
+    // the rate cap's gauge, 0 when off
+    assert!(
+        t.lines()
+            .any(|l| l.starts_with("hptp_batch_max_lines_per_s")),
+        "{t}"
+    );
     eventually(|| async {
         let t = scrape(&http, &metrics).await;
         (sum(&t, "hptp_batch_lines_total", "status=\"accepted\"") == 3.0).then_some(())

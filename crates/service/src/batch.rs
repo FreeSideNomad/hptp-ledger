@@ -48,6 +48,7 @@ pub fn spawn(
 ) {
     metrics::counter!(intake::batch::metrics::WORKER_RESTARTS).increment(1);
     metrics::gauge!(intake::batch::metrics::WORKERS).set(cfg.workers as f64);
+    metrics::gauge!(intake::batch::metrics::MAX_LINES_PER_S).set(f64::from(cfg.max_lines_per_s));
     let d = Arc::new(Decider {
         handler,
         settings: cfg.pass(),
@@ -56,6 +57,7 @@ pub fn spawn(
         poll: cfg.poll,
         backoff: cfg.backoff,
         prepared_statements,
+        pace: cfg.pace(),
     };
     for n in 1..=cfg.workers {
         tasks.spawn(worker::run(

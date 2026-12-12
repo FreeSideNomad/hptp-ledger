@@ -140,6 +140,10 @@ pub struct Overrides {
     /// Each batch worker's group, 1–50 (`BATCH_GROUP`; the deployed stack only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_group: Option<u32>,
+    /// The batch rate cap, lines a second for each container, 0 (off) to 1,000,000
+    /// (`BATCH_MAX_LINES_PER_S`; the deployed stack only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_max_lines_per_s: Option<u32>,
     pub accounts: Option<u32>,
     pub commands_per_day: Option<u32>,
     pub shape: Option<Shape>,
@@ -218,6 +222,12 @@ impl Overrides {
         range("workers", self.workers, 1, 64)?;
         range("worker_containers", self.worker_containers, 1, 8)?;
         range("batch_group", self.batch_group, 1, MAX_BATCH_GROUP)?;
+        range(
+            "batch_max_lines_per_s",
+            self.batch_max_lines_per_s,
+            0,
+            MAX_BATCH_LINES_PER_S,
+        )?;
         range("accounts", self.accounts, 1, 1_000_000)?;
         range("commands_per_day", self.commands_per_day, 1, 1_000)?;
         // the shape it needs, and its history days: the start checks ([`staircase_checks`])
@@ -244,6 +254,7 @@ impl Overrides {
                 workers: self.workers.unwrap_or(1),
                 containers: self.worker_containers.unwrap_or(1),
                 group: self.batch_group.unwrap_or(BATCH_GROUP),
+                max_lines_per_s: 0,
             },
             replicas,
             connections,
@@ -269,6 +280,9 @@ impl Overrides {
             workers: self.workers.unwrap_or(default.workers),
             containers: self.worker_containers.unwrap_or(default.containers),
             group: self.batch_group.unwrap_or(default.group),
+            max_lines_per_s: self
+                .batch_max_lines_per_s
+                .unwrap_or(default.max_lines_per_s),
         }
     }
 
@@ -317,6 +331,7 @@ impl Overrides {
             workers,
             containers: worker_containers,
             group: batch_group,
+            max_lines_per_s: batch_max_lines_per_s,
         } = self.worker_shape(default);
         let params = Params {
             profile: profile.name.clone(),
@@ -325,6 +340,7 @@ impl Overrides {
             worker_containers,
             workers_total: workers * worker_containers,
             batch_group,
+            batch_max_lines_per_s,
             accounts: profile.accounts,
             commands_per_day: profile.commands_per_day,
             shape: profile.load.into(),
@@ -376,6 +392,26 @@ pub const RUN_WORKER_CONTAINERS: u32 = 1;
 /// the service and in compose.yaml), and its most.
 pub const BATCH_GROUP: u32 = 10;
 pub const MAX_BATCH_GROUP: u32 = 50;
+/// The batch rate cap's most (`batch_max_lines_per_s`); 0 is off.
+pub const MAX_BATCH_LINES_PER_S: u32 = 1_000_000;
+/// A capped worker's longest sleep after a group (`service::config::MAX_PACE_SECS`).
+pub const MAX_PACE_SECS: u32 = 10;
+
+/// The rate cap the service accepts (`service::config::BatchConfig::from_env`): off, or a
+/// group's sleep at most [`MAX_PACE_SECS`] (`group × workers ≤ 10 × cap`). Or why not.
+pub fn check_cap(s: WorkerShape) -> Result<(), String> {
+    if s.max_lines_per_s > 0 && s.group * s.workers > MAX_PACE_SECS * s.max_lines_per_s {
+        return Err(format!(
+            "batch_max_lines_per_s {} is too low for workers {} × batch_group {}: at least {} \
+             (a worker would sleep more than {MAX_PACE_SECS} s after a group)",
+            s.max_lines_per_s,
+            s.workers,
+            s.group,
+            (s.group * s.workers).div_ceil(MAX_PACE_SECS)
+        ));
+    }
+    Ok(())
+}
 
 /// The most pool connections (`api_db_connections`) a local run's in-process api may have
 /// (mechanism A: the local stack's one api decides each command on its pool).
@@ -520,6 +556,9 @@ pub struct WorkerShape {
     pub containers: u32,
     #[serde(default = "batch_group")]
     pub group: u32,
+    /// The batch rate cap, lines a second for each container (`BATCH_MAX_LINES_PER_S`; 0 off).
+    #[serde(default)]
+    pub max_lines_per_s: u32,
 }
 
 fn batch_group() -> u32 {
@@ -532,6 +571,7 @@ impl Params {
             workers: self.workers,
             containers: self.worker_containers,
             group: self.batch_group,
+            max_lines_per_s: self.batch_max_lines_per_s,
         }
     }
 }
@@ -549,6 +589,9 @@ pub struct Params {
     /// Each batch worker's group (`BATCH_GROUP`); 10 in an older `results.json`.
     #[serde(default = "batch_group")]
     pub batch_group: u32,
+    /// The batch rate cap (`BATCH_MAX_LINES_PER_S`); 0 (off) in an older `results.json`.
+    #[serde(default)]
+    pub batch_max_lines_per_s: u32,
     pub accounts: u32,
     pub commands_per_day: u32,
     pub shape: Shape,
@@ -945,6 +988,7 @@ pub trait Backend: Send + Sync + 'static {
             workers: self.default_workers(),
             containers: self.default_worker_containers(),
             group: BATCH_GROUP,
+            max_lines_per_s: 0,
         }
     }
     /// The stack's container limits, as recorded with a run (`"none"` in `Local`).
@@ -1261,6 +1305,10 @@ impl RunControl {
                 .map_err(ControlError::BadOverride)?;
         }
         {
+            let (_, p) = overrides.apply(profile.clone(), seed, backend.default_shape());
+            check_cap(p.worker_shape()).map_err(ControlError::BadOverride)?;
+        }
+        {
             // the staircase's rules on the effective profile (building the generator is CPU
             // work: off the runtime's threads)
             let (p, _) = overrides.apply(profile.clone(), seed, backend.default_shape());
@@ -1282,6 +1330,11 @@ impl RunControl {
         if let (StackKind::Local, Some(g)) = (backend.kind(), overrides.batch_group) {
             return Err(ControlError::BadOverride(format!(
                 "batch_group {g}: the deployed stack only"
+            )));
+        }
+        if let (StackKind::Local, Some(n)) = (backend.kind(), overrides.batch_max_lines_per_s) {
+            return Err(ControlError::BadOverride(format!(
+                "batch_max_lines_per_s {n}: the deployed stack only"
             )));
         }
         if backend.kind() == StackKind::Local {
@@ -2252,6 +2305,7 @@ mod tests {
         workers: 8,
         containers: RUN_WORKER_CONTAINERS,
         group: BATCH_GROUP,
+        max_lines_per_s: 0,
     };
 
     #[test]
@@ -2263,6 +2317,7 @@ mod tests {
                 workers: 8,
                 containers: 1,
                 group: 10,
+                max_lines_per_s: 0,
             }
         );
         // the stack's defaults: 8 batch workers + 2 in one container, one api with
@@ -2390,6 +2445,7 @@ mod tests {
             workers,
             containers,
             group: BATCH_GROUP,
+            max_lines_per_s: 0,
         };
         assert_eq!(MAX_CONNECTIONS, 300);
         assert_eq!(HEADROOM_CONNECTIONS, 16);
@@ -2445,6 +2501,48 @@ mod tests {
         v.as_object_mut().unwrap().remove("batch_group");
         let back: Params = serde_json::from_value(v).unwrap();
         assert_eq!(back.batch_group, 10);
+    }
+
+    /// Mixed measurement, Task 2: `batch_max_lines_per_s` (`BATCH_MAX_LINES_PER_S`), 0 unless
+    /// overridden, 0 to 1,000,000, and a group's sleep at most 10 s.
+    #[test]
+    fn the_batch_rate_cap_override_reaches_the_shape_and_is_checked() {
+        let o = |v: Value| serde_json::from_value::<Overrides>(v).unwrap();
+        let e = o(json!({ "batch_max_lines_per_s": 1_000_001 }))
+            .validate()
+            .unwrap_err();
+        assert!(e.contains("batch_max_lines_per_s"), "{e}");
+        let given = o(json!({ "batch_max_lines_per_s": 1000 }));
+        given.validate().unwrap();
+        let (_, params) = given.apply(staircase(), None, SHAPE);
+        assert_eq!(params.batch_max_lines_per_s, 1000);
+        assert_eq!(params.worker_shape().max_lines_per_s, 1000);
+        let (_, params) = Overrides::default().apply(staircase(), None, SHAPE);
+        assert_eq!(params.batch_max_lines_per_s, 0);
+        // group 10 × 8 workers ≤ 10 × the cap; 0 is off
+        assert!(
+            check_cap(WorkerShape {
+                max_lines_per_s: 8,
+                ..SHAPE
+            })
+            .is_ok()
+        );
+        let e = check_cap(WorkerShape {
+            max_lines_per_s: 7,
+            ..SHAPE
+        })
+        .unwrap_err();
+        assert!(e.contains("batch_max_lines_per_s"), "{e}");
+        assert!(check_cap(SHAPE).is_ok());
+        // an older results.json has none: off
+        let mut v = serde_json::to_value(&params).unwrap();
+        v.as_object_mut().unwrap().remove("batch_max_lines_per_s");
+        assert_eq!(
+            serde_json::from_value::<Params>(v)
+                .unwrap()
+                .batch_max_lines_per_s,
+            0
+        );
     }
 
     /// Profiling plan, Task 10: `api_replicas` 1–8, `api_db_connections` 1–64,
